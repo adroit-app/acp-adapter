@@ -476,3 +476,48 @@ fn a_skill_named_in_a_prompt_reaches_codex_as_its_skill_input() {
         ])
     );
 }
+
+#[test]
+fn a_session_does_not_open_while_codex_is_not_signed_in() {
+    let mut codex = Codex::new(Start {
+        check_sign_in: true,
+        ..start()
+    });
+    codex.begin();
+    let initialized = codex.message(&json!({ "id": 1, "result": {} }));
+    assert_eq!(initialized.send[1]["method"], "account/read");
+    let step = codex
+        .message(&json!({ "id": 2, "result": { "account": null, "requiresOpenaiAuth": true } }));
+    assert!(
+        matches!(step.opened, Some(Err(Refused::SignedOut(_)))),
+        "{:?}",
+        step.opened
+    );
+}
+
+#[test]
+fn a_signed_in_codex_goes_on_to_open_the_thread() {
+    let mut codex = Codex::new(Start {
+        check_sign_in: true,
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let step = codex.message(&json!({ "id": 2, "result": { "account": { "type": "apiKey" }, "requiresOpenaiAuth": true } }));
+    assert_eq!(step.send[0]["method"], "thread/start");
+}
+
+#[test]
+fn a_turn_codex_fails_as_unauthorized_needs_a_sign_in() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "failed",
+        "error": { "message": "401 Unauthorized", "codexErrorInfo": "unauthorized" } } } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::SignInRequired {
+            error: "401 Unauthorized".into()
+        }]
+    );
+}

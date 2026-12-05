@@ -6,6 +6,7 @@
 //! <id>` opens the same conversation.
 
 pub mod asks;
+pub mod auth;
 pub mod commands;
 pub mod items;
 pub mod list;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::acp::BoxFuture;
-use crate::acp::v1::schema::SessionId;
+use crate::acp::v1::schema::{AuthMethodTerminal, SessionId};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
@@ -36,6 +37,14 @@ pub struct CodexConfig {
     /// More arguments for Codex, before `app-server`, such as
     /// `-c key=value` overrides.
     pub args: Vec<OsString>,
+    /// The terminal methods that sign Codex in, offered to clients that run
+    /// them ([`auth::login_methods`]). None by default: their arguments go
+    /// to the program the client starts, which only that program knows how
+    /// to take.
+    pub login_methods: Vec<AuthMethodTerminal>,
+    /// Whether opening a session first asks the app server for the account
+    /// and refuses with `auth_required` when Codex is not signed in.
+    pub check_sign_in: bool,
     /// Whether opening a session first asks `codex --version` and refuses a
     /// Codex older than [`version::OLDEST`].
     pub check_version: bool,
@@ -56,6 +65,8 @@ impl CodexConfig {
             resume: None,
             args: Vec::new(),
             check_version: true,
+            login_methods: Vec::new(),
+            check_sign_in: true,
         }
     }
 }
@@ -113,10 +124,23 @@ impl Backend for CodexBackend {
             load_session: true,
             image: true,
             embedded_context: true,
-            auth_methods: Vec::new(),
-            logout: false,
+            auth_methods: self.config.login_methods.clone(),
+            logout: true,
             list_sessions: true,
         }
+    }
+
+    fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
+        let launch = process::Launch {
+            program: self.config.program.clone(),
+            args: self.config.args.clone(),
+            cwd: std::env::temp_dir(),
+        };
+        Box::pin(async move {
+            process::call(&launch, "account/logout", serde_json::Value::Null)
+                .await
+                .map(|_| ())
+        })
     }
 
     fn list_sessions(
@@ -162,6 +186,7 @@ impl Backend for CodexBackend {
                 thread,
                 replay: open.load,
                 mcp_servers: open.mcp_servers,
+                check_sign_in: config.check_sign_in,
             };
             let opened = process::open(&launch, translate::Codex::new(start)).await?;
             let (commands, commanded) = mpsc::unbounded_channel();

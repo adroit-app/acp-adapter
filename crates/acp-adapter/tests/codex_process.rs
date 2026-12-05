@@ -299,3 +299,33 @@ async fn a_loaded_thread_replays_its_history_and_codex_s_threads_are_listed() {
     assert!(log.lines().any(|line| line == "thread/list"), "{log}");
     assert!(log.lines().any(|line| line == "thread/items/list"), "{log}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_out_codex_refuses_the_session_with_auth_required_and_logout_signs_out() {
+    use acp_adapter::acp::v1::schema::LogoutRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let mut config = config(&log);
+    config.args.push("--signed-out".into());
+    let cwd = dir.path().to_path_buf();
+    let client = Client.v1().connect_with(adapter(config), async move |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let error = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await
+            .expect_err("a signed-out Codex opens no session");
+        assert_eq!(error.code, acp_adapter::acp::Error::auth_required().code);
+        cx.send_request(LogoutRequest::new()).block_task().await?;
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(!log.lines().any(|line| line == "thread/start"), "{log}");
+    assert!(log.lines().any(|line| line == "account/logout"), "{log}");
+}

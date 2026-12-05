@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::acp::v1::schema::EmbeddedResourceResource;
 use crate::claude::translate::{file_path, mention};
 use crate::codex::commands::{self, Run, Skill};
-use crate::codex::{asks, items};
+use crate::codex::{asks, auth, items};
 
 /// A question's id, from the JSON-RPC id of the server request it answers.
 fn ask_id(id: &Value) -> AskId {
@@ -50,6 +50,9 @@ pub struct Start {
     pub replay: bool,
     /// MCP servers the client gave the session, added to Codex's own.
     pub mcp_servers: Vec<McpServer>,
+    /// Whether the thread opens only once the app server says an account is
+    /// signed in.
+    pub check_sign_in: bool,
 }
 
 /// What one message or command comes to.
@@ -79,6 +82,8 @@ pub struct Thread {
 pub enum Refused {
     /// Codex has no thread by the id asked for.
     NoThread(String),
+    /// Codex is not signed in.
+    SignedOut(String),
     /// The app server refused to start; its reason.
     Failed(String),
 }
@@ -86,6 +91,7 @@ pub enum Refused {
 #[derive(Debug)]
 enum Call {
     Initialize,
+    Account,
     Thread,
     /// A turn for this prompt.
     Turn(PromptId),
@@ -482,10 +488,26 @@ impl Codex {
                 }
                 None => {
                     step.send.push(json!({ "method": "initialized" }));
-                    let request = self.thread_request();
+                    let request = if self.start.check_sign_in {
+                        let params = json!({ "refreshToken": false });
+                        self.request(Call::Account, "account/read", params)
+                    } else {
+                        self.thread_request()
+                    };
                     step.send.push(request);
                 }
             },
+            Call::Account => {
+                if error.is_none() && auth::signed_out(result) {
+                    step.opened = Some(Err(Refused::SignedOut(
+                        "Codex is not signed in".to_string(),
+                    )));
+                } else {
+                    // An answer that cannot be read leaves the turn to tell.
+                    let request = self.thread_request();
+                    step.send.push(request);
+                }
+            }
             Call::Thread => match (error, result["thread"]["id"].as_str()) {
                 (None, Some(id)) => {
                     self.thread = Some(id.to_string());
@@ -878,6 +900,13 @@ impl Codex {
         let event = match turn["status"].as_str() {
             Some("interrupted") => AgentEvent::TurnEnded {
                 stop: StopReason::Cancelled,
+            },
+            Some("failed") if auth::unauthorized(&turn["error"]) => AgentEvent::SignInRequired {
+                error: turn["error"]["message"]
+                    .as_str()
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or("Codex is not signed in")
+                    .to_string(),
             },
             Some("failed") => AgentEvent::TurnFailed {
                 error: turn["error"]["message"]

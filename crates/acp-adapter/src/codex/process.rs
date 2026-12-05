@@ -119,6 +119,7 @@ fn refused(refused: Refused) -> crate::acp::Error {
     match refused {
         Refused::NoThread(error) => crate::acp::Error::invalid_params().data(error),
         Refused::Failed(error) => crate::acp::Error::internal_error().data(error),
+        Refused::SignedOut(error) => crate::acp::Error::auth_required().data(error),
     }
 }
 
@@ -215,6 +216,11 @@ pub async fn call(
             launch.program.display()
         ))
     })?;
+    // A method that takes no parameters is sent none.
+    let mut request = serde_json::json!({ "id": 2, "method": method });
+    if !params.is_null() {
+        request["params"] = params;
+    }
     let calling = async {
         server
             .write(&[
@@ -236,7 +242,7 @@ pub async fn call(
                     server
                         .write(&[
                             serde_json::json!({ "method": "initialized" }),
-                            serde_json::json!({ "id": 2, "method": method, "params": params }),
+                            request.clone(),
                         ])
                         .await;
                 }
