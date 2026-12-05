@@ -170,6 +170,8 @@ impl Backend for ClaudeBackend {
                 },
                 history: history.updates,
                 prompts: history.prompts,
+                // Claude Code takes the id the adapter proposes.
+                session_id: None,
             })
         })
     }

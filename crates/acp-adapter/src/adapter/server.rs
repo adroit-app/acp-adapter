@@ -75,6 +75,10 @@ pub struct Opened {
     pub history: Vec<(SessionId, SessionUpdate)>,
     /// The ids of the prompts the history holds.
     pub prompts: Vec<PromptId>,
+    /// The id the agent gave a new session, for an agent that names its
+    /// sessions itself; the client knows the session by it instead of
+    /// [`Open::session_id`].
+    pub session_id: Option<SessionId>,
 }
 
 /// An agent behind the adapter.
@@ -432,7 +436,7 @@ impl<B: Backend> State<B> {
             load: false,
         };
         match self.open(open).await {
-            Ok(_) => responder.respond(NewSessionResponse::new(session_id)),
+            Ok((session_id, _)) => responder.respond(NewSessionResponse::new(session_id)),
             Err(error) => responder.respond_with_error(error),
         }
     }
@@ -449,7 +453,7 @@ impl<B: Backend> State<B> {
             load: true,
         };
         match self.open(open).await {
-            Ok(history) => {
+            Ok((_, history)) => {
                 for (session, update) in history {
                     self.cx
                         .send_notification(SessionNotification::new(session, update))?;
@@ -461,17 +465,23 @@ impl<B: Backend> State<B> {
     }
 
     /// Opens a session on the backend and starts listening to its agent.
-    /// Gives the history to replay, already routed for the client.
+    /// Gives the session's id and the history to replay, already routed for
+    /// the client.
     async fn open(
         &mut self,
         open: Open,
-    ) -> Result<Vec<(SessionId, SessionUpdate)>, agent_client_protocol::Error> {
-        let session_id = open.session_id.clone();
+    ) -> Result<(SessionId, Vec<(SessionId, SessionUpdate)>), agent_client_protocol::Error> {
+        if self.sessions.contains_key(&open.session_id) {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data(format!("session {} is already open", open.session_id.0)));
+        }
+        let proposed = open.session_id.clone();
+        let opened = self.backend.open(open).await?;
+        let session_id = opened.session_id.clone().unwrap_or(proposed);
         if self.sessions.contains_key(&session_id) {
             return Err(agent_client_protocol::Error::invalid_params()
                 .data(format!("session {} is already open", session_id.0)));
         }
-        let opened = self.backend.open(open).await?;
         let mut session = Session::new(session_id.clone(), self.view);
         session.remember(opened.prompts);
         let mut history = Vec::new();
@@ -499,8 +509,9 @@ impl<B: Backend> State<B> {
                 }
             }
         });
-        self.sessions.insert(session_id, Live { session, commands });
-        Ok(history)
+        self.sessions
+            .insert(session_id.clone(), Live { session, commands });
+        Ok((session_id, history))
     }
 
     fn prompt(

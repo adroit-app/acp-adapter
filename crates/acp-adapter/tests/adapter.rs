@@ -29,6 +29,9 @@ struct Scripted {
     hold_turns: bool,
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
     logged_out: Arc<Mutex<bool>>,
+    /// The id the agent gives every session it opens, when it names them
+    /// itself.
+    names: Option<&'static str>,
 }
 
 impl Backend for Scripted {
@@ -58,7 +61,8 @@ impl Backend for Scripted {
         let (finish, mut finished) = mpsc::unbounded_channel::<()>();
         *self.finish.lock().unwrap() = Some(finish);
         let hold = self.hold_turns;
-        let session = open.session_id.clone();
+        let named = self.names.map(SessionId::new);
+        let session = named.clone().unwrap_or_else(|| open.session_id.clone());
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
                 match command {
@@ -140,6 +144,7 @@ impl Backend for Scripted {
                 },
                 history: Vec::new(),
                 prompts: Vec::new(),
+                session_id: named,
             })
         })
     }
@@ -152,6 +157,7 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             hold_turns,
             finish: finish.clone(),
             logged_out: Arc::new(Mutex::new(false)),
+            names: None,
         },
         finish,
     )
@@ -209,6 +215,50 @@ async fn a_client_prompts_and_sees_the_agent_s_words_before_the_turn_ends() {
         .expect("timed out")
         .expect("the connection failed");
     assert_eq!(texts(&updates.lock().unwrap()), ["echo: hello"]);
+}
+
+#[tokio::test]
+async fn a_session_the_agent_names_itself_is_known_to_the_client_by_that_name() {
+    let (mut backend, _) = scripted(false);
+    backend.names = Some("agent-named");
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                seen.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            assert_eq!(session.session_id.0.as_ref(), "agent-named");
+            let response = cx
+                .send_request(PromptRequest::new(session.session_id, vec!["hi".into()]))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let updates = updates.lock().unwrap();
+    assert_eq!(texts(&updates), ["echo: hi"]);
+    assert!(
+        updates
+            .iter()
+            .all(|update| update.session_id.0.as_ref() == "agent-named")
+    );
 }
 
 #[tokio::test]

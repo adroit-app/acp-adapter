@@ -23,6 +23,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// prompt saying "wait" ends its turn only when `finish` is told.
 struct Scripted {
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// The id the agent gives every session it opens, when it names them
+    /// itself.
+    names: Option<&'static str>,
 }
 
 impl Backend for Scripted {
@@ -44,7 +47,8 @@ impl Backend for Scripted {
         let (events, received) = mpsc::unbounded_channel();
         let (finish, mut finished) = mpsc::unbounded_channel::<()>();
         *self.finish.lock().unwrap() = Some(finish);
-        let session = open.session_id.clone();
+        let named = self.names.map(acp_adapter::acp::v1::schema::SessionId::new);
+        let session = named.clone().unwrap_or_else(|| open.session_id.clone());
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
                 if let AgentCommand::Prompt { id, prompt } = command {
@@ -77,6 +81,7 @@ impl Backend for Scripted {
                 },
                 history: Vec::new(),
                 prompts: Vec::new(),
+                session_id: named,
             })
         })
     }
@@ -87,6 +92,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
     (
         Scripted {
             finish: finish.clone(),
+            names: None,
         },
         finish,
     )
@@ -199,6 +205,28 @@ async fn a_prompt_is_answered_with_its_message_and_the_turn_runs_then_goes_idle(
             .any(|update| update["sessionUpdate"] == "agent_message_chunk")
     );
     assert_eq!(kinds.last().unwrap(), "state_update:idle");
+}
+
+#[tokio::test]
+async fn a_session_the_agent_names_itself_is_known_to_a_v2_client_by_that_name() {
+    let (mut backend, _) = scripted();
+    backend.names = Some("agent-named");
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        assert_eq!(session.session_id.0.as_ref(), "agent-named");
+        cx.send_request(prompt(&session.session_id, "hi"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]

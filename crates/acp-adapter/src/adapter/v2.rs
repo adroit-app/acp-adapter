@@ -376,7 +376,7 @@ impl<B: Backend> State<B> {
             load: false,
         };
         match self.open(open).await {
-            Ok(_) => {
+            Ok((id, _)) => {
                 responder.respond(v2::NewSessionResponse::new(v2_session(&id)))?;
                 self.tell(
                     &id,
@@ -416,7 +416,7 @@ impl<B: Backend> State<B> {
             load: true,
         };
         match self.open(open).await {
-            Ok(history) => {
+            Ok((_, history)) => {
                 if replay {
                     for (session, update) in history {
                         if let Some(update) = convert::update(&update) {
@@ -435,13 +435,15 @@ impl<B: Backend> State<B> {
         }
     }
 
+    /// Opens a session on the backend; gives its id and its history.
     async fn open(
         &mut self,
         open: Open,
-    ) -> Result<Vec<(v1::SessionId, v1::SessionUpdate)>, crate::acp::Error> {
-        let id = open.session_id.clone();
+    ) -> Result<(v1::SessionId, Vec<(v1::SessionId, v1::SessionUpdate)>), crate::acp::Error> {
+        let proposed = open.session_id.clone();
         let cwd = open.cwd.clone();
         let opened = self.backend.open(open).await?;
+        let id = opened.session_id.clone().unwrap_or(proposed);
         let mut session = Session::new(id.clone(), VIEW);
         session.remember(opened.prompts);
         let AgentLink {
@@ -458,14 +460,14 @@ impl<B: Backend> State<B> {
             }
         });
         self.sessions.insert(
-            id,
+            id.clone(),
             Live {
                 session,
                 commands,
                 cwd,
             },
         );
-        Ok(opened.history)
+        Ok((id, opened.history))
     }
 
     fn prompt(
