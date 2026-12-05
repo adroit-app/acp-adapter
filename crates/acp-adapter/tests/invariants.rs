@@ -9,8 +9,8 @@ use acp_adapter::acp::v1::schema::{
     ToolCallUpdateFields,
 };
 use acp_adapter::adapter::{
-    AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Question, RequestId,
-    Session, Submit,
+    Activity, AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Protocol,
+    Question, RequestId, Session, Submit,
 };
 
 /// A small deterministic generator, so the runs need no dependency and
@@ -41,6 +41,9 @@ struct Ledger {
     in_flight: Option<PromptId>,
     turns_started: u32,
     turns_ended: u32,
+    /// v2: whether the session said its foreground work runs.
+    foreground: bool,
+    idles: u32,
 }
 
 impl Ledger {
@@ -71,7 +74,14 @@ impl Ledger {
                 }
                 Effect::Agent(AgentCommand::Interrupt)
                 | Effect::Update { .. }
-                | Effect::QueueChanged => {}
+                | Effect::QueueChanged
+                | Effect::Inserted { .. } => {}
+                Effect::State(Activity::Idle(_)) => {
+                    assert!(self.foreground, "idle without running");
+                    self.foreground = false;
+                    self.idles += 1;
+                }
+                Effect::State(_) => self.foreground = true,
             }
         }
     }
@@ -97,9 +107,15 @@ fn question() -> Question {
     }
 }
 
-fn run(seed: u64, steps: usize) {
+fn run(seed: u64, steps: usize, protocol: Protocol) {
     let mut rng = Lcg(seed);
-    let mut session = Session::new(SessionId::new("s"), ClientView { subagents: true });
+    let mut session = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            subagents: true,
+            protocol,
+        },
+    );
     let mut ledger = Ledger::default();
     let mut asks = 0u64;
     for _ in 0..steps {
@@ -194,11 +210,19 @@ fn run(seed: u64, steps: usize) {
     }
     assert!(ledger.open_asks.is_empty(), "seed {seed}: every ask closes");
     assert!(session.held().is_empty());
+    if protocol == Protocol::V2 {
+        assert!(!ledger.foreground, "seed {seed}: the session ends idle");
+        assert_eq!(
+            ledger.idles, ledger.turns_ended,
+            "seed {seed}: every turn ends in one idle"
+        );
+    }
 }
 
 #[test]
 fn every_turn_ends_every_request_is_answered_once_and_no_taken_prompt_runs_again() {
     for seed in 0..500 {
-        run(seed, 200);
+        run(seed, 200, Protocol::V1);
+        run(seed, 200, Protocol::V2);
     }
 }

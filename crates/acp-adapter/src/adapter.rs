@@ -14,4 +14,6 @@ pub use agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
 };
 pub use server::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
-pub use session::{ClientView, Effect, Held, Outcome, RequestId, Session, Submit};
+pub use session::{
+    Activity, ClientView, Effect, Ending, Held, Outcome, Protocol, RequestId, Session, Submit,
+};

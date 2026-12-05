@@ -7,7 +7,13 @@ use agent_client_protocol::v1::schema::{
 use pretty_assertions::assert_eq;
 
 fn session() -> Session {
-    Session::new(SessionId::new("s"), ClientView { subagents: true })
+    Session::new(
+        SessionId::new("s"),
+        ClientView {
+            subagents: true,
+            ..ClientView::default()
+        },
+    )
 }
 
 fn text(text: &str) -> Vec<ContentBlock> {
@@ -532,7 +538,13 @@ fn updates_go_to_the_session_they_name() {
 
 #[test]
 fn without_the_subagents_capability_a_subagent_s_tool_calls_show_on_the_session() {
-    let mut session = Session::new(SessionId::new("s"), ClientView { subagents: false });
+    let mut session = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            subagents: false,
+            ..ClientView::default()
+        },
+    );
     let announce = session.agent(AgentEvent::Update {
         session: SessionId::new("s"),
         update: SessionUpdate::SubagentUpdate(SubagentUpdate::new("child")),
@@ -559,7 +571,13 @@ fn without_the_subagents_capability_a_subagent_s_tool_calls_show_on_the_session(
 
 #[test]
 fn without_the_subagents_capability_a_subagent_s_question_is_asked_on_the_session() {
-    let mut session = Session::new(SessionId::new("s"), ClientView { subagents: false });
+    let mut session = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            subagents: false,
+            ..ClientView::default()
+        },
+    );
     session.prompt(RequestId(1), submit("go"));
     let Question::Permission {
         tool_call, options, ..
@@ -649,4 +667,164 @@ fn cancel_after_a_sign_in_failure_drops_the_held_prompts() {
     );
     let next = session.prompt(RequestId(3), submit("third"));
     assert_eq!(sent(&next)[0].1, "third");
+}
+
+// ACP v2: a prompt is answered when the agent takes it, a prompt dropped
+// before that is a cancelled request, and the session tells its foreground
+// state.
+
+fn v2() -> Session {
+    Session::new(
+        SessionId::new("s"),
+        ClientView {
+            subagents: true,
+            protocol: Protocol::V2,
+        },
+    )
+}
+
+fn states(effects: &[Effect]) -> Vec<Activity> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::State(activity) => Some(activity.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn v2_a_prompt_is_answered_when_the_agent_takes_it_with_its_message_id() {
+    let mut session = v2();
+    let sent_now = session.prompt(RequestId(1), submit("hi"));
+    assert!(responses(&sent_now).is_empty());
+    assert_eq!(states(&sent_now), [Activity::Running]);
+    let (id, _) = sent(&sent_now)[0].clone();
+    let taken = session.agent(AgentEvent::Taken { id: id.clone() });
+    assert_eq!(responses(&taken), [(1, Outcome::Inserted(id.clone()))]);
+    assert!(taken.contains(&Effect::Inserted {
+        id,
+        prompt: text("hi")
+    }));
+}
+
+#[test]
+fn v2_the_end_of_a_turn_is_told_as_idle_with_its_stop_reason() {
+    let mut session = v2();
+    let (id, _) = sent(&session.prompt(RequestId(1), submit("hi")))[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    let ended = session.agent(AgentEvent::TurnEnded {
+        stop: StopReason::MaxTokens,
+    });
+    assert!(responses(&ended).is_empty(), "answered when taken");
+    assert_eq!(
+        states(&ended),
+        [Activity::Idle(Ending::Stopped(StopReason::MaxTokens))]
+    );
+}
+
+#[test]
+fn v2_a_held_prompt_runs_after_idle_and_is_answered_when_taken() {
+    let mut session = v2();
+    let (first, _) = sent(&session.prompt(RequestId(1), submit("first")))[0].clone();
+    session.agent(AgentEvent::Taken { id: first });
+    let held = session.prompt(RequestId(2), submit("second"));
+    assert!(responses(&held).is_empty(), "held until inserted");
+    let ended = session.agent(ended());
+    assert_eq!(
+        states(&ended),
+        [
+            Activity::Idle(Ending::Stopped(StopReason::EndTurn)),
+            Activity::Running
+        ]
+    );
+    let (second, _) = sent(&ended)[0].clone();
+    let taken = session.agent(AgentEvent::Taken { id: second.clone() });
+    assert_eq!(responses(&taken), [(2, Outcome::Inserted(second))]);
+}
+
+#[test]
+fn v2_cancel_answers_held_prompts_as_dropped_and_ends_the_turn_cancelled() {
+    let mut session = v2();
+    let (first, _) = sent(&session.prompt(RequestId(1), submit("first")))[0].clone();
+    session.agent(AgentEvent::Taken { id: first });
+    session.prompt(RequestId(2), submit("second"));
+    let cancelled = session.cancel();
+    assert_eq!(responses(&cancelled), [(2, Outcome::Dropped)]);
+    let ended = session.agent(ended());
+    assert_eq!(
+        states(&ended),
+        [Activity::Idle(Ending::Stopped(StopReason::Cancelled))]
+    );
+}
+
+#[test]
+fn v2_a_resent_key_is_answered_with_the_message_id_it_was_taken_as() {
+    let mut session = v2();
+    let (id, _) = sent(&session.prompt(RequestId(1), keyed("x", "k")))[0].clone();
+    session.agent(AgentEvent::Taken { id: id.clone() });
+    let again = session.prompt(RequestId(2), keyed("x", "k"));
+    assert!(sent(&again).is_empty());
+    assert_eq!(responses(&again), [(2, Outcome::Inserted(id))]);
+}
+
+#[test]
+fn v2_a_question_puts_the_turn_in_requires_action_until_answered() {
+    let mut session = v2();
+    let (id, _) = sent(&session.prompt(RequestId(1), submit("go")))[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    let asked = session.agent(AgentEvent::Asked {
+        ask: AskId("a1".into()),
+        question: permission(None),
+    });
+    assert_eq!(states(&asked), [Activity::RequiresAction]);
+    let answered = session.answered(
+        AskId("a1".into()),
+        Answer::Selected {
+            option: "allow".into(),
+        },
+    );
+    assert_eq!(states(&answered), [Activity::Running]);
+}
+
+#[test]
+fn v2_a_turn_that_fails_before_it_is_taken_fails_its_request_and_goes_idle() {
+    let mut session = v2();
+    session.prompt(RequestId(1), submit("first"));
+    let failed = session.agent(AgentEvent::TurnFailed {
+        error: "could not start".into(),
+    });
+    assert_eq!(
+        responses(&failed),
+        [(1, Outcome::Failed("could not start".into()))]
+    );
+    assert_eq!(
+        states(&failed),
+        [Activity::Idle(Ending::Failed("could not start".into()))]
+    );
+}
+
+#[test]
+fn v2_close_drops_what_is_held_and_ends_the_turn_at_once() {
+    let mut session = v2();
+    session.prompt(RequestId(1), submit("first"));
+    session.prompt(RequestId(2), submit("second"));
+    let closed = session.close();
+    assert_eq!(
+        responses(&closed),
+        [(2, Outcome::Dropped), (1, Outcome::Dropped)]
+    );
+    assert!(commands(&closed).contains(&AgentCommand::Interrupt));
+    assert_eq!(
+        states(&closed),
+        [Activity::Idle(Ending::Stopped(StopReason::Cancelled))]
+    );
+    assert!(!session.busy());
+}
+
+#[test]
+fn v1_tells_no_foreground_state() {
+    let mut session = session();
+    let effects = session.prompt(RequestId(1), submit("hi"));
+    assert!(states(&effects).is_empty());
 }

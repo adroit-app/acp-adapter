@@ -28,7 +28,7 @@ use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
     QueueRemoveRequest, QueueRemoveResponse,
 };
-use crate::adapter::session::{ClientView, Effect, Outcome, RequestId, Session, Submit};
+use crate::adapter::session::{ClientView, Effect, Outcome, Protocol, RequestId, Session, Submit};
 
 /// What the adapter tells the client about the agent behind it.
 #[derive(Clone, Debug, PartialEq)]
@@ -334,6 +334,7 @@ impl<B: Backend> State<B> {
         let capabilities = &request.client_capabilities;
         self.view = ClientView {
             subagents: capabilities.subagents.is_some(),
+            protocol: Protocol::V1,
         };
         self.elicitation = capabilities
             .elicitation
@@ -509,8 +510,17 @@ impl<B: Backend> State<B> {
                     Outcome::AuthRequired(error) => responder.respond_with_error(
                         agent_client_protocol::Error::auth_required().data(error),
                     ),
+                    // A v1 session answers neither way; kept total.
+                    Outcome::Inserted(_) => {
+                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                    }
+                    Outcome::Dropped => {
+                        responder.respond(PromptResponse::new(StopReason::Cancelled))
+                    }
                 }
             }
+            // v2 only.
+            Effect::Inserted { .. } | Effect::State(_) => Ok(()),
             Effect::Update { session, update } => self
                 .cx
                 .send_notification(SessionNotification::new(session, update)),

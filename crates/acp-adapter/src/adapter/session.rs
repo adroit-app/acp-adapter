@@ -30,6 +30,39 @@ pub struct RequestId(pub u64);
 pub struct ClientView {
     /// The client takes subagent sessions (`clientCapabilities.subagents`).
     pub subagents: bool,
+    /// The ACP version the client speaks, which decides when a prompt is
+    /// answered and whether foreground state is told.
+    pub protocol: Protocol,
+}
+
+/// The ACP version a client speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    /// A prompt is answered when its turn ends.
+    #[default]
+    V1,
+    /// A prompt is answered when the agent takes it, and the session tells
+    /// its foreground state ([`Effect::State`]).
+    V2,
+}
+
+/// The session's foreground state, told to v2 clients.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Activity {
+    Running,
+    /// The turn waits on the user's answer to a question.
+    RequiresAction,
+    /// No turn runs; how the last one ended.
+    Idle(Ending),
+}
+
+/// How a turn ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ending {
+    Stopped(StopReason),
+    Failed(String),
+    /// It needed the user to sign the agent in.
+    AuthRequired(String),
 }
 
 /// A prompt as the client submitted it.
@@ -55,6 +88,10 @@ pub enum Outcome {
     Invalid(String),
     /// The prompt's turn failed because the agent needs the user to sign in.
     AuthRequired(String),
+    /// v2: the agent took the prompt as this message.
+    Inserted(PromptId),
+    /// v2: the prompt was dropped before the agent took it.
+    Dropped,
 }
 
 /// What the caller carries out for the session.
@@ -76,6 +113,13 @@ pub enum Effect {
     Agent(AgentCommand),
     /// The held prompts changed; [`Session::held`] lists them.
     QueueChanged,
+    /// v2: the agent took this prompt into the conversation.
+    Inserted {
+        id: PromptId,
+        prompt: Vec<ContentBlock>,
+    },
+    /// v2: the session's foreground state changed.
+    State(Activity),
 }
 
 /// A prompt held until the turn in flight ends.
@@ -226,7 +270,11 @@ impl Session {
         if self.remembered.contains(&id) {
             // Taken before the adapter restarted; how its turn ended is not
             // known, only that it ran.
-            let outcome = Outcome::Stopped(StopReason::EndTurn);
+            let outcome = if self.v2() {
+                Outcome::Inserted(id)
+            } else {
+                Outcome::Stopped(StopReason::EndTurn)
+            };
             if let Some(key) = submit.key {
                 self.keys.insert(key, Key::Done(outcome.clone()));
             }
@@ -280,6 +328,22 @@ impl Session {
             prompt,
             taken: false,
         });
+        if self.v2() {
+            effects.push(Effect::State(Activity::Running));
+        }
+    }
+
+    fn v2(&self) -> bool {
+        self.view.protocol == Protocol::V2
+    }
+
+    /// v2: the client closed the session (`session/close`). What is held is
+    /// dropped, the turn in flight is interrupted and ended at once, and the
+    /// session tells it is idle.
+    pub fn close(&mut self) -> Vec<Effect> {
+        let mut effects = self.cancel();
+        self.finish(Outcome::Stopped(StopReason::Cancelled), &mut effects);
+        effects
     }
 
     /// Stops the turn in flight, once, and closes its questions.
@@ -304,10 +368,15 @@ impl Session {
         if let Some(key) = &prompt.key {
             self.keys.remove(key);
         }
+        let outcome = if self.v2() {
+            Outcome::Dropped
+        } else {
+            Outcome::Stopped(StopReason::Cancelled)
+        };
         for request in prompt.waiting {
             effects.push(Effect::Respond {
                 request,
-                outcome: Outcome::Stopped(StopReason::Cancelled),
+                outcome: outcome.clone(),
             });
         }
     }
@@ -359,7 +428,11 @@ impl Session {
         {
             self.always.insert(rule.clone());
         }
-        vec![Effect::Agent(AgentCommand::Answer { ask, answer })]
+        let mut effects = vec![Effect::Agent(AgentCommand::Answer { ask, answer })];
+        if self.v2() && self.asks.is_empty() && self.turn.is_some() {
+            effects.push(Effect::State(Activity::Running));
+        }
+        effects
     }
 
     /// The agent did something.
@@ -367,8 +440,25 @@ impl Session {
         let mut effects = Vec::new();
         match event {
             AgentEvent::Taken { id } => {
+                let v2 = self.v2();
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.prompt.id == id) {
                     turn.taken = true;
+                    if v2 {
+                        for request in turn.prompt.waiting.drain(..) {
+                            effects.push(Effect::Respond {
+                                request,
+                                outcome: Outcome::Inserted(id.clone()),
+                            });
+                        }
+                        if let Some(key) = &turn.prompt.key {
+                            self.keys
+                                .insert(key.clone(), Key::Done(Outcome::Inserted(id.clone())));
+                        }
+                        effects.push(Effect::Inserted {
+                            id,
+                            prompt: turn.prompt.prompt.clone(),
+                        });
+                    }
                 }
             }
             AgentEvent::Update { session, update } => {
@@ -445,8 +535,12 @@ impl Session {
         } else {
             self.on_session(question)
         };
+        let first = self.asks.is_empty();
         self.asks.insert(ask.clone(), question.clone());
         effects.push(Effect::Ask { ask, question });
+        if first && self.v2() && self.turn.is_some() {
+            effects.push(Effect::State(Activity::RequiresAction));
+        }
     }
 
     /// The question asked on the session itself, for a client that does not
@@ -507,13 +601,32 @@ impl Session {
         self.cancelling = false;
         self.asks.clear();
         let signed_out = matches!(outcome, Outcome::AuthRequired(_));
-        if let Some(key) = &turn.prompt.key {
+        let ending = match &outcome {
+            Outcome::Stopped(stop) => Ending::Stopped(*stop),
+            Outcome::Failed(error) => Ending::Failed(error.clone()),
+            Outcome::AuthRequired(error) => Ending::AuthRequired(error.clone()),
+            Outcome::Invalid(error) => Ending::Failed(error.clone()),
+            Outcome::Inserted(_) | Outcome::Dropped => Ending::Stopped(StopReason::EndTurn),
+        };
+        // A v2 request still waiting was never answered at insertion: one
+        // that ran is answered as inserted now, one that was cancelled
+        // before it ran as dropped.
+        let outcome = match outcome {
+            Outcome::Stopped(StopReason::Cancelled) if self.v2() && !turn.taken => Outcome::Dropped,
+            Outcome::Stopped(_) if self.v2() => Outcome::Inserted(turn.prompt.id.clone()),
+            outcome => outcome,
+        };
+        if self.v2() && turn.taken {
+            // Its key was recorded when it was taken.
+        } else if let Some(key) = &turn.prompt.key {
             if signed_out {
                 // An error leaves the key unused; the agent may have recorded
                 // the id, so the resend goes under a new one.
                 self.keys.remove(key);
                 *self.retries.entry(key.clone()).or_default() += 1;
-            } else if !turn.taken && matches!(outcome, Outcome::Failed(_)) {
+            } else if (!turn.taken && matches!(outcome, Outcome::Failed(_)))
+                || outcome == Outcome::Dropped
+            {
                 // It failed before the agent took it, so it never ran and
                 // a resend may run it.
                 self.keys.remove(key);
@@ -526,6 +639,9 @@ impl Session {
                 request,
                 outcome: outcome.clone(),
             });
+        }
+        if self.v2() {
+            effects.push(Effect::State(Activity::Idle(ending)));
         }
         if signed_out {
             self.paused = true;
