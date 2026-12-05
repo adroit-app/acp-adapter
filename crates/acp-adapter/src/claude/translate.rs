@@ -64,6 +64,8 @@ impl PermissionCall {
 struct Tool {
     name: String,
     session: SessionId,
+    /// When the tool call started, in milliseconds since the epoch.
+    started: u64,
 }
 
 /// One Claude Code session's translation.
@@ -94,10 +96,27 @@ pub struct Claude {
     /// The answers given to questions Claude Code asked, by the tool use
     /// that asked them, until its result comes.
     answers: HashMap<String, Value>,
+    /// The time, in milliseconds since the epoch, for a message Claude Code
+    /// did not stamp.
+    clock: fn() -> u64,
+}
+
+/// Milliseconds since the epoch, now.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Claude {
     pub fn new(session: SessionId, cwd: PathBuf) -> Self {
+        Self::with_clock(session, cwd, now)
+    }
+
+    /// A translation that reads the time from `clock` when a message has no
+    /// timestamp of its own.
+    pub fn with_clock(session: SessionId, cwd: PathBuf, clock: fn() -> u64) -> Self {
         Self {
             session,
             cwd,
@@ -112,7 +131,16 @@ impl Claude {
             in_turn: false,
             sign_in: None,
             answers: HashMap::new(),
+            clock,
         }
+    }
+
+    /// When `message` happened: its timestamp, or now.
+    fn at(&self, message: &Value) -> u64 {
+        message["timestamp"]
+            .as_str()
+            .and_then(millis)
+            .unwrap_or_else(self.clock)
     }
 
     /// The session a message belongs to: a subagent's child session when
@@ -322,6 +350,7 @@ impl Claude {
             self.taken(id, events);
             return;
         }
+        let ended = self.at(message);
         for block in message["message"]["content"]
             .as_array()
             .into_iter()
@@ -359,9 +388,12 @@ impl Claude {
             }
             let session = tool.session.clone();
             let ended_subagent = tools::is_subagent(&tool.name);
+            let timed = timing(tool.started, Some(ended));
             events.push(self.update(
                 session.clone(),
-                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_string(), fields)),
+                SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(id.to_string(), fields).meta(timed),
+                ),
             ));
             if ended_subagent && let Some(child) = self.subagents.get(id) {
                 events.push(self.update(
@@ -442,6 +474,7 @@ impl Claude {
             self.sign_in = Some(advice);
             return;
         }
+        let at = self.at(message);
         let id = message["message"]["id"]
             .as_str()
             .unwrap_or_default()
@@ -464,13 +497,19 @@ impl Claude {
                         events.push(self.update(session.clone(), thought_chunk(&id, text)));
                     }
                 }
-                Some("tool_use") => self.tool_use(block, &session, events),
+                Some("tool_use") => self.tool_use(block, &session, at, events),
                 _ => {}
             }
         }
     }
 
-    fn tool_use(&mut self, block: &Value, session: &SessionId, events: &mut Vec<AgentEvent>) {
+    fn tool_use(
+        &mut self,
+        block: &Value,
+        session: &SessionId,
+        started: u64,
+        events: &mut Vec<AgentEvent>,
+    ) {
         let Some(id) = block["id"].as_str() else {
             return;
         };
@@ -484,6 +523,7 @@ impl Claude {
             Tool {
                 name: name.clone(),
                 session: session.clone(),
+                started,
             },
         );
         if name == tools::TODO_WRITE {
@@ -503,7 +543,8 @@ impl Claude {
                         .status(ToolCallStatus::InProgress)
                         .locations(described.locations)
                         .content(described.content)
-                        .raw_input(input.clone()),
+                        .raw_input(input.clone())
+                        .meta(timing(started, None)),
                 ),
             ),
         );
@@ -597,6 +638,49 @@ fn thought_chunk(id: &str, text: &str) -> SessionUpdate {
         ContentChunk::new(text.to_string().into())
             .message_id((!id.is_empty()).then(|| MessageId::new(format!("{id}/thinking")))),
     )
+}
+
+/// `_meta` saying when a tool call started and, once it has, ended.
+fn timing(started: u64, ended: Option<u64>) -> Meta {
+    let mut times = json!({ "startedAt": started });
+    if let Some(ended) = ended {
+        times["endedAt"] = json!(ended);
+    }
+    let mut meta = Meta::new();
+    meta.insert("acpAdapter".into(), times);
+    meta
+}
+
+/// An RFC 3339 time in UTC, as Claude Code stamps its messages
+/// (`2026-12-05T16:53:49.033Z`), in milliseconds since the epoch.
+pub(crate) fn millis(time: &str) -> Option<u64> {
+    let time = time.strip_suffix('Z')?;
+    let (date, clock) = time.split_once('T')?;
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+    let mut clock = clock.split(':').map(str::parse::<i64>);
+    let (hour, minute, second) = (
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+    );
+    let millis: i64 = if fraction.is_empty() {
+        0
+    } else {
+        format!("{:0<3}", &fraction[..fraction.len().min(3)])
+            .parse()
+            .ok()?
+    };
+    // Days from 1970-01-01 to the date, by the civil-from-days algorithm.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let total = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    u64::try_from(total * 1000 + millis).ok()
 }
 
 /// A prompt's content as Claude Code's user message content.

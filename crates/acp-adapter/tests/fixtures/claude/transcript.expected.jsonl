@@ -1,8 +1,8 @@
 {"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix the failing test"},"messageId":"p1"}}
 {"session":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Off-by-one, probably."},"messageId":"msg_1/thinking"}}
 {"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Running the tests."},"messageId":"msg_1"}}
-{"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bash","title":"cargo test","name":"Bash","kind":"execute","status":"in_progress","rawInput":{"command":"cargo test"}}}
-{"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","content":[{"type":"content","content":{"type":"text","text":"test result: ok"}}],"rawOutput":"test result: ok"}}
+{"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bash","title":"cargo test","name":"Bash","kind":"execute","status":"in_progress","rawInput":{"command":"cargo test"},"_meta":{"acpAdapter":{"startedAt":1796489644028}}}}
+{"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","content":[{"type":"content","content":{"type":"text","text":"test result: ok"}}],"rawOutput":"test result: ok","_meta":{"acpAdapter":{"startedAt":1796489644028,"endedAt":1796489645035}}}}
 {"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Thanks"},"messageId":"p2"}}
 {"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You're welcome."},"messageId":"msg_2"}}
 {"prompts":["p1","p2"]}

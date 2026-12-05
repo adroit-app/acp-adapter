@@ -12,6 +12,7 @@ use.
 | `_meta.acpAdapter.steer` | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
+| `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 
 These are a format acp-adapter defines for others, so they are described in
 full.
@@ -95,3 +96,15 @@ carries the count, whether or not the agent said what it thought:
 ```json
 { "_meta": { "acpAdapter": { "thinkingTokens": 12 } } }
 ```
+
+## Tool call times
+
+A tool call says when it started, and its final update when it ended, in
+milliseconds since the epoch. The times are the agent's own where it records
+them, so a replayed session shows the same durations as the live one.
+
+```json
+{ "_meta": { "acpAdapter": { "startedAt": 1796489629033, "endedAt": 1796489631500 } } }
+```
+
+The final update repeats `startedAt`, as v2 replaces `_meta` keys whole.

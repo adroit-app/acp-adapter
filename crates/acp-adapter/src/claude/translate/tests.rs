@@ -773,3 +773,56 @@ fn the_answer_to_a_question_is_its_result_in_a_structured_form() {
         ])
     );
 }
+
+#[test]
+fn a_tool_call_says_when_it_started_and_ended_from_claude_code_s_timestamps() {
+    let mut claude = claude();
+    let called = claude.message(
+        &json!({ "type": "assistant", "timestamp": "2026-12-05T16:53:49.033Z",
+        "message": { "id": "m1", "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } },
+        ] } }),
+    );
+    let [(_, SessionUpdate::ToolCall(call))] = &updates(&called)[..] else {
+        panic!("a tool call")
+    };
+    assert_eq!(
+        call.meta.as_ref().unwrap()["acpAdapter"],
+        json!({ "startedAt": 1_796_489_629_033_u64 })
+    );
+    let finished = claude.message(
+        &json!({ "type": "user", "timestamp": "2026-12-05T16:53:51.500Z",
+        "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": "a.rs" },
+        ] } }),
+    );
+    let [(_, SessionUpdate::ToolCallUpdate(update))] = &updates(&finished)[..] else {
+        panic!("an update")
+    };
+    assert_eq!(
+        update.meta.as_ref().unwrap()["acpAdapter"],
+        json!({ "startedAt": 1_796_489_629_033_u64, "endedAt": 1_796_489_631_500_u64 })
+    );
+}
+
+#[test]
+fn without_a_timestamp_a_tool_call_is_timed_by_the_clock() {
+    let mut claude = Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || 42);
+    let called = claude.message(
+        &json!({ "type": "assistant", "message": { "id": "m1", "content": [
+        { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } },
+    ] } }),
+    );
+    let [(_, SessionUpdate::ToolCall(call))] = &updates(&called)[..] else {
+        panic!("a tool call")
+    };
+    assert_eq!(call.meta.as_ref().unwrap()["acpAdapter"]["startedAt"], 42);
+}
+
+#[test]
+fn a_timestamp_is_read_as_milliseconds_since_the_epoch() {
+    assert_eq!(millis("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(millis("2000-03-01T00:00:01.5Z"), Some(951_868_801_500));
+    assert_eq!(millis("2026-12-05T16:53:49.033Z"), Some(1_796_489_629_033));
+    assert_eq!(millis("not a time"), None);
+}
