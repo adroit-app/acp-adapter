@@ -25,7 +25,10 @@ and continues it.
 - A subagent's work in a child session of its own, for a client that
   advertises `subagents`; otherwise its tool calls show on the session.
 - Context usage and cost after each turn.
-- Claude Code's slash commands as the session's available commands.
+- Claude Code's slash commands as the session's available commands: its
+  built-in commands, the user's and the project's skills and commands, and
+  those of its plugins, each with its description and the input it takes
+  once Claude Code has described them.
 
 ## Asking the user
 

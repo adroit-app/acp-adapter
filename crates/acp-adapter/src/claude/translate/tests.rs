@@ -602,3 +602,28 @@ fn every_chunk_names_its_message_and_thinking_is_a_message_of_its_own() {
         ]
     );
 }
+
+#[test]
+fn the_commands_claude_code_describes_are_offered_with_their_descriptions_and_input() {
+    let mut claude = claude();
+    let events = claude.message(&json!({
+        "type": "system", "subtype": "commands_changed", "commands": [
+            { "name": "compact", "description": "Free up context", "argumentHint": "<instructions>", "builtin": true },
+            { "name": "ai-memory", "description": "Read and write the notebook", "argumentHint": "", "descriptionEnding": " (user)" },
+            { "name": "pdf-viewer:open", "description": "Open a PDF", "plugin": "pdf-viewer" },
+        ],
+    }));
+    let [(_, SessionUpdate::AvailableCommandsUpdate(update))] = &updates(&events)[..] else {
+        panic!("commands: {events:?}")
+    };
+    let commands = serde_json::to_value(&update.available_commands).unwrap();
+    assert_eq!(commands[0]["name"], "compact");
+    assert_eq!(commands[0]["description"], "Free up context");
+    assert_eq!(commands[0]["input"]["hint"], "<instructions>");
+    assert_eq!(commands[1]["name"], "ai-memory");
+    assert!(
+        commands[1].get("input").is_none_or(Value::is_null),
+        "no hint, no input"
+    );
+    assert_eq!(commands[2]["name"], "pdf-viewer:open");
+}

@@ -12,11 +12,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
-    AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk, Cost,
-    EmbeddedResourceResource, IdleStateUpdate, MessageId, Meta, PermissionOption,
+    AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, ContentBlock, ContentChunk,
+    Cost, EmbeddedResourceResource, IdleStateUpdate, MessageId, Meta, PermissionOption,
     PermissionOptionKind, Plan, RunningStateUpdate, SessionId, SessionUpdate, StateUpdate,
     StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    UsageUpdate,
+    UnstructuredCommandInput, UsageUpdate,
 };
 use crate::adapter::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
@@ -264,6 +264,32 @@ impl Claude {
                         )),
                     ));
                 }
+            }
+            Some("system") if message["subtype"] == "commands_changed" => {
+                // The described list: built-in commands, skills and plugin
+                // commands, each with what it does and what it takes.
+                let commands: Vec<AvailableCommand> = message["commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|command| {
+                        let name = command["name"].as_str()?;
+                        let description = command["description"].as_str().unwrap_or_default();
+                        let hint = command["argumentHint"]
+                            .as_str()
+                            .filter(|hint| !hint.is_empty())
+                            .map(|hint| {
+                                AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+                                    hint,
+                                ))
+                            });
+                        Some(AvailableCommand::new(name, description).input(hint))
+                    })
+                    .collect();
+                events.push(self.update(
+                    self.session.clone(),
+                    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
+                ));
             }
             Some("command_lifecycle") if message["state"] == "started" => {
                 if let Some(id) = message["command_uuid"].as_str() {

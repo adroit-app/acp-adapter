@@ -32,6 +32,10 @@ pub fn update(update: &v1::SessionUpdate) -> Option<v2::SessionUpdate> {
             if let Some(commands) = value["availableCommands"].as_array_mut() {
                 for command in commands {
                     command["type"] = json!("command");
+                    // v2 names the kind of input a command takes.
+                    if command["input"].is_object() {
+                        command["input"]["type"] = json!("text");
+                    }
                 }
             }
         }
@@ -109,9 +113,19 @@ mod tests {
         let commands =
             v1::SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
                 AvailableCommand::new("review", ""),
+                AvailableCommand::new("compact", "Free up context").input(
+                    crate::acp::v1::schema::AvailableCommandInput::Unstructured(
+                        crate::acp::v1::schema::UnstructuredCommandInput::new("<instructions>"),
+                    ),
+                ),
             ]));
         let value = serde_json::to_value(update(&commands).expect("converted")).unwrap();
         assert_eq!(value["availableCommands"][0]["type"], "command");
         assert_eq!(value["availableCommands"][0]["name"], "review");
+        assert_eq!(value["availableCommands"][1]["input"]["type"], "text");
+        assert_eq!(
+            value["availableCommands"][1]["input"]["hint"],
+            "<instructions>"
+        );
     }
 }
