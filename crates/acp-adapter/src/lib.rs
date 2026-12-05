@@ -28,6 +28,7 @@
 
 pub mod adapter;
 pub mod claude;
+pub mod revision;
 pub mod wrap;
 
 /// The ACP SDK this crate speaks through, so that users name the same
@@ -36,3 +37,4 @@ pub use agent_client_protocol as acp;
 
 pub use adapter::{Adapter, Backend};
 pub use claude::ClaudeConfig;
+pub use revision::{AcpRevision, acp_revision};

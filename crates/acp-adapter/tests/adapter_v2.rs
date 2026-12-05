@@ -1,0 +1,260 @@
+//! The adapter as an ACP v2 client sees it, in-process, with a scripted
+//! agent behind it.
+#![cfg(feature = "v2")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use acp_adapter::acp::schema::ProtocolVersion;
+use acp_adapter::acp::v1::schema::{
+    ContentBlock, ContentChunk, MessageId, SessionUpdate, StopReason,
+};
+use acp_adapter::acp::v2::schema as v2;
+use acp_adapter::acp::{BoxFuture, Client};
+use acp_adapter::adapter::{
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An agent that takes each prompt at once and answers with its text. A
+/// prompt saying "wait" ends its turn only when `finish` is told.
+struct Scripted {
+    finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+}
+
+impl Backend for Scripted {
+    fn info(&self) -> AgentInfo {
+        AgentInfo {
+            name: "scripted".into(),
+            title: None,
+            version: "0".into(),
+            load_session: false,
+            image: false,
+            embedded_context: false,
+            auth_methods: Vec::new(),
+            logout: false,
+        }
+    }
+
+    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
+        let (commands, mut commanded) = mpsc::unbounded_channel::<AgentCommand>();
+        let (events, received) = mpsc::unbounded_channel();
+        let (finish, mut finished) = mpsc::unbounded_channel::<()>();
+        *self.finish.lock().unwrap() = Some(finish);
+        let session = open.session_id.clone();
+        tokio::spawn(async move {
+            while let Some(command) = commanded.recv().await {
+                if let AgentCommand::Prompt { id, prompt } = command {
+                    let _ = events.send(AgentEvent::Taken { id: id.clone() });
+                    let text = match &prompt[0] {
+                        ContentBlock::Text(text) => text.text.clone(),
+                        _ => String::new(),
+                    };
+                    let _ = events.send(AgentEvent::Update {
+                        session: session.clone(),
+                        update: SessionUpdate::AgentMessageChunk(
+                            ContentChunk::new(format!("echo: {text}").into())
+                                .message_id(MessageId::new(format!("reply-{id}"))),
+                        ),
+                    });
+                    if text == "wait" {
+                        let _ = finished.recv().await;
+                    }
+                    let _ = events.send(AgentEvent::TurnEnded {
+                        stop: StopReason::EndTurn,
+                    });
+                }
+            }
+        });
+        Box::pin(async move {
+            Ok(Opened {
+                link: AgentLink {
+                    commands,
+                    events: received,
+                },
+                history: Vec::new(),
+                prompts: Vec::new(),
+            })
+        })
+    }
+}
+
+fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
+    let finish = Arc::new(Mutex::new(None));
+    (
+        Scripted {
+            finish: finish.clone(),
+        },
+        finish,
+    )
+}
+
+fn initialize() -> v2::InitializeRequest {
+    v2::InitializeRequest::new(ProtocolVersion::V2, v2::Implementation::new("test", "0"))
+}
+
+fn prompt(session: &v2::SessionId, text: &str) -> v2::PromptRequest {
+    v2::PromptRequest::new(
+        session.clone(),
+        vec![v2::ContentBlock::from(text.to_string())],
+    )
+}
+
+/// The updates a client was sent, as JSON, in order.
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+async fn run(
+    backend: Scripted,
+    body: impl AsyncFnOnce(
+        acp_adapter::acp::v2::ConnectionTo<acp_adapter::acp::Agent>,
+    ) -> Result<(), acp_adapter::acp::Error>
+    + Send
+    + 'static,
+) -> Vec<Value> {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    let client = Client
+        .v2()
+        .on_receive_notification(
+            async move |notification: v2::UpdateSessionNotification, _cx| {
+                saw.lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&notification.update).unwrap());
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), body);
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    seen.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_v2_client_is_served_v2_and_told_the_revision() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(init.protocol_version, ProtocolVersion::V2);
+        let meta = serde_json::to_value(&init.meta).unwrap();
+        assert_eq!(
+            meta["acpAdapter"]["acp"]["v2Revision"],
+            acp_adapter::revision::SCHEMA_VERSION
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_prompt_is_answered_with_its_message_and_the_turn_runs_then_goes_idle() {
+    let (backend, _) = scripted();
+    let message = Arc::new(Mutex::new(String::new()));
+    let answered = message.clone();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let response = cx
+            .send_request(prompt(&session.session_id, "hi"))
+            .block_task()
+            .await?;
+        *answered.lock().unwrap() = response.message_id.0.to_string();
+        // Wait for the turn to end before closing the connection.
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let kinds: Vec<String> = seen
+        .iter()
+        .map(|update| {
+            let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+            match update["state"].as_str() {
+                Some(state) => format!("{kind}:{state}"),
+                None => kind.to_string(),
+            }
+        })
+        .collect();
+    assert_eq!(kinds[0], "state_update:idle", "a new session is idle");
+    assert!(
+        kinds.contains(&"state_update:running".to_string()),
+        "{kinds:?}"
+    );
+    let inserted = seen
+        .iter()
+        .find(|update| update["sessionUpdate"] == "user_message")
+        .expect("the prompt is told as inserted");
+    assert_eq!(inserted["messageId"], *message.lock().unwrap());
+    assert!(
+        seen.iter()
+            .any(|update| update["sessionUpdate"] == "agent_message_chunk")
+    );
+    assert_eq!(kinds.last().unwrap(), "state_update:idle");
+}
+
+#[tokio::test]
+async fn a_prompt_resent_with_its_key_gets_the_same_message() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let key = v2::IdempotencyKey::new("k1").unwrap();
+        let first = cx
+            .send_request(prompt(&session.session_id, "hi").idempotency_key(key.clone()))
+            .block_task()
+            .await?;
+        let again = cx
+            .send_request(prompt(&session.session_id, "hi").idempotency_key(key))
+            .block_task()
+            .await?;
+        assert_eq!(first.message_id, again.message_id);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_prompt_held_behind_a_turn_is_dropped_by_cancel_as_a_cancelled_request() {
+    let (backend, finish) = scripted();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        let held = cx.send_request(prompt(&id, "later"));
+        // Let the held prompt reach the adapter before cancelling.
+        cx.send_request(acp_adapter::adapter::ext::QueueListRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone()),
+        })
+        .block_task()
+        .await?;
+        cx.send_notification(v2::CancelSessionNotification::new(id.clone()))?;
+        let error = held
+            .block_task()
+            .await
+            .expect_err("dropped before insertion");
+        assert_eq!(
+            error.code,
+            acp_adapter::acp::Error::request_cancelled().code
+        );
+        let finish = finish.lock().unwrap().clone().expect("opened");
+        let _ = finish.send(());
+        Ok(())
+    })
+    .await;
+}

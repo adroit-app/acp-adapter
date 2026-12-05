@@ -116,6 +116,49 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
         self,
         client: impl ConnectTo<Agent>,
     ) -> Result<(), agent_client_protocol::Error> {
+        let v1 = V1Front {
+            backend: self.backend.clone(),
+        };
+        #[cfg(feature = "v2")]
+        {
+            // The client's initialize picks the version for the connection.
+            let v2 = crate::adapter::v2::V2Front {
+                backend: self.backend,
+            };
+            Agent
+                .protocol_router()
+                .with_v1(v1)
+                .with_v2(v2)
+                .connect_to(client)
+                .await
+        }
+        #[cfg(not(feature = "v2"))]
+        {
+            v1.connect_to(client).await
+        }
+    }
+}
+
+/// The `_meta` of an `initialize` response: which ACP acp-adapter speaks.
+pub(crate) fn revision_meta() -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "acpAdapter".into(),
+        json!({ "acp": crate::revision::acp_revision().to_json() }),
+    );
+    meta
+}
+
+/// The v1 implementation of the adapter's ACP Agent.
+struct V1Front<B> {
+    backend: Arc<B>,
+}
+
+impl<B: Backend> ConnectTo<Client> for V1Front<B> {
+    async fn connect_to(
+        self,
+        client: impl ConnectTo<Agent>,
+    ) -> Result<(), agent_client_protocol::Error> {
         let (inbox, mut received) = mpsc::unbounded_channel::<Inbox>();
         let builder = Agent
             .v1()
@@ -371,7 +414,8 @@ impl<B: Backend> State<B> {
                         .auth(auth),
                 )
                 .auth_methods(auth_methods)
-                .agent_info(implementation),
+                .agent_info(implementation)
+                .meta(revision_meta()),
         )
     }
 
@@ -710,7 +754,15 @@ pub fn choice_elicitation(
 
 /// The answer an elicitation response gives to `questions`.
 pub fn choice_answer(response: &CreateElicitationResponse, questions: &[ChoiceQuestion]) -> Answer {
-    let response = serde_json::to_value(response).unwrap_or_default();
+    choice_answer_value(
+        &serde_json::to_value(response).unwrap_or_default(),
+        questions,
+    )
+}
+
+/// The answer an elicitation response, in its wire form, gives to
+/// `questions`; the form is the same in both protocol versions.
+pub(crate) fn choice_answer_value(response: &Value, questions: &[ChoiceQuestion]) -> Answer {
     if response["action"] != "accept" {
         return Answer::Cancelled;
     }

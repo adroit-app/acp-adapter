@@ -1,0 +1,775 @@
+//! The ACP v2 front: the same sessions as v1, told the v2 way. A prompt is
+//! answered when the agent takes it, with the message id it was taken as;
+//! the session reports `running`, `requires_action` and `idle`; a resent
+//! prompt is recognised by its `idempotencyKey`; `session/resume` replays
+//! the agent's history; `session/close` ends the session.
+//!
+//! What v2 has no equivalent for stays acp-adapter's own extension: the
+//! queue methods and `_meta.acpAdapter.steer`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agent_client_protocol::v2::schema as v2;
+use agent_client_protocol::v2::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::acp::v1::schema as v1;
+use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
+use crate::adapter::convert;
+use crate::adapter::ext::{
+    HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
+    QueueRemoveRequest, QueueRemoveResponse,
+};
+use crate::adapter::server::{AgentLink, Backend, Open, choice_elicitation, revision_meta};
+use crate::adapter::session::{
+    Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
+};
+
+/// The v2 implementation of the adapter's ACP Agent, for
+/// [`crate::adapter::Adapter`] to route v2 connections to.
+pub(crate) struct V2Front<B> {
+    pub(crate) backend: Arc<B>,
+}
+
+enum Inbox {
+    Initialize(
+        Box<v2::InitializeRequest>,
+        Responder<v2::InitializeResponse>,
+    ),
+    New(
+        Box<v2::NewSessionRequest>,
+        Responder<v2::NewSessionResponse>,
+    ),
+    Resume(
+        Box<v2::ResumeSessionRequest>,
+        Responder<v2::ResumeSessionResponse>,
+    ),
+    Close(v2::CloseSessionRequest, Responder<v2::CloseSessionResponse>),
+    List(Responder<v2::ListSessionsResponse>),
+    Prompt(v2::PromptRequest, Responder<v2::PromptResponse>),
+    Cancel(v2::CancelSessionNotification),
+    QueueList(QueueListRequest, Responder<QueueListResponse>),
+    QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
+    Agent(v1::SessionId, AgentEvent),
+    Answered(v1::SessionId, AskId, Answer),
+}
+
+fn deliver(inbox: &mpsc::UnboundedSender<Inbox>, message: Inbox) -> crate::acp::Result<()> {
+    inbox
+        .send(message)
+        .map_err(|_| crate::acp::Error::internal_error().data("the adapter stopped"))
+}
+
+impl<B: Backend> ConnectTo<Client> for V2Front<B> {
+    async fn connect_to(self, client: impl ConnectTo<Agent>) -> crate::acp::Result<()> {
+        let (inbox, mut received) = mpsc::unbounded_channel::<Inbox>();
+        macro_rules! forward {
+            ($request:ty, $variant:expr) => {{
+                let inbox = inbox.clone();
+                async move |request: $request, responder, _cx| {
+                    deliver(&inbox, $variant(request, responder))
+                }
+            }};
+        }
+        let backend = self.backend.clone();
+        let builder = Agent
+            .v2()
+            .name("acp-adapter")
+            .on_receive_request(
+                forward!(v2::InitializeRequest, |request, responder| {
+                    Inbox::Initialize(Box::new(request), responder)
+                }),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(v2::NewSessionRequest, |request, responder| Inbox::New(
+                    Box::new(request),
+                    responder
+                )),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(
+                    v2::ResumeSessionRequest,
+                    |request, responder| Inbox::Resume(Box::new(request), responder)
+                ),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(v2::CloseSessionRequest, Inbox::Close),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(v2::ListSessionsRequest, |_request, responder| Inbox::List(
+                    responder
+                )),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(v2::PromptRequest, Inbox::Prompt),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(QueueListRequest, Inbox::QueueList),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(QueueRemoveRequest, Inbox::QueueRemove),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let backend = backend.clone();
+                    async move |_request: v2::LogoutAuthRequest,
+                                responder: Responder<v2::LogoutAuthResponse>,
+                                _cx| {
+                        if !backend.info().logout {
+                            return responder
+                                .respond_with_error(crate::acp::Error::method_not_found());
+                        }
+                        let logout = backend.logout();
+                        tokio::spawn(async move {
+                            let _ = match logout.await {
+                                Ok(()) => responder.respond(v2::LogoutAuthResponse::new()),
+                                Err(error) => responder.respond_with_error(error),
+                            };
+                        });
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                {
+                    let inbox = inbox.clone();
+                    async move |notification: v2::CancelSessionNotification, _cx| {
+                        deliver(&inbox, Inbox::Cancel(notification))
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            );
+        builder
+            .connect_with(client, async move |cx| {
+                let mut state = State {
+                    backend,
+                    cx: cx.clone(),
+                    inbox,
+                    elicitation: false,
+                    sessions: HashMap::new(),
+                    prompts: HashMap::new(),
+                    next_request: 0,
+                };
+                loop {
+                    tokio::select! {
+                        message = received.recv() => match message {
+                            Some(message) => state.handle(message).await,
+                            None => break,
+                        },
+                        () = cx.incoming_closed() => break,
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+struct Live {
+    session: Session,
+    commands: mpsc::UnboundedSender<AgentCommand>,
+    cwd: PathBuf,
+}
+
+struct State<B> {
+    backend: Arc<B>,
+    cx: ConnectionTo<Client>,
+    inbox: mpsc::UnboundedSender<Inbox>,
+    elicitation: bool,
+    sessions: HashMap<v1::SessionId, Live>,
+    prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
+    next_request: u64,
+}
+
+/// v2's subagent sessions need no capability, so every v2 client takes them.
+const VIEW: ClientView = ClientView {
+    subagents: true,
+    protocol: Protocol::V2,
+};
+
+fn session_id(id: &v2::SessionId) -> v1::SessionId {
+    v1::SessionId::new(id.0.clone())
+}
+
+fn v2_session(id: &v1::SessionId) -> v2::SessionId {
+    v2::SessionId::new(id.0.clone())
+}
+
+fn not_found(id: &v1::SessionId) -> crate::acp::Error {
+    v2::Error::session_not_found(v2_session(id)).into()
+}
+
+/// A v2 prompt's content as the v1 blocks translations take. The block
+/// shapes acp-adapter takes are the same in both.
+fn prompt_v1(prompt: &[v2::ContentBlock]) -> Vec<v1::ContentBlock> {
+    prompt
+        .iter()
+        .filter_map(|block| convert::from_json(serde_json::to_value(block).ok()?))
+        .collect()
+}
+
+/// The `state_update` for `activity`.
+pub fn state_update(activity: &Activity) -> Option<v2::SessionUpdate> {
+    let value = match activity {
+        Activity::Running => json!({ "sessionUpdate": "state_update", "state": "running" }),
+        Activity::RequiresAction => {
+            json!({ "sessionUpdate": "state_update", "state": "requires_action" })
+        }
+        Activity::Idle(Ending::Stopped(stop)) => {
+            json!({ "sessionUpdate": "state_update", "state": "idle", "stopReason": stop })
+        }
+        Activity::Idle(Ending::Failed(error)) => json!({
+            "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
+            "error": { "code": -32603, "message": "Internal error", "data": error },
+        }),
+        Activity::Idle(Ending::AuthRequired(error)) => json!({
+            "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
+            "error": { "code": -32000, "message": "Authentication required", "data": error },
+        }),
+    };
+    convert::from_json(value)
+}
+
+impl<B: Backend> State<B> {
+    async fn handle(&mut self, message: Inbox) {
+        let result = match message {
+            Inbox::Initialize(request, responder) => self.initialize(*request, responder),
+            Inbox::New(request, responder) => self.new_session(*request, responder).await,
+            Inbox::Resume(request, responder) => self.resume(*request, responder).await,
+            Inbox::Close(request, responder) => {
+                let id = session_id(&request.session_id);
+                self.with_session(&id, Session::close);
+                // Dropping the link ends the agent's process.
+                self.sessions.remove(&id);
+                responder.respond(v2::CloseSessionResponse::new())
+            }
+            Inbox::List(responder) => {
+                let sessions = self
+                    .sessions
+                    .iter()
+                    .filter_map(|(id, live)| {
+                        convert::from_json::<v2::SessionInfo>(
+                            json!({ "sessionId": id.0, "cwd": live.cwd }),
+                        )
+                    })
+                    .collect();
+                responder.respond(v2::ListSessionsResponse::new(sessions))
+            }
+            Inbox::Prompt(request, responder) => self.prompt(request, responder),
+            Inbox::Cancel(notification) => {
+                self.with_session(&session_id(&notification.session_id), Session::cancel);
+                Ok(())
+            }
+            Inbox::QueueList(request, responder) => match self.sessions.get(&request.session_id) {
+                Some(live) => responder.respond(QueueListResponse {
+                    prompts: live
+                        .session
+                        .held()
+                        .into_iter()
+                        .map(HeldPrompt::from)
+                        .collect(),
+                }),
+                None => responder.respond_with_error(not_found(&request.session_id)),
+            },
+            Inbox::QueueRemove(request, responder) => {
+                if !self.sessions.contains_key(&request.session_id) {
+                    responder.respond_with_error(not_found(&request.session_id))
+                } else {
+                    let id = PromptId(request.prompt_id);
+                    let mut removed = false;
+                    self.with_session(&request.session_id, |session| {
+                        let effects = session.withdraw(&id);
+                        removed = effects.is_some();
+                        effects.unwrap_or_default()
+                    });
+                    responder.respond(QueueRemoveResponse { removed })
+                }
+            }
+            Inbox::Agent(session, event) => {
+                self.with_session(&session, |live| live.agent(event));
+                Ok(())
+            }
+            Inbox::Answered(session, ask, answer) => {
+                self.with_session(&session, |live| live.answered(ask, answer));
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not answer the client");
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        request: v2::InitializeRequest,
+        responder: Responder<v2::InitializeResponse>,
+    ) -> crate::acp::Result<()> {
+        let capabilities = &request.capabilities;
+        self.elicitation = capabilities
+            .elicitation
+            .as_ref()
+            .is_some_and(|elicitation| elicitation.form.is_some());
+        let terminal = capabilities
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.terminal.is_some());
+        let info = self.backend.info();
+        let mut implementation = v2::Implementation::new(info.name, info.version);
+        if let Some(title) = info.title {
+            implementation = implementation.title(title);
+        }
+        let mut prompt = v2::PromptCapabilities::new();
+        if info.image {
+            prompt = prompt.image(v2::PromptImageCapabilities::new());
+        }
+        if info.embedded_context {
+            prompt = prompt.embedded_context(v2::PromptEmbeddedContextCapabilities::new());
+        }
+        let auth_methods = if terminal {
+            info.auth_methods
+                .into_iter()
+                .map(|method| {
+                    v2::AuthMethod::Terminal(
+                        v2::AuthMethodTerminal::new(method.id.0.to_string(), method.name)
+                            .description(method.description)
+                            .args(method.args),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        responder.respond(
+            v2::InitializeResponse::new(request.protocol_version, implementation)
+                .capabilities(
+                    v2::AgentCapabilities::new()
+                        .session(v2::SessionCapabilities::new().prompt(prompt)),
+                )
+                .auth_methods(auth_methods)
+                .meta(revision_meta()),
+        )
+    }
+
+    async fn new_session(
+        &mut self,
+        request: v2::NewSessionRequest,
+        responder: Responder<v2::NewSessionResponse>,
+    ) -> crate::acp::Result<()> {
+        let id = self.backend.new_session_id();
+        let open = Open {
+            session_id: id.clone(),
+            cwd: request.cwd.into_inner(),
+            mcp_servers: mcp_servers(&request.mcp_servers),
+            load: false,
+        };
+        match self.open(open).await {
+            Ok(_) => {
+                responder.respond(v2::NewSessionResponse::new(v2_session(&id)))?;
+                self.tell(
+                    &id,
+                    Activity::Idle(Ending::Stopped(v1::StopReason::EndTurn)),
+                )
+            }
+            Err(error) => responder.respond_with_error(error),
+        }
+    }
+
+    async fn resume(
+        &mut self,
+        request: v2::ResumeSessionRequest,
+        responder: Responder<v2::ResumeSessionResponse>,
+    ) -> crate::acp::Result<()> {
+        let id = session_id(&request.session_id);
+        let replay = request.replay_from.is_some();
+        if self.sessions.contains_key(&id) {
+            // Already open on this connection: only the current state.
+            let busy = self
+                .sessions
+                .get(&id)
+                .is_some_and(|live| live.session.busy());
+            if replay {
+                self.send(
+                    &id,
+                    v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
+                )?;
+            }
+            self.tell(&id, if busy { Activity::Running } else { idle() })?;
+            return responder.respond(v2::ResumeSessionResponse::new());
+        }
+        let open = Open {
+            session_id: id.clone(),
+            cwd: request.cwd.into_inner(),
+            mcp_servers: mcp_servers(&request.mcp_servers),
+            load: true,
+        };
+        match self.open(open).await {
+            Ok(history) => {
+                if replay {
+                    for (session, update) in history {
+                        if let Some(update) = convert::update(&update) {
+                            self.send(&session, update)?;
+                        }
+                    }
+                    self.send(
+                        &id,
+                        v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
+                    )?;
+                }
+                self.tell(&id, idle())?;
+                responder.respond(v2::ResumeSessionResponse::new())
+            }
+            Err(error) => responder.respond_with_error(error),
+        }
+    }
+
+    async fn open(
+        &mut self,
+        open: Open,
+    ) -> Result<Vec<(v1::SessionId, v1::SessionUpdate)>, crate::acp::Error> {
+        let id = open.session_id.clone();
+        let cwd = open.cwd.clone();
+        let opened = self.backend.open(open).await?;
+        let mut session = Session::new(id.clone(), VIEW);
+        session.remember(opened.prompts);
+        let AgentLink {
+            commands,
+            mut events,
+        } = opened.link;
+        let inbox = self.inbox.clone();
+        let forwarded = id.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if inbox.send(Inbox::Agent(forwarded.clone(), event)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.sessions.insert(
+            id,
+            Live {
+                session,
+                commands,
+                cwd,
+            },
+        );
+        Ok(opened.history)
+    }
+
+    fn prompt(
+        &mut self,
+        request: v2::PromptRequest,
+        responder: Responder<v2::PromptResponse>,
+    ) -> crate::acp::Result<()> {
+        let id = session_id(&request.session_id);
+        if !self.sessions.contains_key(&id) {
+            return responder.respond_with_error(not_found(&id));
+        }
+        let meta = PromptMeta::read(request.meta.as_ref());
+        let request_id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.prompts.insert(request_id, responder);
+        let submit = Submit {
+            prompt: prompt_v1(&request.prompt),
+            key: request.idempotency_key.map(|key| key.as_ref().to_string()),
+            steer: meta.steer,
+        };
+        self.with_session(&id, |session| session.prompt(request_id, submit));
+        Ok(())
+    }
+
+    fn with_session(&mut self, id: &v1::SessionId, step: impl FnOnce(&mut Session) -> Vec<Effect>) {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
+        for effect in step(&mut live.session) {
+            if let Err(error) = self.carry_out(id, effect) {
+                tracing::warn!(%error, "could not carry out an effect");
+            }
+        }
+    }
+
+    fn send(&self, session: &v1::SessionId, update: v2::SessionUpdate) -> crate::acp::Result<()> {
+        self.cx
+            .send_notification(v2::UpdateSessionNotification::new(
+                v2_session(session),
+                update,
+            ))
+    }
+
+    fn tell(&self, session: &v1::SessionId, activity: Activity) -> crate::acp::Result<()> {
+        match state_update(&activity) {
+            Some(update) => self.send(session, update),
+            None => Ok(()),
+        }
+    }
+
+    fn carry_out(&mut self, id: &v1::SessionId, effect: Effect) -> crate::acp::Result<()> {
+        match effect {
+            Effect::Respond { request, outcome } => {
+                let Some(responder) = self.prompts.remove(&request) else {
+                    return Ok(());
+                };
+                match outcome {
+                    Outcome::Inserted(message) => {
+                        responder.respond(v2::PromptResponse::new(v2::MessageId::new(message.0)))
+                    }
+                    Outcome::Dropped | Outcome::Stopped(_) => {
+                        responder.respond_with_error(crate::acp::Error::request_cancelled())
+                    }
+                    Outcome::Failed(error) => responder
+                        .respond_with_error(crate::acp::Error::internal_error().data(error)),
+                    Outcome::Invalid(error) => responder
+                        .respond_with_error(crate::acp::Error::invalid_params().data(error)),
+                    Outcome::AuthRequired(error) => {
+                        responder.respond_with_error(crate::acp::Error::auth_required().data(error))
+                    }
+                }
+            }
+            Effect::Inserted {
+                id: message,
+                prompt,
+            } => {
+                let content: Vec<Value> = prompt
+                    .iter()
+                    .filter_map(|block| serde_json::to_value(block).ok())
+                    .collect();
+                match convert::from_json(json!({
+                    "sessionUpdate": "user_message", "messageId": message.0, "content": content,
+                })) {
+                    Some(update) => self.send(id, update),
+                    None => Ok(()),
+                }
+            }
+            Effect::State(activity) => self.tell(id, activity),
+            Effect::Update { session, update } => match convert::update(&update) {
+                Some(update) => self.send(&session, update),
+                None => Ok(()),
+            },
+            Effect::Agent(command) => {
+                if let Some(live) = self.sessions.get(id) {
+                    let _ = live.commands.send(command);
+                }
+                Ok(())
+            }
+            Effect::QueueChanged => {
+                let prompts = self
+                    .sessions
+                    .get(id)
+                    .map(|live| {
+                        live.session
+                            .held()
+                            .into_iter()
+                            .map(HeldPrompt::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.cx.send_notification(QueueChangedNotification {
+                    session_id: id.clone(),
+                    prompts,
+                })
+            }
+            Effect::Ask { ask, question } => {
+                let cx = self.cx.clone();
+                let inbox = self.inbox.clone();
+                let session = id.clone();
+                let elicitation = self.elicitation;
+                tokio::spawn(async move {
+                    let answer = ask_client(&cx, question, elicitation).await;
+                    let _ = inbox.send(Inbox::Answered(session, ask, answer));
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
+fn idle() -> Activity {
+    Activity::Idle(Ending::Stopped(v1::StopReason::EndTurn))
+}
+
+/// The client's MCP servers as the backend takes them. The shapes are the
+/// same in both versions.
+fn mcp_servers(servers: &[v2::McpServer]) -> Vec<v1::McpServer> {
+    servers
+        .iter()
+        .filter_map(|server| convert::from_json(serde_json::to_value(server).ok()?))
+        .collect()
+}
+
+/// The v2 permission request for a v1 tool call and options.
+pub fn permission_request(
+    session: &v1::SessionId,
+    tool_call: &v1::ToolCallUpdate,
+    options: &[v1::PermissionOption],
+) -> Option<v2::RequestPermissionRequest> {
+    let call = convert::tool_call(tool_call)?;
+    let title = tool_call
+        .fields
+        .title
+        .clone()
+        .unwrap_or_else(|| "Allow this tool call?".to_string());
+    convert::from_json(json!({
+        "sessionId": session.0,
+        "title": title,
+        "subject": { "type": "tool_call", "toolCall": call },
+        "options": options,
+    }))
+}
+
+/// The option the user picked in a v2 permission response, if any.
+fn selected(response: &v2::RequestPermissionResponse) -> Option<String> {
+    let value = serde_json::to_value(response).ok()?;
+    (value["outcome"]["outcome"] == "selected")
+        .then(|| value["outcome"]["optionId"].as_str().map(str::to_string))
+        .flatten()
+}
+
+async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
+    match question {
+        Question::Permission {
+            session,
+            tool_call,
+            options,
+            ..
+        } => {
+            let Some(request) = permission_request(&session, &tool_call, &options) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => match selected(&response) {
+                    Some(option) => Answer::Selected { option },
+                    None => Answer::Cancelled,
+                },
+                Err(_) => Answer::Cancelled,
+            }
+        }
+        Question::Choice {
+            session,
+            tool_call,
+            questions,
+        } if elicitation => {
+            let request = choice_elicitation(&session, &tool_call.tool_call_id.0, &questions);
+            let Some(request) = convert::from_json::<v2::CreateElicitationRequest>(request) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => {
+                    let response = serde_json::to_value(response).unwrap_or_default();
+                    crate::adapter::server::choice_answer_value(&response, &questions)
+                }
+                Err(_) => Answer::Cancelled,
+            }
+        }
+        Question::Choice {
+            session,
+            tool_call,
+            questions,
+        } => {
+            let Some(first) = questions.first() else {
+                return Answer::Chosen {
+                    answers: Vec::new(),
+                };
+            };
+            let mut options: Vec<v1::PermissionOption> = first
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    v1::PermissionOption::new(
+                        format!("choice-{index}"),
+                        option.label.clone(),
+                        v1::PermissionOptionKind::AllowOnce,
+                    )
+                })
+                .collect();
+            options.push(v1::PermissionOption::new(
+                "dismiss",
+                "Dismiss",
+                v1::PermissionOptionKind::RejectOnce,
+            ));
+            let Some(request) = permission_request(&session, &tool_call, &options) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => selected(&response)
+                    .and_then(|option| {
+                        option
+                            .strip_prefix("choice-")
+                            .and_then(|index| index.parse::<usize>().ok())
+                    })
+                    .and_then(|index| first.options.get(index))
+                    .map(|option| {
+                        let mut answers = vec![vec![option.label.clone()]];
+                        answers.resize(questions.len(), Vec::new());
+                        Answer::Chosen { answers }
+                    })
+                    .unwrap_or(Answer::Cancelled),
+                Err(_) => Answer::Cancelled,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_activity_has_a_v2_state_update() {
+        for activity in [
+            Activity::Running,
+            Activity::RequiresAction,
+            Activity::Idle(Ending::Stopped(v1::StopReason::Cancelled)),
+            Activity::Idle(Ending::Failed("boom".into())),
+            Activity::Idle(Ending::AuthRequired("Not logged in".into())),
+        ] {
+            assert!(state_update(&activity).is_some(), "{activity:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_needed_a_sign_in_ends_idle_with_auth_required() {
+        let update = state_update(&Activity::Idle(Ending::AuthRequired(
+            "Not logged in".into(),
+        )))
+        .unwrap();
+        let value = serde_json::to_value(update).unwrap();
+        assert_eq!(value["stopReason"], "error");
+        assert_eq!(value["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn a_permission_request_names_its_tool_call_as_the_subject() {
+        let request = permission_request(
+            &v1::SessionId::new("s"),
+            &v1::ToolCallUpdate::new(
+                "t1",
+                v1::ToolCallUpdateFields::new().title("Run ls".to_string()),
+            ),
+            &[v1::PermissionOption::new(
+                "allow",
+                "Allow",
+                v1::PermissionOptionKind::AllowOnce,
+            )],
+        )
+        .expect("a v2 request");
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["title"], "Run ls");
+        assert_eq!(value["subject"]["type"], "tool_call");
+        assert_eq!(value["subject"]["toolCall"]["toolCallId"], "t1");
+        assert_eq!(value["options"][0]["optionId"], "allow");
+    }
+}
