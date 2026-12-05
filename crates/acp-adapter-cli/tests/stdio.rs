@@ -69,3 +69,17 @@ async fn acp_adapter_wrap_passes_an_acp_agent_through_on_stdio() {
     let name = initialize_and_prompt(agent, std::env::temp_dir()).await;
     assert_eq!(name.as_deref(), Some("echo-agent"));
 }
+
+#[test]
+fn acp_adapter_claude_login_runs_claude_auth_login_in_the_terminal_and_exits() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
+        .args(["claude", "--login", "--console", "--claude"])
+        .arg(library_fixture("claude/fake-claude"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "auth login: --console"
+    );
+}

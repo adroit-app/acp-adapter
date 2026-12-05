@@ -45,6 +45,15 @@ enum Agent {
         /// The `claude` program.
         #[arg(long, default_value = "claude")]
         claude: PathBuf,
+        /// Sign Claude Code in (`claude auth login`) in this terminal and
+        /// exit, instead of serving ACP. ACP clients run this for the
+        /// adapter's terminal login methods.
+        #[arg(long)]
+        login: bool,
+        /// With `--login`, sign in with an Anthropic Console account rather
+        /// than a Claude subscription.
+        #[arg(long, requires = "login")]
+        console: bool,
         /// More arguments for Claude Code.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -62,6 +71,15 @@ async fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    if let Some(Agent::Claude {
+        login: true,
+        console,
+        claude: program,
+        ..
+    }) = &cli.agent
+    {
+        return login(program, *console).await;
+    }
     let result = match (cli.wrap, cli.agent) {
         (true, _) => {
             let (program, args) = cli.command.split_first().expect("required by clap");
@@ -83,6 +101,7 @@ async fn main() -> ExitCode {
                 permission_mode,
                 claude: program,
                 args,
+                ..
             }),
         ) => match std::env::current_exe() {
             Ok(exe) => {
@@ -92,6 +111,7 @@ async fn main() -> ExitCode {
                 config.resume = resume;
                 config.permission_mode = permission_mode;
                 config.args = args;
+                config.login_methods = claude::auth::login_methods(&[]);
                 claude::adapter(config)
                     .connect_to(Stdio::new())
                     .await
@@ -112,6 +132,30 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Runs Claude Code's own login in this terminal and exits as it did.
+async fn login(program: &std::path::Path, console: bool) -> ExitCode {
+    let (program, args) = claude::auth::login_command(program, console);
+    match tokio::process::Command::new(&program)
+        .args(&args)
+        .status()
+        .await
+    {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!(
+                "acp-adapter: `{} {}` failed: {status}",
+                program.display(),
+                args.join(" ")
+            );
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("acp-adapter: could not run {}: {error}", program.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +170,20 @@ mod tests {
             Some(Agent::Claude { model: Some(model), resume: Some(resume), .. })
                 if model == "opus" && resume == "s1"
         ));
+    }
+
+    #[test]
+    fn a_login_can_be_for_the_console_but_the_console_alone_is_refused() {
+        let cli = Cli::try_parse_from(["acp-adapter", "claude", "--login", "--console"]).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Claude {
+                login: true,
+                console: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["acp-adapter", "claude", "--console"]).is_err());
     }
 
     #[test]
