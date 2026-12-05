@@ -276,7 +276,7 @@ pub fn shown_result(name: &str, input: &Value, text: &str) -> String {
 }
 
 /// `text` in a code fence longer than any run of backticks inside it.
-fn fenced(text: &str, language: &str) -> String {
+pub(crate) fn fenced(text: &str, language: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     format!("{fence}{language}\n{text}\n{fence}")
@@ -284,7 +284,7 @@ fn fenced(text: &str, language: &str) -> String {
 
 /// The Markdown language name of a file extension, where they differ or are
 /// known; the extension itself otherwise.
-fn language_of(extension: &str) -> &str {
+pub(crate) fn language_of(extension: &str) -> &str {
     match extension {
         "rs" => "rust",
         "py" => "python",

@@ -12,10 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
-    ContentBlock, ContentChunk, McpServer, MessageId, SessionId, SessionUpdate, StopReason,
+    ContentBlock, ContentChunk, IdleStateUpdate, IdleStopReason, McpServer, MessageId, Meta, Plan,
+    RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use crate::adapter::{AgentCommand, AgentEvent, PromptId};
 use serde_json::{Value, json};
+
+use crate::codex::items;
 
 /// The name acp-adapter gives itself to the app server.
 pub const CLIENT_NAME: &str = "acp-adapter";
@@ -102,6 +106,42 @@ pub struct Codex {
     /// Agent messages whose text came as deltas, so the whole item does not
     /// repeat it.
     streamed: HashSet<String>,
+    /// Reasoning items whose text came as deltas, with the summary part the
+    /// last delta belonged to.
+    thoughts: HashMap<String, Option<u64>>,
+    tools: HashMap<String, Tool>,
+    /// The subagents' threads, with the state each was last told in.
+    children: HashMap<String, Option<SubagentState>>,
+    /// The thread's latest token usage, told when the turn ends.
+    usage: Option<Value>,
+    /// The tokens the turn in flight spent reasoning so far.
+    reasoning: u64,
+    /// The time, in milliseconds since the epoch, for an item Codex did not
+    /// stamp.
+    clock: fn() -> u64,
+}
+
+#[derive(Debug)]
+struct Tool {
+    session: SessionId,
+    /// When the call started, in milliseconds since the epoch.
+    started: u64,
+}
+
+/// A subagent's state as its client is told it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SubagentState {
+    Running,
+    Done,
+    Stopped,
+}
+
+/// Milliseconds since the epoch, now.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// A JSON-RPC message's id as the number the translation gave it.
@@ -120,6 +160,12 @@ fn error_text(error: &Value) -> String {
 
 impl Codex {
     pub fn new(start: Start) -> Self {
+        Self::with_clock(start, now)
+    }
+
+    /// A translation that reads the time from `clock` when an item has no
+    /// time of its own.
+    pub fn with_clock(start: Start, clock: fn() -> u64) -> Self {
         Self {
             session: SessionId::new(start.thread.clone().unwrap_or_default()),
             start,
@@ -132,6 +178,12 @@ impl Codex {
             in_turn: false,
             interrupting: false,
             streamed: HashSet::new(),
+            thoughts: HashMap::new(),
+            tools: HashMap::new(),
+            children: HashMap::new(),
+            usage: None,
+            reasoning: 0,
+            clock,
         }
     }
 
@@ -332,28 +384,65 @@ impl Codex {
     fn taken(&mut self, step: &mut Step) {
         if let Some(id) = self.sending.take() {
             self.in_turn = true;
+            self.reasoning = 0;
             step.events.push(AgentEvent::Taken { id });
         }
     }
 
-    /// Whether a notification is about the session's own thread.
-    fn ours(&self, params: &Value) -> bool {
-        self.thread.is_some() && params["threadId"].as_str() == self.thread.as_deref()
+    /// The session a notification belongs to: the session itself for its
+    /// own thread, a subagent's child session for the subagent's thread.
+    fn session_of(&self, params: &Value) -> Option<SessionId> {
+        let thread = params["threadId"].as_str()?;
+        if Some(thread) == self.thread.as_deref() {
+            Some(self.session.clone())
+        } else if self.children.contains_key(thread) {
+            Some(SessionId::new(thread))
+        } else {
+            None
+        }
     }
 
     fn notification(&mut self, method: &str, params: &Value, step: &mut Step) {
-        if !self.ours(params) {
+        let Some(session) = self.session_of(params) else {
             return;
-        }
+        };
+        let own = session == self.session;
         match method {
-            "turn/started" => {
+            "turn/started" if own => {
                 if let Some(turn) = params["turn"]["id"].as_str() {
                     self.turn = Some(turn.to_string());
                 }
                 self.taken(step);
                 self.interrupt(step);
             }
-            "turn/completed" => self.turn_completed(&params["turn"], step),
+            "turn/completed" if own => self.turn_completed(&params["turn"], step),
+            "turn/started" => self.subagent(session.0.as_ref(), SubagentState::Running, step),
+            "turn/completed" => {
+                let state = match params["turn"]["status"].as_str() {
+                    Some("completed") => SubagentState::Done,
+                    _ => SubagentState::Stopped,
+                };
+                self.subagent(session.0.as_ref(), state, step);
+            }
+            "thread/tokenUsage/updated" if own => {
+                let usage = &params["tokenUsage"];
+                // The thread's total grows by what each request spent; the
+                // first update known counts its own request.
+                let spent = match &self.usage {
+                    Some(before) => {
+                        reasoning_tokens(Some(usage)).saturating_sub(reasoning_tokens(Some(before)))
+                    }
+                    None => usage["last"]["reasoningOutputTokens"].as_u64().unwrap_or(0),
+                };
+                if self.in_turn || self.sending.is_some() {
+                    self.reasoning += spent;
+                }
+                self.usage = Some(usage.clone());
+            }
+            "turn/plan/updated" => {
+                let plan = Plan::new(items::plan(&params["plan"]));
+                step.events.push(update(session, SessionUpdate::Plan(plan)));
+            }
             "item/agentMessage/delta" => {
                 let (Some(item), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
@@ -362,30 +451,209 @@ impl Codex {
                 };
                 self.streamed.insert(item.to_string());
                 if !delta.is_empty() {
-                    let update = message_chunk(item, delta);
-                    step.events.push(self.update(update));
+                    step.events
+                        .push(update(session, message_chunk(item, delta)));
                 }
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let (Some(item), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                else {
+                    return;
+                };
+                let part = params["summaryIndex"]
+                    .as_u64()
+                    .or(params["contentIndex"].as_u64());
+                // A new summary part is a new paragraph.
+                let text = match self.thoughts.insert(item.to_string(), part) {
+                    Some(previous) if previous != part => format!("\n\n{delta}"),
+                    _ => delta.to_string(),
+                };
+                if !text.is_empty() {
+                    step.events
+                        .push(update(session, thought_chunk(item, &text)));
+                }
+            }
+            "item/started" => {
+                let at = params["startedAtMs"].as_u64().unwrap_or_else(self.clock);
+                self.item_started(session, &params["item"], at, step);
+            }
             "item/completed" => {
-                let item = &params["item"];
-                if item["type"] == "agentMessage"
-                    && let Some(id) = item["id"].as_str()
-                    && !self.streamed.remove(id)
+                let at = params["completedAtMs"].as_u64().unwrap_or_else(self.clock);
+                self.item_completed(session, &params["item"], at, step);
+            }
+            _ => {}
+        }
+    }
+
+    fn item_started(&mut self, session: SessionId, item: &Value, at: u64, step: &mut Step) {
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        if !items::is_tool(item) || self.tools.contains_key(id) {
+            return;
+        }
+        self.tools.insert(
+            id.to_string(),
+            Tool {
+                session: session.clone(),
+                started: at,
+            },
+        );
+        let call = tool_call(id, item, ToolCallStatus::InProgress, timing(at, None));
+        step.events
+            .push(update(session, SessionUpdate::ToolCall(call)));
+    }
+
+    fn item_completed(&mut self, session: SessionId, item: &Value, at: u64, step: &mut Step) {
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        match item["type"].as_str() {
+            Some("agentMessage") => {
+                if !self.streamed.remove(id)
                     && let Some(text) = item["text"].as_str().filter(|text| !text.is_empty())
                 {
-                    let update = message_chunk(id, text);
-                    step.events.push(self.update(update));
+                    step.events.push(update(session, message_chunk(id, text)));
+                }
+            }
+            // A plan Codex proposes, and a review it finished, are its
+            // words to the user.
+            Some("plan") | Some("exitedReviewMode") => {
+                let text = item["text"].as_str().or(item["review"].as_str());
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    step.events.push(update(session, message_chunk(id, text)));
+                }
+            }
+            Some("reasoning") => {
+                if self.thoughts.remove(id).is_none() {
+                    let text = reasoning_text(item);
+                    if !text.is_empty() {
+                        step.events.push(update(session, thought_chunk(id, &text)));
+                    }
+                }
+            }
+            _ if items::is_tool(item) => {
+                let ended = items::ended(item);
+                match self.tools.remove(id) {
+                    Some(tool) => {
+                        let mut fields = ToolCallUpdateFields::new().status(ended.status);
+                        if let Some(content) = ended.content {
+                            fields = fields.content(content);
+                        }
+                        if let Some(output) = ended.raw_output {
+                            fields = fields.raw_output(output);
+                        }
+                        if item["type"] == "webSearch" {
+                            // The query is known once the search ran.
+                            fields = fields.title(items::describe(item).title);
+                        }
+                        let ended_call = ToolCallUpdate::new(id.to_string(), fields)
+                            .meta(timing(tool.started, Some(at)));
+                        step.events.push(update(
+                            tool.session,
+                            SessionUpdate::ToolCallUpdate(ended_call),
+                        ));
+                    }
+                    None => {
+                        // Told only once it ended.
+                        let mut call = tool_call(id, item, ended.status, timing(at, Some(at)));
+                        if let Some(content) = ended.content {
+                            call.content.extend(content);
+                        }
+                        if let Some(output) = ended.raw_output {
+                            call = call.raw_output(output);
+                        }
+                        step.events
+                            .push(update(session.clone(), SessionUpdate::ToolCall(call)));
+                    }
+                }
+                if item["type"] == "collabAgentToolCall" {
+                    self.subagents(&session, item, step);
                 }
             }
             _ => {}
         }
     }
 
-    fn update(&self, update: SessionUpdate) -> AgentEvent {
-        AgentEvent::Update {
-            session: self.session.clone(),
-            update,
+    /// The subagents a collaboration call names: new ones get a child
+    /// session, and each is told the state Codex says it is in.
+    fn subagents(&mut self, parent: &SessionId, item: &Value, step: &mut Step) {
+        let receivers: Vec<&str> = item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if item["tool"] == "spawnAgent" {
+            for thread in &receivers {
+                if self.children.contains_key(*thread) {
+                    continue;
+                }
+                self.children.insert(thread.to_string(), None);
+                let mut child =
+                    SubagentUpdate::new(SessionId::new(*thread)).cwd(self.start.cwd.clone());
+                if let Some(title) = item["prompt"].as_str().and_then(items::task_title) {
+                    child = child.title(title);
+                }
+                if let Some(model) = item["model"].as_str() {
+                    child = child.description(model.to_string());
+                }
+                step.events
+                    .push(update(parent.clone(), SessionUpdate::SubagentUpdate(child)));
+                self.subagent(thread, SubagentState::Running, step);
+            }
         }
+        for (thread, state) in item["agentsStates"].as_object().into_iter().flatten() {
+            let state = match state["status"].as_str() {
+                Some("pendingInit" | "running") => SubagentState::Running,
+                Some("completed") => SubagentState::Done,
+                _ => SubagentState::Stopped,
+            };
+            self.subagent(thread, state, step);
+        }
+    }
+
+    /// Tells a subagent's state, when it changed.
+    fn subagent(&mut self, thread: &str, state: SubagentState, step: &mut Step) {
+        let Some(told) = self.children.get_mut(thread) else {
+            return;
+        };
+        if *told == Some(state) {
+            return;
+        }
+        *told = Some(state);
+        let state = match state {
+            SubagentState::Running => StateUpdate::Running(RunningStateUpdate::new()),
+            SubagentState::Done => {
+                StateUpdate::Idle(IdleStateUpdate::new().stop_reason(Some(IdleStopReason::EndTurn)))
+            }
+            SubagentState::Stopped => StateUpdate::Idle(IdleStateUpdate::new()),
+        };
+        let child = SubagentUpdate::new(SessionId::new(thread)).state(state);
+        step.events.push(update(
+            self.session.clone(),
+            SessionUpdate::SubagentUpdate(child),
+        ));
+    }
+
+    /// The turn's usage: the context the last request filled, the window's
+    /// size, and the tokens the turn spent reasoning.
+    fn usage(&self) -> Option<AgentEvent> {
+        let usage = self.usage.as_ref()?;
+        let size = usage["modelContextWindow"].as_u64()?;
+        let used = usage["last"]["totalTokens"].as_u64().unwrap_or(0);
+        let mut told = UsageUpdate::new(used, size);
+        let thinking = self.reasoning;
+        if thinking > 0 {
+            let mut meta = Meta::new();
+            meta.insert("acpAdapter".into(), json!({ "thinkingTokens": thinking }));
+            told = told.meta(meta);
+        }
+        Some(update(
+            self.session.clone(),
+            SessionUpdate::UsageUpdate(told),
+        ))
     }
 
     fn turn_completed(&mut self, turn: &Value, step: &mut Step) {
@@ -399,6 +667,8 @@ impl Codex {
         self.in_turn = false;
         self.interrupting = false;
         self.streamed.clear();
+        self.thoughts.clear();
+        step.events.extend(self.usage());
         let event = match turn["status"].as_str() {
             Some("interrupted") => AgentEvent::TurnEnded {
                 stop: StopReason::Cancelled,
@@ -424,6 +694,68 @@ impl Codex {
             "error": { "code": -32601, "message": format!("acp-adapter does not answer {method}") },
         }));
     }
+}
+
+fn update(session: SessionId, update: SessionUpdate) -> AgentEvent {
+    AgentEvent::Update { session, update }
+}
+
+/// A chunk of the reasoning item `item`, a message of its own.
+fn thought_chunk(item: &str, text: &str) -> SessionUpdate {
+    SessionUpdate::AgentThoughtChunk(
+        ContentChunk::new(text.to_string().into()).message_id(MessageId::new(item)),
+    )
+}
+
+/// A reasoning item's text: its summary, or its raw content when it has no
+/// summary, one paragraph a part.
+fn reasoning_text(item: &Value) -> String {
+    let parts = |key: &str| -> Vec<String> {
+        item[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part.as_str().filter(|part| !part.is_empty()))
+            .map(str::to_string)
+            .collect()
+    };
+    let summary = parts("summary");
+    if summary.is_empty() {
+        parts("content").join("\n\n")
+    } else {
+        summary.join("\n\n")
+    }
+}
+
+/// The reasoning tokens a thread's usage counts so far.
+fn reasoning_tokens(usage: Option<&Value>) -> u64 {
+    usage
+        .and_then(|usage| usage["total"]["reasoningOutputTokens"].as_u64())
+        .unwrap_or(0)
+}
+
+/// `_meta` saying when a tool call started and, once it has, ended.
+fn timing(started: u64, ended: Option<u64>) -> Meta {
+    let mut times = json!({ "startedAt": started });
+    if let Some(ended) = ended {
+        times["endedAt"] = json!(ended);
+    }
+    let mut meta = Meta::new();
+    meta.insert("acpAdapter".into(), times);
+    meta
+}
+
+/// A tool item as a new tool call.
+fn tool_call(id: &str, item: &Value, status: ToolCallStatus, meta: Meta) -> ToolCall {
+    let described = items::describe(item);
+    ToolCall::new(id.to_string(), described.title)
+        .name(item["type"].as_str().unwrap_or_default().to_string())
+        .kind(described.kind)
+        .status(status)
+        .locations(described.locations)
+        .content(described.content)
+        .raw_input(described.raw_input)
+        .meta(meta)
 }
 
 /// A chunk of the agent message `item`.

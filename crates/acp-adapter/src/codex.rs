@@ -5,6 +5,7 @@
 //! and the session's id is the id of its Codex thread, so `codex resume
 //! <id>` opens the same conversation.
 
+pub mod items;
 pub mod process;
 pub mod translate;
 pub mod version;
