@@ -1,0 +1,207 @@
+//! Invariants of a session under arbitrary interleavings of what a client
+//! asks and what an agent does, driven by a seeded generator so that a
+//! failure reproduces.
+
+use std::collections::{HashMap, HashSet};
+
+use acp_adapter_core::acp::v1::schema::{
+    ContentBlock, PermissionOption, PermissionOptionKind, SessionId, StopReason, ToolCallUpdate,
+    ToolCallUpdateFields,
+};
+use acp_adapter_core::{
+    AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Question, RequestId,
+    Session, Submit,
+};
+
+/// A small deterministic generator, so the runs need no dependency and
+/// repeat exactly.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % below
+    }
+}
+
+#[derive(Default)]
+struct Ledger {
+    requests: u64,
+    /// How often each request was answered.
+    answered: HashMap<u64, u32>,
+    /// The prompts the agent took; none of them is sent again.
+    taken: HashSet<PromptId>,
+    /// Asks the client was asked and the agent not yet answered.
+    open_asks: HashSet<AskId>,
+    /// How often the agent was answered each ask.
+    closed_asks: HashMap<AskId, u32>,
+    in_flight: Option<PromptId>,
+    turns_started: u32,
+    turns_ended: u32,
+}
+
+impl Ledger {
+    fn take(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Respond { request, .. } => {
+                    *self.answered.entry(request.0).or_default() += 1;
+                }
+                Effect::Agent(AgentCommand::Prompt { id, .. }) => {
+                    assert!(
+                        self.in_flight.is_none(),
+                        "a prompt was sent while another turn ran"
+                    );
+                    assert!(
+                        !self.taken.contains(&id),
+                        "prompt {id} ran again after the agent took it"
+                    );
+                    self.in_flight = Some(id);
+                    self.turns_started += 1;
+                }
+                Effect::Agent(AgentCommand::Answer { ask, .. }) => {
+                    self.open_asks.remove(&ask);
+                    *self.closed_asks.entry(ask).or_default() += 1;
+                }
+                Effect::Ask { ask, .. } => {
+                    assert!(self.open_asks.insert(ask), "an ask was asked twice");
+                }
+                Effect::Agent(AgentCommand::Interrupt)
+                | Effect::Update { .. }
+                | Effect::QueueChanged => {}
+            }
+        }
+    }
+
+    /// The turn in flight is over, and with it what it asked.
+    fn ended(&mut self) {
+        if self.in_flight.take().is_some() {
+            self.turns_ended += 1;
+        }
+        self.open_asks.clear();
+    }
+}
+
+fn question() -> Question {
+    Question::Permission {
+        session: SessionId::new("s"),
+        tool_call: ToolCallUpdate::new("t", ToolCallUpdateFields::new()),
+        options: vec![
+            PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+        ],
+        rule: None,
+    }
+}
+
+fn run(seed: u64, steps: usize) {
+    let mut rng = Lcg(seed);
+    let mut session = Session::new(SessionId::new("s"), ClientView { subagents: true });
+    let mut ledger = Ledger::default();
+    let mut asks = 0u64;
+    for _ in 0..steps {
+        let effects = match rng.next(10) {
+            0..=2 => {
+                let request = ledger.requests;
+                ledger.requests += 1;
+                // Keys repeat often, so resends are common.
+                let key = (rng.next(2) == 0).then(|| format!("k{}", rng.next(4)));
+                let text = match &key {
+                    Some(key) => format!("prompt for {key}"),
+                    None => format!("prompt {request}"),
+                };
+                session.prompt(
+                    RequestId(request),
+                    Submit {
+                        prompt: vec![ContentBlock::from(text)],
+                        key,
+                        steer: rng.next(6) == 0,
+                    },
+                )
+            }
+            3 => session.cancel(),
+            4 => match session.held().first() {
+                Some(held) => session.withdraw(&held.id.clone()).unwrap_or_default(),
+                None => Vec::new(),
+            },
+            5 => match ledger.in_flight.clone() {
+                // The agent asks only while its turn runs.
+                Some(_) => {
+                    asks += 1;
+                    session.agent(AgentEvent::Asked {
+                        ask: AskId(format!("a{asks}")),
+                        question: question(),
+                    })
+                }
+                None => Vec::new(),
+            },
+            6 => match ledger.open_asks.iter().next().cloned() {
+                Some(ask) => session.answered(
+                    ask,
+                    Answer::Selected {
+                        option: "allow".into(),
+                    },
+                ),
+                None => Vec::new(),
+            },
+            7 => match ledger.in_flight.clone() {
+                Some(id) => {
+                    ledger.taken.insert(id.clone());
+                    session.agent(AgentEvent::Taken { id })
+                }
+                None => Vec::new(),
+            },
+            8 => {
+                ledger.ended();
+                session.agent(AgentEvent::TurnEnded {
+                    stop: StopReason::EndTurn,
+                })
+            }
+            _ => {
+                ledger.ended();
+                session.agent(AgentEvent::Exited)
+            }
+        };
+        ledger.take(effects);
+    }
+    // Drain: cancel and end whatever runs, until the session is idle.
+    let effects = session.cancel();
+    ledger.take(effects);
+    while session.busy() {
+        ledger.ended();
+        let effects = session.agent(AgentEvent::TurnEnded {
+            stop: StopReason::EndTurn,
+        });
+        ledger.take(effects);
+    }
+
+    assert_eq!(
+        ledger.turns_started, ledger.turns_ended,
+        "seed {seed}: every turn started ends"
+    );
+    for request in 0..ledger.requests {
+        assert_eq!(
+            ledger.answered.get(&request).copied(),
+            Some(1),
+            "seed {seed}: request {request} is answered exactly once"
+        );
+    }
+    for (ask, count) in &ledger.closed_asks {
+        assert_eq!(*count, 1, "seed {seed}: ask {ask} was answered once");
+    }
+    assert!(
+        ledger.open_asks.is_empty(),
+        "seed {seed}: every ask closes"
+    );
+    assert!(session.held().is_empty());
+}
+
+#[test]
+fn every_turn_ends_every_request_is_answered_once_and_no_taken_prompt_runs_again() {
+    for seed in 0..500 {
+        run(seed, 200);
+    }
+}

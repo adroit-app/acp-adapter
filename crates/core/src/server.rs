@@ -1,0 +1,648 @@
+//! The ACP Agent a client connects to: it answers ACP requests, keeps a
+//! [`Session`] for each session, and carries out what the sessions say
+//! through the agent's [`Backend`].
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, CreateElicitationRequest, CreateElicitationResponse,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason,
+};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::agent::{AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question};
+use crate::ext::{
+    HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
+    QueueRemoveRequest, QueueRemoveResponse,
+};
+use crate::session::{ClientView, Effect, Outcome, RequestId, Session, Submit};
+
+/// What the adapter tells the client about the agent behind it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentInfo {
+    pub name: String,
+    pub title: Option<String>,
+    pub version: String,
+    /// Whether the agent can reload a session's history (`session/load`).
+    pub load_session: bool,
+    pub image: bool,
+    pub embedded_context: bool,
+}
+
+/// A session the backend is asked to open.
+#[derive(Clone, Debug)]
+pub struct Open {
+    pub session_id: SessionId,
+    pub cwd: PathBuf,
+    pub mcp_servers: Vec<McpServer>,
+    /// Whether the session continues one the agent has a history of
+    /// (`session/load`), rather than starting new.
+    pub load: bool,
+}
+
+/// The two ends of the link to an agent for one session. Dropping
+/// `commands` tells the backend the session is over.
+#[derive(Debug)]
+pub struct AgentLink {
+    pub commands: mpsc::UnboundedSender<AgentCommand>,
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
+}
+
+/// A session the backend opened.
+#[derive(Debug)]
+pub struct Opened {
+    pub link: AgentLink,
+    /// The session's history, replayed to the client on `session/load`.
+    pub history: Vec<(SessionId, SessionUpdate)>,
+    /// The ids of the prompts the history holds.
+    pub prompts: Vec<PromptId>,
+}
+
+/// An agent behind the adapter.
+pub trait Backend: Send + Sync + 'static {
+    fn info(&self) -> AgentInfo;
+
+    /// The id of a new session. A backend whose agent keeps its own session
+    /// ids returns one the agent takes.
+    fn new_session_id(&self) -> SessionId {
+        SessionId::new(uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Opens the agent for a session.
+    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, agent_client_protocol::Error>>;
+}
+
+/// The ACP Agent in front of `B`. Connect it to a client like any ACP agent:
+/// over stdio with [`agent_client_protocol::Stdio`], or in-process with
+/// `Client.v1().connect_with(adapter, …)`.
+pub struct Adapter<B> {
+    backend: Arc<B>,
+}
+
+impl<B> Adapter<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend: Arc::new(backend),
+        }
+    }
+}
+
+impl<B: Backend> ConnectTo<Client> for Adapter<B> {
+    async fn connect_to(
+        self,
+        client: impl ConnectTo<Agent>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let (inbox, mut received) = mpsc::unbounded_channel::<Inbox>();
+        let builder = Agent
+            .v1()
+            .name("acp-adapter")
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: InitializeRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::Initialize(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: NewSessionRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::New(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: LoadSessionRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::Load(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: PromptRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::Prompt(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: QueueListRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::QueueList(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: QueueRemoveRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::QueueRemove(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                {
+                    let inbox = inbox.clone();
+                    async move |notification: CancelNotification, _cx| {
+                        deliver(&inbox, Inbox::Cancel(notification))
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            );
+        let backend = self.backend;
+        builder
+            .connect_with(client, async move |cx| {
+                let mut state = State {
+                    backend,
+                    cx: cx.clone(),
+                    inbox,
+                    view: ClientView::default(),
+                    elicitation: false,
+                    sessions: HashMap::new(),
+                    prompts: HashMap::new(),
+                    next_request: 0,
+                };
+                loop {
+                    tokio::select! {
+                        message = received.recv() => match message {
+                            Some(message) => state.handle(message).await,
+                            None => break,
+                        },
+                        () = cx.incoming_closed() => break,
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+fn deliver(inbox: &mpsc::UnboundedSender<Inbox>, message: Inbox) -> agent_client_protocol::Result<()> {
+    inbox
+        .send(message)
+        .map_err(|_| agent_client_protocol::Error::internal_error().data("the adapter stopped"))
+}
+
+enum Inbox {
+    Initialize(InitializeRequest, Responder<InitializeResponse>),
+    New(NewSessionRequest, Responder<NewSessionResponse>),
+    Load(LoadSessionRequest, Responder<LoadSessionResponse>),
+    Prompt(PromptRequest, Responder<PromptResponse>),
+    Cancel(CancelNotification),
+    QueueList(QueueListRequest, Responder<QueueListResponse>),
+    QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
+    Agent(SessionId, AgentEvent),
+    Answered(SessionId, AskId, Answer),
+}
+
+struct Live {
+    session: Session,
+    commands: mpsc::UnboundedSender<AgentCommand>,
+}
+
+struct State<B> {
+    backend: Arc<B>,
+    cx: ConnectionTo<Client>,
+    inbox: mpsc::UnboundedSender<Inbox>,
+    view: ClientView,
+    /// The client takes form elicitations.
+    elicitation: bool,
+    sessions: HashMap<SessionId, Live>,
+    prompts: HashMap<RequestId, Responder<PromptResponse>>,
+    next_request: u64,
+}
+
+impl<B: Backend> State<B> {
+    async fn handle(&mut self, message: Inbox) {
+        let result = match message {
+            Inbox::Initialize(request, responder) => self.initialize(request, responder),
+            Inbox::New(request, responder) => self.new_session(request, responder).await,
+            Inbox::Load(request, responder) => self.load_session(request, responder).await,
+            Inbox::Prompt(request, responder) => self.prompt(request, responder),
+            Inbox::Cancel(notification) => {
+                self.with_session(&notification.session_id, Session::cancel);
+                Ok(())
+            }
+            Inbox::QueueList(request, responder) => {
+                let prompts = self
+                    .sessions
+                    .get(&request.session_id)
+                    .map(|live| live.session.held().into_iter().map(HeldPrompt::from).collect());
+                match prompts {
+                    Some(prompts) => responder.respond(QueueListResponse { prompts }),
+                    None => responder.respond_with_error(no_session(&request.session_id)),
+                }
+            }
+            Inbox::QueueRemove(request, responder) => {
+                if !self.sessions.contains_key(&request.session_id) {
+                    responder.respond_with_error(no_session(&request.session_id))
+                } else {
+                    let id = PromptId(request.prompt_id);
+                    let mut removed = false;
+                    self.with_session(&request.session_id, |session| {
+                        let effects = session.withdraw(&id);
+                        removed = effects.is_some();
+                        effects.unwrap_or_default()
+                    });
+                    responder.respond(QueueRemoveResponse { removed })
+                }
+            }
+            Inbox::Agent(session, event) => {
+                self.with_session(&session, |live| live.agent(event));
+                Ok(())
+            }
+            Inbox::Answered(session, ask, answer) => {
+                self.with_session(&session, |live| live.answered(ask, answer));
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not answer the client");
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        request: InitializeRequest,
+        responder: Responder<InitializeResponse>,
+    ) -> agent_client_protocol::Result<()> {
+        let capabilities = &request.client_capabilities;
+        self.view = ClientView {
+            subagents: capabilities.subagents.is_some(),
+        };
+        self.elicitation = capabilities
+            .elicitation
+            .as_ref()
+            .is_some_and(|elicitation| elicitation.form.is_some());
+        let info = self.backend.info();
+        let mut implementation = Implementation::new(info.name, info.version);
+        if let Some(title) = info.title {
+            implementation = implementation.title(title);
+        }
+        responder.respond(
+            InitializeResponse::new(ProtocolVersion::V1)
+                .agent_capabilities(
+                    AgentCapabilities::new()
+                        .load_session(info.load_session)
+                        .prompt_capabilities(
+                            PromptCapabilities::new()
+                                .image(info.image)
+                                .embedded_context(info.embedded_context),
+                        ),
+                )
+                .agent_info(implementation),
+        )
+    }
+
+    async fn new_session(
+        &mut self,
+        request: NewSessionRequest,
+        responder: Responder<NewSessionResponse>,
+    ) -> agent_client_protocol::Result<()> {
+        let session_id = self.backend.new_session_id();
+        let open = Open {
+            session_id: session_id.clone(),
+            cwd: request.cwd,
+            mcp_servers: request.mcp_servers,
+            load: false,
+        };
+        match self.open(open).await {
+            Ok(_) => responder.respond(NewSessionResponse::new(session_id)),
+            Err(error) => responder.respond_with_error(error),
+        }
+    }
+
+    async fn load_session(
+        &mut self,
+        request: LoadSessionRequest,
+        responder: Responder<LoadSessionResponse>,
+    ) -> agent_client_protocol::Result<()> {
+        let open = Open {
+            session_id: request.session_id.clone(),
+            cwd: request.cwd,
+            mcp_servers: request.mcp_servers,
+            load: true,
+        };
+        match self.open(open).await {
+            Ok(history) => {
+                for (session, update) in history {
+                    self.cx
+                        .send_notification(SessionNotification::new(session, update))?;
+                }
+                responder.respond(LoadSessionResponse::new())
+            }
+            Err(error) => responder.respond_with_error(error),
+        }
+    }
+
+    /// Opens a session on the backend and starts listening to its agent.
+    /// Gives the history to replay, already routed for the client.
+    async fn open(
+        &mut self,
+        open: Open,
+    ) -> Result<Vec<(SessionId, SessionUpdate)>, agent_client_protocol::Error> {
+        let session_id = open.session_id.clone();
+        if self.sessions.contains_key(&session_id) {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data(format!("session {} is already open", session_id.0)));
+        }
+        let opened = self.backend.open(open).await?;
+        let mut session = Session::new(session_id.clone(), self.view);
+        session.remember(opened.prompts);
+        let mut history = Vec::new();
+        for (session_of, update) in opened.history {
+            // History goes through the same routing as live updates.
+            for effect in session.agent(AgentEvent::Update {
+                session: session_of,
+                update,
+            }) {
+                if let Effect::Update { session, update } = effect {
+                    history.push((session, update));
+                }
+            }
+        }
+        let AgentLink {
+            commands,
+            mut events,
+        } = opened.link;
+        let inbox = self.inbox.clone();
+        let id = session_id.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if inbox.send(Inbox::Agent(id.clone(), event)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.sessions.insert(session_id, Live { session, commands });
+        Ok(history)
+    }
+
+    fn prompt(
+        &mut self,
+        request: PromptRequest,
+        responder: Responder<PromptResponse>,
+    ) -> agent_client_protocol::Result<()> {
+        if !self.sessions.contains_key(&request.session_id) {
+            return responder.respond_with_error(no_session(&request.session_id));
+        }
+        let meta = PromptMeta::read(request.meta.as_ref());
+        let id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.prompts.insert(id, responder);
+        let submit = Submit {
+            prompt: request.prompt,
+            key: meta.key,
+            steer: meta.steer,
+        };
+        self.with_session(&request.session_id, |session| session.prompt(id, submit));
+        Ok(())
+    }
+
+    /// Runs `step` on a session and carries out its effects.
+    fn with_session(&mut self, id: &SessionId, step: impl FnOnce(&mut Session) -> Vec<Effect>) {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let effects = step(&mut live.session);
+        for effect in effects {
+            if let Err(error) = self.carry_out(id, effect) {
+                tracing::warn!(%error, "could not carry out an effect");
+            }
+        }
+    }
+
+    fn carry_out(&mut self, id: &SessionId, effect: Effect) -> agent_client_protocol::Result<()> {
+        match effect {
+            Effect::Respond { request, outcome } => {
+                let Some(responder) = self.prompts.remove(&request) else {
+                    return Ok(());
+                };
+                match outcome {
+                    Outcome::Stopped(stop) => responder.respond(PromptResponse::new(stop)),
+                    Outcome::Failed(error) => responder.respond_with_error(
+                        agent_client_protocol::Error::internal_error().data(error),
+                    ),
+                    Outcome::Invalid(error) => responder.respond_with_error(
+                        agent_client_protocol::Error::invalid_params().data(error),
+                    ),
+                }
+            }
+            Effect::Update { session, update } => self
+                .cx
+                .send_notification(SessionNotification::new(session, update)),
+            Effect::Agent(command) => {
+                if let Some(live) = self.sessions.get(id) {
+                    // A closed link means the agent is gone; its end comes
+                    // as an event.
+                    let _ = live.commands.send(command);
+                }
+                Ok(())
+            }
+            Effect::QueueChanged => {
+                let prompts = self
+                    .sessions
+                    .get(id)
+                    .map(|live| live.session.held().into_iter().map(HeldPrompt::from).collect())
+                    .unwrap_or_default();
+                self.cx.send_notification(QueueChangedNotification {
+                    session_id: id.clone(),
+                    prompts,
+                })
+            }
+            Effect::Ask { ask, question } => {
+                let cx = self.cx.clone();
+                let inbox = self.inbox.clone();
+                let session = id.clone();
+                let elicitation = self.elicitation;
+                tokio::spawn(async move {
+                    let answer = ask_client(&cx, question, elicitation).await;
+                    let _ = inbox.send(Inbox::Answered(session, ask, answer));
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
+fn no_session(id: &SessionId) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(format!("no session {} is open", id.0))
+}
+
+/// Asks the client `question` and waits for the answer. A client that fails
+/// the request has given no answer.
+async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
+    match question {
+        Question::Permission {
+            session,
+            tool_call,
+            options,
+            ..
+        } => {
+            let request = RequestPermissionRequest::new(session, tool_call, options);
+            match cx.send_request(request).block_task().await {
+                Ok(response) => match response.outcome {
+                    RequestPermissionOutcome::Selected(selected) => Answer::Selected {
+                        option: selected.option_id.0.to_string(),
+                    },
+                    _ => Answer::Cancelled,
+                },
+                Err(_) => Answer::Cancelled,
+            }
+        }
+        Question::Choice {
+            session,
+            tool_call,
+            questions,
+        } if elicitation => {
+            let request = choice_elicitation(&session, &tool_call.tool_call_id.0, &questions);
+            let Ok(request) = serde_json::from_value::<CreateElicitationRequest>(request) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => choice_answer(&response, &questions),
+                Err(_) => Answer::Cancelled,
+            }
+        }
+        Question::Choice {
+            session,
+            tool_call,
+            questions,
+        } => {
+            // Without elicitation, the first question goes as a permission
+            // request with one option per answer.
+            let Some(first) = questions.first() else {
+                return Answer::Chosen {
+                    answers: Vec::new(),
+                };
+            };
+            let mut options: Vec<PermissionOption> = first
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    PermissionOption::new(
+                        format!("choice-{index}"),
+                        option.label.clone(),
+                        PermissionOptionKind::AllowOnce,
+                    )
+                })
+                .collect();
+            options.push(PermissionOption::new(
+                "dismiss",
+                "Dismiss",
+                PermissionOptionKind::RejectOnce,
+            ));
+            let request = RequestPermissionRequest::new(session, tool_call, options);
+            match cx.send_request(request).block_task().await {
+                Ok(response) => match response.outcome {
+                    RequestPermissionOutcome::Selected(selected) => selected
+                        .option_id
+                        .0
+                        .strip_prefix("choice-")
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| first.options.get(index))
+                        .map(|option| {
+                            let mut answers = vec![vec![option.label.clone()]];
+                            answers.resize(questions.len(), Vec::new());
+                            Answer::Chosen { answers }
+                        })
+                        .unwrap_or(Answer::Cancelled),
+                    _ => Answer::Cancelled,
+                },
+                Err(_) => Answer::Cancelled,
+            }
+        }
+    }
+}
+
+/// The form elicitation for `questions`: one field per question, named
+/// `q<index>`, a single choice or a list of choices from its options.
+pub fn choice_elicitation(session: &SessionId, tool_call: &str, questions: &[ChoiceQuestion]) -> Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for (index, question) in questions.iter().enumerate() {
+        let choices: Vec<Value> = question
+            .options
+            .iter()
+            .map(|option| {
+                let mut choice = json!({ "const": option.label, "title": option.label });
+                if let Some(description) = &option.description {
+                    choice["description"] = json!(description);
+                }
+                choice
+            })
+            .collect();
+        let title = question.header.clone().unwrap_or_else(|| question.question.clone());
+        let field = if question.multiple {
+            json!({
+                "type": "array", "title": title, "description": question.question,
+                "items": { "anyOf": choices },
+            })
+        } else {
+            json!({
+                "type": "string", "title": title, "description": question.question,
+                "oneOf": choices,
+            })
+        };
+        let name = format!("q{index}");
+        required.push(json!(name));
+        properties.insert(name, field);
+    }
+    let message = match questions {
+        [only] => only.question.clone(),
+        _ => "The agent has questions for you.".to_string(),
+    };
+    json!({
+        "sessionId": session.0,
+        "toolCallId": tool_call,
+        "mode": "form",
+        "message": message,
+        "requestedSchema": { "type": "object", "properties": properties, "required": required },
+    })
+}
+
+/// The answer an elicitation response gives to `questions`.
+pub fn choice_answer(response: &CreateElicitationResponse, questions: &[ChoiceQuestion]) -> Answer {
+    let response = serde_json::to_value(response).unwrap_or_default();
+    if response["action"] != "accept" {
+        return Answer::Cancelled;
+    }
+    let content = &response["content"];
+    let answers = (0..questions.len())
+        .map(|index| match &content[format!("q{index}")] {
+            Value::String(label) => vec![label.clone()],
+            Value::Array(labels) => labels
+                .iter()
+                .filter_map(|label| label.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    Answer::Chosen { answers }
+}
+
+/// A prompt response's stop reason, for tests that read one back.
+pub fn stop_reason(response: &PromptResponse) -> StopReason {
+    response.stop_reason
+}

@@ -1,0 +1,129 @@
+//! What an agent's translation and the shared session say to each other.
+//!
+//! A translation turns the agent's own messages into [`AgentEvent`]s and
+//! turns [`AgentCommand`]s into the agent's own messages. It never decides
+//! what the client sees beyond translating; the session does.
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PermissionOption, SessionId, SessionUpdate, StopReason, ToolCallUpdate,
+};
+
+/// The id of one prompt, unique in its session. Agents that record the ids
+/// of user messages are given this one, so a reloaded history names the
+/// same prompts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PromptId(pub String);
+
+impl std::fmt::Display for PromptId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The id of one question the agent asked, unique in its session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AskId(pub String);
+
+impl std::fmt::Display for AskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What the session tells the agent to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentCommand {
+    /// Take this prompt as the user's next message.
+    Prompt {
+        id: PromptId,
+        prompt: Vec<ContentBlock>,
+    },
+    /// Stop the turn in flight.
+    Interrupt,
+    /// The answer to a question the agent asked.
+    Answer { ask: AskId, answer: Answer },
+}
+
+/// What the agent did, as its translation tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentEvent {
+    /// The agent took the prompt: it is now part of the conversation and its
+    /// turn runs.
+    Taken { id: PromptId },
+    /// Something for the client to see, on the session or on one of its
+    /// subagents' sessions.
+    Update {
+        session: SessionId,
+        update: SessionUpdate,
+    },
+    /// The turn in flight ended.
+    TurnEnded { stop: StopReason },
+    /// The turn in flight failed.
+    TurnFailed { error: String },
+    /// The agent asks the user something and waits for the answer.
+    Asked { ask: AskId, question: Question },
+    /// The agent's process ended. Its turn, if one ran, is over, and the
+    /// questions it asked are gone.
+    Exited,
+}
+
+/// A question the agent waits on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// May this tool call go ahead?
+    Permission {
+        /// The session the tool call belongs to: the session itself or one
+        /// of its subagents'.
+        session: SessionId,
+        tool_call: ToolCallUpdate,
+        options: Vec<PermissionOption>,
+        /// What an "always" answer allows from then on, when the agent can
+        /// be allowed this kind of call for the rest of the session.
+        rule: Option<String>,
+    },
+    /// Pick answers to one or more questions, each from its own options.
+    Choice {
+        session: SessionId,
+        tool_call: ToolCallUpdate,
+        questions: Vec<ChoiceQuestion>,
+    },
+}
+
+impl Question {
+    /// The session the question belongs to.
+    pub fn session(&self) -> &SessionId {
+        match self {
+            Self::Permission { session, .. } | Self::Choice { session, .. } => session,
+        }
+    }
+}
+
+/// One question of a [`Question::Choice`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceQuestion {
+    pub question: String,
+    /// A short label for the question.
+    pub header: Option<String>,
+    pub options: Vec<ChoiceOption>,
+    /// Whether several options may be picked.
+    pub multiple: bool,
+}
+
+/// One option of a [`ChoiceQuestion`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// The user's answer to a [`Question`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// The permission option the user picked, by its id.
+    Selected { option: String },
+    /// The labels picked for each question of a choice, in question order.
+    Chosen { answers: Vec<Vec<String>> },
+    /// The question was withdrawn without an answer: the turn was cancelled,
+    /// or the user dismissed it.
+    Cancelled,
+}

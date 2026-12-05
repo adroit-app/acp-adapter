@@ -1,0 +1,499 @@
+//! One ACP session's state, kept for the agent behind it: the prompts held
+//! while a turn runs, the turn in flight, the questions still open, and the
+//! keys of prompts already taken.
+//!
+//! [`Session`] does no IO. It is told what the client asked and what the
+//! agent did, and answers with the [`Effect`]s to carry out.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PermissionOptionKind, SessionId, SessionUpdate, StopReason,
+};
+
+use crate::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
+
+/// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
+const KEY_LIMIT: usize = 255;
+
+/// The namespace prompt ids are derived from keys in, so that the same key in
+/// the same session always names the same prompt.
+const PROMPT_NAMESPACE: uuid::Uuid = uuid::uuid!("5c1e5d0a-6a0b-4b8e-9a43-2f5f7e3d9b61");
+
+/// A client request the session answers later, by the number the caller gave
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+/// What the client can be told, from the capabilities it advertised.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientView {
+    /// The client takes subagent sessions (`clientCapabilities.subagents`).
+    pub subagents: bool,
+}
+
+/// A prompt as the client submitted it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Submit {
+    pub prompt: Vec<ContentBlock>,
+    /// The client's key for this submission: a resend with the same key is
+    /// the same prompt.
+    pub key: Option<String>,
+    /// Stop the turn in flight and take this prompt next.
+    pub steer: bool,
+}
+
+/// How a prompt request is answered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// The prompt's turn ended, or the prompt was dropped before it ran
+    /// ([`StopReason::Cancelled`]).
+    Stopped(StopReason),
+    /// The prompt's turn failed.
+    Failed(String),
+    /// The request was malformed; nothing ran.
+    Invalid(String),
+}
+
+/// What the caller carries out for the session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Answer a prompt request.
+    Respond { request: RequestId, outcome: Outcome },
+    /// Tell the client of an update.
+    Update {
+        session: SessionId,
+        update: SessionUpdate,
+    },
+    /// Ask the client a question the agent waits on.
+    Ask { ask: AskId, question: Question },
+    /// Tell the agent.
+    Agent(AgentCommand),
+    /// The held prompts changed; [`Session::held`] lists them.
+    QueueChanged,
+}
+
+/// A prompt held until the turn in flight ends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    pub id: PromptId,
+    pub prompt: Vec<ContentBlock>,
+}
+
+#[derive(Debug)]
+struct Prompt {
+    id: PromptId,
+    prompt: Vec<ContentBlock>,
+    key: Option<String>,
+    /// The requests answered when this prompt is.
+    waiting: Vec<RequestId>,
+}
+
+#[derive(Debug)]
+struct Turn {
+    prompt: Prompt,
+    /// Whether the agent said it took the prompt.
+    taken: bool,
+}
+
+#[derive(Debug)]
+enum Key {
+    /// Held or in flight, under this prompt id.
+    Pending(PromptId),
+    /// Its turn ended so.
+    Done(Outcome),
+}
+
+/// One session's state. See the module documentation.
+#[derive(Debug)]
+pub struct Session {
+    id: SessionId,
+    view: ClientView,
+    held: VecDeque<Prompt>,
+    turn: Option<Turn>,
+    cancelling: bool,
+    keys: HashMap<String, Key>,
+    /// Ids of prompts the agent's history holds, for keys the session has
+    /// not seen since it was loaded.
+    remembered: HashSet<PromptId>,
+    asks: HashMap<AskId, Question>,
+    /// Rules the user allowed for the rest of the session.
+    always: HashSet<String>,
+}
+
+impl Session {
+    pub fn new(id: SessionId, view: ClientView) -> Self {
+        Self {
+            id,
+            view,
+            held: VecDeque::new(),
+            turn: None,
+            cancelling: false,
+            keys: HashMap::new(),
+            remembered: HashSet::new(),
+            asks: HashMap::new(),
+            always: HashSet::new(),
+        }
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    /// Whether a turn is in flight.
+    pub fn busy(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// The prompts held, in the order they will be sent.
+    pub fn held(&self) -> Vec<Held> {
+        self.held
+            .iter()
+            .map(|prompt| Held {
+                id: prompt.id.clone(),
+                prompt: prompt.prompt.clone(),
+            })
+            .collect()
+    }
+
+    /// Records prompt ids the agent's history holds, so that a resent keyed
+    /// prompt is recognised after the adapter restarted.
+    pub fn remember(&mut self, ids: impl IntoIterator<Item = PromptId>) {
+        self.remembered.extend(ids);
+    }
+
+    /// The id a prompt is sent under: derived from its key, so the agent's
+    /// history records the key with the message, or new.
+    fn prompt_id(&self, key: Option<&str>) -> PromptId {
+        let id = match key {
+            Some(key) => uuid::Uuid::new_v5(
+                &PROMPT_NAMESPACE,
+                format!("{}\n{key}", self.id.0).as_bytes(),
+            ),
+            None => uuid::Uuid::new_v4(),
+        };
+        PromptId(id.to_string())
+    }
+
+    /// The client submitted a prompt under `request`.
+    pub fn prompt(&mut self, request: RequestId, submit: Submit) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(key) = &submit.key {
+            if key.is_empty() || key.chars().count() > KEY_LIMIT {
+                effects.push(Effect::Respond {
+                    request,
+                    outcome: Outcome::Invalid(format!(
+                        "an idempotency key has 1 to {KEY_LIMIT} characters"
+                    )),
+                });
+                return effects;
+            }
+            match self.keys.get(key) {
+                Some(Key::Done(outcome)) => {
+                    effects.push(Effect::Respond {
+                        request,
+                        outcome: outcome.clone(),
+                    });
+                    return effects;
+                }
+                Some(Key::Pending(id)) => {
+                    let id = id.clone();
+                    if let Some(prompt) = self.prompt_mut(&id) {
+                        prompt.waiting.push(request);
+                    }
+                    return effects;
+                }
+                None => {}
+            }
+        }
+        let id = self.prompt_id(submit.key.as_deref());
+        if self.remembered.contains(&id) {
+            // Taken before the adapter restarted; how its turn ended is not
+            // known, only that it ran.
+            let outcome = Outcome::Stopped(StopReason::EndTurn);
+            if let Some(key) = submit.key {
+                self.keys.insert(key, Key::Done(outcome.clone()));
+            }
+            effects.push(Effect::Respond { request, outcome });
+            return effects;
+        }
+        if let Some(key) = &submit.key {
+            self.keys.insert(key.clone(), Key::Pending(id.clone()));
+        }
+        let prompt = Prompt {
+            id,
+            prompt: submit.prompt,
+            key: submit.key,
+            waiting: vec![request],
+        };
+        if self.turn.is_none() && self.held.is_empty() {
+            self.send(prompt, &mut effects);
+        } else if submit.steer && self.turn.is_some() {
+            self.held.push_front(prompt);
+            effects.push(Effect::QueueChanged);
+            self.interrupt(&mut effects);
+        } else {
+            self.held.push_back(prompt);
+            effects.push(Effect::QueueChanged);
+        }
+        effects
+    }
+
+    fn prompt_mut(&mut self, id: &PromptId) -> Option<&mut Prompt> {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| &turn.prompt.id == id) {
+            return Some(&mut turn.prompt);
+        }
+        self.held.iter_mut().find(|prompt| &prompt.id == id)
+    }
+
+    fn send(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
+        effects.push(Effect::Agent(AgentCommand::Prompt {
+            id: prompt.id.clone(),
+            prompt: prompt.prompt.clone(),
+        }));
+        self.turn = Some(Turn {
+            prompt,
+            taken: false,
+        });
+    }
+
+    /// Stops the turn in flight, once, and closes its questions.
+    fn interrupt(&mut self, effects: &mut Vec<Effect>) {
+        if self.turn.is_none() || self.cancelling {
+            return;
+        }
+        self.cancelling = true;
+        effects.push(Effect::Agent(AgentCommand::Interrupt));
+        let mut asks: Vec<AskId> = self.asks.drain().map(|(ask, _)| ask).collect();
+        asks.sort();
+        for ask in asks {
+            effects.push(Effect::Agent(AgentCommand::Answer {
+                ask,
+                answer: Answer::Cancelled,
+            }));
+        }
+    }
+
+    /// Answers a prompt that never ran: its key stays unused.
+    fn drop_prompt(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
+        if let Some(key) = &prompt.key {
+            self.keys.remove(key);
+        }
+        for request in prompt.waiting {
+            effects.push(Effect::Respond {
+                request,
+                outcome: Outcome::Stopped(StopReason::Cancelled),
+            });
+        }
+    }
+
+    /// The client cancelled (`session/cancel`): the held prompts are dropped
+    /// and the turn in flight stops.
+    pub fn cancel(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.held.is_empty() {
+            let held: Vec<Prompt> = self.held.drain(..).collect();
+            for prompt in held {
+                self.drop_prompt(prompt, &mut effects);
+            }
+            effects.push(Effect::QueueChanged);
+        }
+        self.interrupt(&mut effects);
+        effects
+    }
+
+    /// Withdraws a held prompt. `None` when no held prompt has that id; a
+    /// prompt already sent to the agent cannot be withdrawn.
+    pub fn withdraw(&mut self, id: &PromptId) -> Option<Vec<Effect>> {
+        let index = self.held.iter().position(|prompt| &prompt.id == id)?;
+        let prompt = self.held.remove(index)?;
+        let mut effects = Vec::new();
+        self.drop_prompt(prompt, &mut effects);
+        effects.push(Effect::QueueChanged);
+        Some(effects)
+    }
+
+    /// The client answered a question.
+    pub fn answered(&mut self, ask: AskId, answer: Answer) -> Vec<Effect> {
+        let Some(question) = self.asks.remove(&ask) else {
+            return Vec::new();
+        };
+        if let (
+            Question::Permission {
+                options,
+                rule: Some(rule),
+                ..
+            },
+            Answer::Selected { option },
+        ) = (&question, &answer)
+            && options.iter().any(|candidate| {
+                candidate.option_id.0.as_ref() == option
+                    && candidate.kind == PermissionOptionKind::AllowAlways
+            })
+        {
+            self.always.insert(rule.clone());
+        }
+        vec![Effect::Agent(AgentCommand::Answer { ask, answer })]
+    }
+
+    /// The agent did something.
+    pub fn agent(&mut self, event: AgentEvent) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match event {
+            AgentEvent::Taken { id } => {
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.prompt.id == id) {
+                    turn.taken = true;
+                }
+            }
+            AgentEvent::Update { session, update } => {
+                if let Some((session, update)) = self.route(session, update) {
+                    effects.push(Effect::Update { session, update });
+                }
+            }
+            AgentEvent::TurnEnded { stop } => {
+                let outcome = if self.cancelling {
+                    Outcome::Stopped(StopReason::Cancelled)
+                } else {
+                    Outcome::Stopped(stop)
+                };
+                self.finish(outcome, &mut effects);
+            }
+            AgentEvent::TurnFailed { error } => {
+                let outcome = if self.cancelling {
+                    Outcome::Stopped(StopReason::Cancelled)
+                } else {
+                    Outcome::Failed(error)
+                };
+                self.finish(outcome, &mut effects);
+            }
+            AgentEvent::Asked { ask, question } => self.asked(ask, question, &mut effects),
+            AgentEvent::Exited => {
+                // The questions went with the process.
+                self.asks.clear();
+                let outcome = if self.cancelling {
+                    Outcome::Stopped(StopReason::Cancelled)
+                } else {
+                    Outcome::Failed("the agent exited during the turn".into())
+                };
+                self.finish(outcome, &mut effects);
+            }
+        }
+        effects
+    }
+
+    fn asked(&mut self, ask: AskId, question: Question, effects: &mut Vec<Effect>) {
+        if self.cancelling {
+            effects.push(Effect::Agent(AgentCommand::Answer {
+                ask,
+                answer: Answer::Cancelled,
+            }));
+            return;
+        }
+        if let Question::Permission {
+            options,
+            rule: Some(rule),
+            ..
+        } = &question
+            && self.always.contains(rule)
+            && let Some(option) = options
+                .iter()
+                .find(|option| option.kind == PermissionOptionKind::AllowAlways)
+        {
+            effects.push(Effect::Agent(AgentCommand::Answer {
+                ask,
+                answer: Answer::Selected {
+                    option: option.option_id.0.to_string(),
+                },
+            }));
+            return;
+        }
+        let question = if self.view.subagents {
+            question
+        } else {
+            self.on_session(question)
+        };
+        self.asks.insert(ask.clone(), question.clone());
+        effects.push(Effect::Ask { ask, question });
+    }
+
+    /// The question asked on the session itself, for a client that does not
+    /// take subagent sessions.
+    fn on_session(&self, question: Question) -> Question {
+        let id = self.id.clone();
+        match question {
+            Question::Permission {
+                tool_call,
+                options,
+                rule,
+                ..
+            } => Question::Permission {
+                session: id,
+                tool_call,
+                options,
+                rule,
+            },
+            Question::Choice {
+                tool_call,
+                questions,
+                ..
+            } => Question::Choice {
+                session: id,
+                tool_call,
+                questions,
+            },
+        }
+    }
+
+    /// Where an update goes, if anywhere, for what the client takes.
+    fn route(
+        &self,
+        session: SessionId,
+        update: SessionUpdate,
+    ) -> Option<(SessionId, SessionUpdate)> {
+        if self.view.subagents {
+            return Some((session, update));
+        }
+        match update {
+            SessionUpdate::SubagentUpdate(_) => None,
+            _ if session == self.id => Some((session, update)),
+            // A subagent's tool calls keep their own ids, which no call of
+            // the session shares; its words and plans would read as the
+            // agent's own.
+            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) => {
+                Some((self.id.clone(), update))
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends the turn in flight with `outcome` and sends the next held prompt.
+    fn finish(&mut self, outcome: Outcome, effects: &mut Vec<Effect>) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        self.cancelling = false;
+        self.asks.clear();
+        if let Some(key) = &turn.prompt.key {
+            if !turn.taken && matches!(outcome, Outcome::Failed(_)) {
+                // It failed before the agent took it, so it never ran and
+                // a resend may run it.
+                self.keys.remove(key);
+            } else {
+                self.keys.insert(key.clone(), Key::Done(outcome.clone()));
+            }
+        }
+        for request in turn.prompt.waiting {
+            effects.push(Effect::Respond {
+                request,
+                outcome: outcome.clone(),
+            });
+        }
+        if let Some(next) = self.held.pop_front() {
+            self.send(next, effects);
+            effects.push(Effect::QueueChanged);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

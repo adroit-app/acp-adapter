@@ -9,3 +9,21 @@ version = "0.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/adroit-app/acp-adapter"
+
+[workspace.dependencies]
+acp-adapter-core = { path = "crates/core", version = "0.0.0" }
+acp-adapter-claude = { path = "crates/claude", version = "0.0.0" }
+acp-adapter-wrap = { path = "crates/wrap", version = "0.0.0" }
+agent-client-protocol = "5.6.1"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+libc = "0.2.191"
+pretty_assertions = "1.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tokio = "1.54.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "v5"] }
