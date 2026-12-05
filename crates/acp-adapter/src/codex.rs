@@ -112,6 +112,7 @@ impl Backend for CodexBackend {
             embedded_context: true,
             auth_methods: Vec::new(),
             logout: false,
+            list_sessions: false,
         }
     }
 

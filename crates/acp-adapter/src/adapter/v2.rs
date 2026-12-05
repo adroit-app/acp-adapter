@@ -49,7 +49,10 @@ enum Inbox {
         Responder<v2::ResumeSessionResponse>,
     ),
     Close(v2::CloseSessionRequest, Responder<v2::CloseSessionResponse>),
-    List(Responder<v2::ListSessionsResponse>),
+    List(
+        Box<v2::ListSessionsRequest>,
+        Responder<v2::ListSessionsResponse>,
+    ),
     Prompt(v2::PromptRequest, Responder<v2::PromptResponse>),
     Cancel(v2::CancelSessionNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
@@ -104,7 +107,8 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                forward!(v2::ListSessionsRequest, |_request, responder| Inbox::List(
+                forward!(v2::ListSessionsRequest, |request, responder| Inbox::List(
+                    Box::new(request),
                     responder
                 )),
                 agent_client_protocol::on_receive_request!(),
@@ -256,18 +260,7 @@ impl<B: Backend> State<B> {
                 self.sessions.remove(&id);
                 responder.respond(v2::CloseSessionResponse::new())
             }
-            Inbox::List(responder) => {
-                let sessions = self
-                    .sessions
-                    .iter()
-                    .filter_map(|(id, live)| {
-                        convert::from_json::<v2::SessionInfo>(
-                            json!({ "sessionId": id.0, "cwd": live.cwd }),
-                        )
-                    })
-                    .collect();
-                responder.respond(v2::ListSessionsResponse::new(sessions))
-            }
+            Inbox::List(request, responder) => self.list(*request, responder),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
             Inbox::Cancel(notification) => {
                 self.with_session(&session_id(&notification.session_id), Session::cancel);
@@ -433,6 +426,66 @@ impl<B: Backend> State<B> {
             }
             Err(error) => responder.respond_with_error(error),
         }
+    }
+
+    /// `session/list`: the agent's own sessions when it lists them, with the
+    /// sessions open on this connection it does not list yet first; the open
+    /// sessions alone otherwise.
+    fn list(
+        &mut self,
+        request: v2::ListSessionsRequest,
+        responder: Responder<v2::ListSessionsResponse>,
+    ) -> crate::acp::Result<()> {
+        let cwd = request.cwd.map(v2::AbsolutePath::into_inner);
+        let first_page = request.cursor.is_none();
+        let open: Vec<Value> = self
+            .sessions
+            .iter()
+            .filter(|(_, live)| cwd.as_ref().is_none_or(|cwd| *cwd == live.cwd))
+            .map(|(id, live)| json!({ "sessionId": id.0, "cwd": live.cwd }))
+            .collect();
+        if !self.backend.info().list_sessions {
+            let sessions = open.into_iter().filter_map(convert::from_json).collect();
+            return responder.respond(v2::ListSessionsResponse::new(sessions));
+        }
+        let listing = self
+            .backend
+            .list_sessions(crate::adapter::server::ListQuery {
+                cwd,
+                cursor: request.cursor.map(|cursor| cursor.as_ref().to_string()),
+            });
+        tokio::spawn(async move {
+            let page = match listing.await {
+                Ok(page) => page,
+                Err(error) => {
+                    let _ = responder.respond_with_error(error);
+                    return;
+                }
+            };
+            let listed: Vec<Value> = page
+                .sessions
+                .iter()
+                .filter_map(|session| serde_json::to_value(session).ok())
+                .collect();
+            let mut sessions: Vec<Value> = Vec::new();
+            if first_page {
+                sessions.extend(open.into_iter().filter(|session| {
+                    !listed
+                        .iter()
+                        .any(|listed| listed["sessionId"] == session["sessionId"])
+                }));
+            }
+            sessions.extend(listed);
+            let sessions = sessions
+                .into_iter()
+                .filter_map(convert::from_json)
+                .collect();
+            let _ = responder.respond(
+                v2::ListSessionsResponse::new(sessions)
+                    .next_cursor(page.next_cursor.map(v2::SessionListCursor::new)),
+            );
+        });
+        Ok(())
     }
 
     /// Opens a session on the backend; gives its id and its history.

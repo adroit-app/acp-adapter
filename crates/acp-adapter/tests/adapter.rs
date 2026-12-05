@@ -47,12 +47,38 @@ impl Backend for Scripted {
                 AuthMethodTerminal::new("login", "Log in").args(vec!["--login".to_string()]),
             ],
             logout: true,
+            list_sessions: true,
         }
     }
 
     fn logout(&self) -> BoxFuture<'static, Result<(), acp_adapter::acp::Error>> {
         *self.logged_out.lock().unwrap() = true;
         Box::pin(async { Ok(()) })
+    }
+
+    fn list_sessions(
+        &self,
+        query: acp_adapter::adapter::ListQuery,
+    ) -> BoxFuture<'static, Result<acp_adapter::adapter::SessionPage, acp_adapter::acp::Error>>
+    {
+        // One session the agent has a history of, in `/work`, on one page.
+        let sessions = if query
+            .cwd
+            .as_deref()
+            .is_none_or(|cwd| cwd == std::path::Path::new("/work"))
+        {
+            vec![acp_adapter::acp::v1::schema::SessionInfo::new(
+                "listed", "/work",
+            )]
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            Ok(acp_adapter::adapter::SessionPage {
+                sessions,
+                next_cursor: None,
+            })
+        })
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
@@ -448,6 +474,35 @@ async fn a_turn_that_needs_a_sign_in_fails_with_auth_required() {
             .await;
         let error = failed.expect_err("the turn needed a sign-in");
         assert_eq!(error.code, acp_adapter::acp::Error::auth_required().code);
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_v1_client_lists_the_sessions_the_agent_has_a_history_of() {
+    use acp_adapter::acp::v1::schema::ListSessionsRequest;
+    let (backend, _) = scripted(false);
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        let init = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        assert!(init.agent_capabilities.session_capabilities.list.is_some());
+        let listed = cx
+            .send_request(ListSessionsRequest::new().cwd(std::path::PathBuf::from("/work")))
+            .block_task()
+            .await?;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id.0.as_ref(), "listed");
+        let elsewhere = cx
+            .send_request(ListSessionsRequest::new().cwd(std::path::PathBuf::from("/other")))
+            .block_task()
+            .await?;
+        assert!(elsewhere.sessions.is_empty());
         Ok(())
     });
     tokio::time::timeout(TIMEOUT, client)

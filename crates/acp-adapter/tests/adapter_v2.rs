@@ -39,7 +39,33 @@ impl Backend for Scripted {
             embedded_context: false,
             auth_methods: Vec::new(),
             logout: false,
+            list_sessions: true,
         }
+    }
+
+    fn list_sessions(
+        &self,
+        query: acp_adapter::adapter::ListQuery,
+    ) -> BoxFuture<'static, Result<acp_adapter::adapter::SessionPage, acp_adapter::acp::Error>>
+    {
+        // One session the agent has a history of, in `/work`, on one page.
+        let sessions = if query
+            .cwd
+            .as_deref()
+            .is_none_or(|cwd| cwd == std::path::Path::new("/work"))
+        {
+            vec![acp_adapter::acp::v1::schema::SessionInfo::new(
+                "listed", "/work",
+            )]
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            Ok(acp_adapter::adapter::SessionPage {
+                sessions,
+                next_cursor: None,
+            })
+        })
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
@@ -314,6 +340,33 @@ async fn a_prompt_held_behind_a_turn_is_dropped_by_cancel_as_a_cancelled_request
         );
         let finish = finish.lock().unwrap().clone().expect("opened");
         let _ = finish.send(());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_v2_client_lists_the_agent_s_sessions_after_the_ones_open_on_the_connection() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/work")))
+            .block_task()
+            .await?;
+        let listed = cx
+            .send_request(v2::ListSessionsRequest::new())
+            .block_task()
+            .await?;
+        let ids: Vec<String> = listed
+            .sessions
+            .iter()
+            .map(|session| session.session_id.0.to_string())
+            .collect();
+        assert_eq!(
+            ids,
+            [session.session_id.0.to_string(), "listed".to_string()]
+        );
         Ok(())
     })
     .await;

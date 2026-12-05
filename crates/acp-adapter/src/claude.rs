@@ -112,6 +112,7 @@ impl Backend for ClaudeBackend {
             embedded_context: true,
             auth_methods: self.config.login_methods.clone(),
             logout: true,
+            list_sessions: false,
         }
     }
 

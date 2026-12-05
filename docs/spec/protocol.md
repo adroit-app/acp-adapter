@@ -44,7 +44,9 @@ The library states the same through `acp_adapter::acp_revision()`.
   `replayFrom`, the history is replayed first and ends with
   `replay_complete`. A session already open on the connection is only
   told its current state.
-- `session/list` lists the sessions open on this connection.
+- `session/list` lists the sessions open on this connection, and, for an
+  agent that keeps its own sessions, the sessions it has a history of
+  after them.
 - `auth/logout` signs the agent out when the agent can.
 
 The extensions in [acp-extensions.md](acp-extensions.md) that v2 has no

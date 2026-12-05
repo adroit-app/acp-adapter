@@ -10,11 +10,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification,
     CreateElicitationRequest, CreateElicitationResponse, Implementation, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, LogoutCapabilities, LogoutRequest,
-    LogoutResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, LogoutCapabilities, LogoutRequest, LogoutResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
@@ -46,6 +47,8 @@ pub struct AgentInfo {
     pub auth_methods: Vec<AuthMethodTerminal>,
     /// Whether [`Backend::logout`] signs the agent out.
     pub logout: bool,
+    /// Whether [`Backend::list_sessions`] lists the agent's sessions.
+    pub list_sessions: bool,
 }
 
 /// A session the backend is asked to open.
@@ -98,6 +101,32 @@ pub trait Backend: Send + Sync + 'static {
     fn logout(&self) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
         Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
     }
+
+    /// One page of the sessions the agent has a history of (`session/list`),
+    /// when [`AgentInfo::list_sessions`] says it can, most recent first.
+    fn list_sessions(
+        &self,
+        _query: ListQuery,
+    ) -> BoxFuture<'static, Result<SessionPage, agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+}
+
+/// Which sessions `session/list` asks for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListQuery {
+    /// Only sessions in this working directory.
+    pub cwd: Option<PathBuf>,
+    /// Where the previous page ended.
+    pub cursor: Option<String>,
+}
+
+/// One page of sessions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionInfo>,
+    /// Where the next page starts; none after the last.
+    pub next_cursor: Option<String>,
 }
 
 /// The ACP Agent in front of `B`. Connect it to a client like any ACP agent:
@@ -255,6 +284,34 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                 },
                 agent_client_protocol::on_receive_request!(),
             );
+        let builder = builder.on_receive_request(
+            {
+                let backend = self.backend.clone();
+                async move |request: ListSessionsRequest,
+                            responder: Responder<ListSessionsResponse>,
+                            _cx| {
+                    if !backend.info().list_sessions {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    }
+                    let listing = backend.list_sessions(ListQuery {
+                        cwd: request.cwd,
+                        cursor: request.cursor,
+                    });
+                    tokio::spawn(async move {
+                        let _ = match listing.await {
+                            Ok(page) => responder.respond(
+                                ListSessionsResponse::new(page.sessions)
+                                    .next_cursor(page.next_cursor),
+                            ),
+                            Err(error) => responder.respond_with_error(error),
+                        };
+                    });
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
         let backend = self.backend;
         builder
             .connect_with(client, async move |cx| {
@@ -414,6 +471,10 @@ impl<B: Backend> State<B> {
                             PromptCapabilities::new()
                                 .image(info.image)
                                 .embedded_context(info.embedded_context),
+                        )
+                        .session_capabilities(
+                            SessionCapabilities::new()
+                                .list(info.list_sessions.then(SessionListCapabilities::new)),
                         )
                         .auth(auth),
                 )
