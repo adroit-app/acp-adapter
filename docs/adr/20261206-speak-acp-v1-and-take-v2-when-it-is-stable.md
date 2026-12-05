@@ -4,34 +4,39 @@ Status: Accepted
 
 ## Context
 
-ACP v1 is the stable protocol every client speaks. v2 is a draft: in it a
-prompt is answered once the agent inserts it into the conversation, and the
-client may send prompts while work runs, which the agent holds and inserts
-in order, with an `idempotencyKey` to recognise a resent prompt. The SDK
-offers v2 only behind an unstable feature that may change in a minor
-release.
+ACP v1 is the stable protocol every client speaks. v2 is in Preview: ready
+to build on but not frozen. In v2 a prompt is answered once the agent
+inserts it into the conversation, the client may send prompts while work
+runs and the agent holds them, an `idempotencyKey` recognises a resent
+prompt, and `state_update` reports when work runs and when it is idle.
+
+The Rust SDK, `agent-client-protocol` 5.6.1, serves v2 only behind its
+`unstable_protocol_v2` feature. Everything that feature enables — the `v2`
+module, `Agent.v2()`, the router that serves v1 and v2 on one connection —
+may change in any minor release, outside semver.
 
 ## Decision
 
-The adapter speaks ACP v1. What v2 makes part of the protocol — held
-prompts, keyed resends, insertion as acceptance — the adapter already does
-under v1, through `_meta` fields and extension methods. When v2 is stable in
-the SDK, the adapter speaks it as a second protocol on the same shared
-state, and the v1 extensions remain for v1 clients.
+acp-adapter speaks ACP v1 now. What v2 makes part of the protocol — held
+prompts, keyed resends, insertion as acceptance — acp-adapter already does
+under v1, offered through `_meta` fields and extension methods. When the SDK
+serves v2 without the unstable feature, acp-adapter serves v2 beside v1, as
+a second front on the same shared session state.
 
 ## Alternatives considered
 
-- v2 now, behind the SDK's unstable feature. Clients do not speak it yet, and
-  its types may change in any minor release of the SDK.
+- Serve v2 now through the unstable feature. Every minor release of the SDK
+  could break the build or the protocol, and a library other programs embed
+  would pass that instability on to them.
 - v1 without the extensions until v2 arrives. Clients that need a queue or
   safe resends would have nothing to use in the meantime, and the shared
   state v2 needs would not be tested before it is needed.
 
 ## Consequences
 
-- The shared layer is written in v2's terms — held, inserted, keyed — so v2
-  becomes a second front on it rather than a rewrite.
+- The shared session is written in v2's terms — held, taken, keyed — so v2
+  needs a new front, not a new state machine.
 - A v1 prompt's response still waits for the end of its turn, so a prompt
   held behind another is answered after both turns.
-- The extensions are the adapter's own and are documented as such; v2
-  replaces them for clients that speak it.
+- The extensions are acp-adapter's own; v2 replaces them for clients that
+  speak it, and they remain for v1 clients.
