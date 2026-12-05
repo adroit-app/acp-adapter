@@ -1,1 +1,147 @@
-fn main() {}
+//! `acp-adapter`: coding agents speaking the Agent Client Protocol on stdio.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use acp_adapter::acp::{Client, ConnectTo, Stdio};
+use acp_adapter::claude::{self, ClaudeConfig};
+use clap::{Parser, Subcommand};
+
+/// The hidden subcommand Claude Code starts as its permission prompt tool.
+const PERMISSION_TOOL: &str = "__permission-mcp";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "acp-adapter",
+    version,
+    about = "Make coding agents speak the Agent Client Protocol, with the same capabilities whatever the agent",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    /// Pass an agent that already speaks ACP through: `--wrap -- <command>…`.
+    #[arg(long, requires = "command")]
+    wrap: bool,
+    /// The command of the agent `--wrap` runs.
+    #[arg(last = true, requires = "wrap")]
+    command: Vec<String>,
+    #[command(subcommand)]
+    agent: Option<Agent>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Agent {
+    /// Claude Code, driven through its print mode.
+    Claude {
+        /// The model Claude Code uses.
+        #[arg(long)]
+        model: Option<String>,
+        /// A Claude Code session the first new ACP session continues.
+        #[arg(long)]
+        resume: Option<String>,
+        /// Claude Code's permission mode; its settings decide without one.
+        #[arg(long)]
+        permission_mode: Option<String>,
+        /// The `claude` program.
+        #[arg(long, default_value = "claude")]
+        claude: PathBuf,
+        /// More arguments for Claude Code.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Serves Claude Code's permission prompt tool, relaying to the adapter
+    /// at the address given. Claude Code starts this itself.
+    #[command(name = PERMISSION_TOOL, hide = true)]
+    PermissionTool { address: String },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let cli = Cli::parse();
+    let result = match (cli.wrap, cli.agent) {
+        (true, _) => {
+            let (program, args) = cli.command.split_first().expect("required by clap");
+            let agent = acp_adapter::wrap::wrap(program, args.iter().cloned());
+            ConnectTo::<Client>::connect_to(agent, Stdio::new())
+                .await
+                .map_err(|error| error.to_string())
+        }
+        (false, Some(Agent::PermissionTool { address })) => {
+            claude::permission::serve(&address, tokio::io::stdin(), tokio::io::stdout())
+                .await
+                .map_err(|error| error.to_string())
+        }
+        (
+            false,
+            Some(Agent::Claude {
+                model,
+                resume,
+                permission_mode,
+                claude: program,
+                args,
+            }),
+        ) => match std::env::current_exe() {
+            Ok(exe) => {
+                let mut config = ClaudeConfig::new(vec![exe.into(), PERMISSION_TOOL.into()]);
+                config.program = program;
+                config.model = model;
+                config.resume = resume;
+                config.permission_mode = permission_mode;
+                config.args = args;
+                claude::adapter(config)
+                    .connect_to(Stdio::new())
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(format!("could not find this program: {error}")),
+        },
+        (false, None) => {
+            Err("name an agent (`acp-adapter claude`) or `--wrap -- <command>`".into())
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("acp-adapter: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_takes_a_model_and_a_session_to_resume() {
+        let cli =
+            Cli::try_parse_from(["acp-adapter", "claude", "--model", "opus", "--resume", "s1"])
+                .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Claude { model: Some(model), resume: Some(resume), .. })
+                if model == "opus" && resume == "s1"
+        ));
+    }
+
+    #[test]
+    fn wrap_takes_the_agent_s_command_after_a_double_dash() {
+        let cli = Cli::try_parse_from(["acp-adapter", "--wrap", "--", "gemini", "--acp"]).unwrap();
+        assert!(cli.wrap);
+        assert_eq!(cli.command, ["gemini", "--acp"]);
+    }
+
+    #[test]
+    fn wrap_without_a_command_is_refused() {
+        assert!(Cli::try_parse_from(["acp-adapter", "--wrap"]).is_err());
+    }
+
+    #[test]
+    fn wrap_and_an_agent_together_are_refused() {
+        assert!(Cli::try_parse_from(["acp-adapter", "--wrap", "claude"]).is_err());
+    }
+}
