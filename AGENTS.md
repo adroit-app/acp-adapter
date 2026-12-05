@@ -26,6 +26,9 @@ whatever the agent.
 - **Dependencies are current.** Before adding or bumping one, look up its
   latest release in the registry. Do not copy a version from memory or from
   another repository.
+  The ACP SDK is the exception: it is pinned exactly, and moving it moves
+  acp-adapter, the programs embedding it and the hosts serving it together
+  (see the ADR on speaking ACP v2 first).
 - **Translation is pure.** An agent's translation takes the agent's messages
   and gives ACP updates and the messages to send the agent, with no IO. Tests
   replay recorded agent output through it; they never start a real agent.

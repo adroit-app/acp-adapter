@@ -18,6 +18,8 @@ fmt-check:
 # Lint with every warning as an error.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    # The library alone, without the v2 front the program turns on.
+    cargo clippy -p acp-adapter --all-targets -- -D warnings
 
 # Run the tests.
 test:
