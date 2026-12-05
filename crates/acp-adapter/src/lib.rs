@@ -5,6 +5,7 @@
 //!   queue of prompts sent while a turn runs, permission requests,
 //!   deduplication of resent prompts and steering.
 //! - [`claude`] puts Claude Code behind it.
+//! - [`wrap`] passes an agent that already speaks ACP through.
 //!
 //! ```no_run
 //! use acp_adapter::acp::{Agent, Client, ConnectTo};
@@ -27,6 +28,7 @@
 
 pub mod adapter;
 pub mod claude;
+pub mod wrap;
 
 /// The ACP SDK this crate speaks through, so that users name the same
 /// version.
