@@ -143,10 +143,73 @@ fn collect(history: &mut History, events: Vec<AgentEvent>) {
     }
 }
 
+/// The session's title a transcript holds, and whether the user set it:
+/// the latest title the user set (`custom-title`), or else the latest one
+/// Claude Code generated (`ai-title`).
+pub fn title(jsonl: &str) -> Option<(String, bool)> {
+    let (mut custom, mut generated) = (None, None);
+    for line in jsonl.lines().filter(|line| line.contains("-title\"")) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let text = |key: &str| {
+            entry[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+        };
+        match entry["type"].as_str() {
+            Some("custom-title") => custom = text("customTitle").or(custom),
+            Some("ai-title") => generated = text("aiTitle").or(generated),
+            _ => {}
+        }
+    }
+    custom
+        .map(|title| (title, true))
+        .or(generated.map(|title| (title, false)))
+}
+
+/// The transcript line that records a title the user set, as Claude Code
+/// records its own renames.
+pub fn title_entry(session: &str, title: &str) -> String {
+    serde_json::json!({ "type": "custom-title", "customTitle": title, "sessionId": session })
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn the_user_s_latest_title_wins_over_the_generated_ones() {
+        let jsonl = [
+            r#"{"type":"ai-title","aiTitle":"First guess","sessionId":"s"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"hi"}}"#,
+            r#"{"type":"custom-title","customTitle":"Mine","sessionId":"s"}"#,
+            r#"{"type":"ai-title","aiTitle":"Later guess","sessionId":"s"}"#,
+        ]
+        .join("\n");
+        assert_eq!(title(&jsonl), Some(("Mine".to_string(), true)));
+    }
+
+    #[test]
+    fn without_one_the_latest_generated_title_stands() {
+        let jsonl = [
+            r#"{"type":"ai-title","aiTitle":"First guess","sessionId":"s"}"#,
+            r#"{"type":"ai-title","aiTitle":"Better guess","sessionId":"s"}"#,
+        ]
+        .join("\n");
+        assert_eq!(title(&jsonl), Some(("Better guess".to_string(), false)));
+        assert_eq!(title(r#"{"type":"user"}"#), None);
+    }
+
+    #[test]
+    fn a_title_the_user_sets_is_recorded_as_claude_code_records_a_rename() {
+        let line = title_entry("s1", "Release prep");
+        assert_eq!(title(&line), Some(("Release prep".to_string(), true)));
+    }
 
     #[test]
     fn a_project_directory_is_named_after_its_path_with_punctuation_as_dashes() {

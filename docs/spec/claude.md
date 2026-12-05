@@ -38,6 +38,10 @@ reaches it as a link.
 - A subagent's work in a child session of its own, for a client that
   advertises `subagents`; otherwise its tool calls show on the session.
 - Context usage and cost after each turn.
+- The title Claude Code gives the conversation, or the one the user gave
+  it, as the session's title: when a session is loaded and after each turn.
+  A title the client sets is recorded as Claude Code records a rename, so
+  `claude --resume` shows it too.
 - Claude Code's slash commands as the session's available commands: its
   built-in commands, the user's and the project's skills and commands, and
   those of its enabled plugins, each with its description and the input it

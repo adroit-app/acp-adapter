@@ -168,3 +168,85 @@ async fn a_new_session_offers_claude_code_s_commands_before_claude_code_runs() {
     );
     assert!(!log.exists(), "Claude Code was started");
 }
+
+#[cfg(feature = "session-title")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_takes_claude_code_s_title_after_a_turn_and_keeps_one_the_user_sets() {
+    use acp_adapter::acp::v1::schema::SetSessionTitleRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let mut config = config(&log, false);
+    config.resume = Some("0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab".into());
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let transcript = config
+        .config_dir
+        .clone()
+        .unwrap()
+        .join("projects")
+        .join(acp_adapter::claude::transcript::escape(&cwd))
+        .join("0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"ai-title\",\"aiTitle\":\"Claude's title\",\"sessionId\":\"0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab\"}\n",
+    )
+    .unwrap();
+    let titles = Arc::new(Mutex::new(Vec::new()));
+    let seen = titles.clone();
+    let waited = titles.clone();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::SessionInfoUpdate(info) = notification.update
+                    && let acp_adapter::acp::schema::MaybeUndefined::Value(title) = info.title
+                {
+                    seen.lock().unwrap().push(title);
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["one".into()],
+            ))
+            .block_task()
+            .await?;
+            while !waited
+                .lock()
+                .unwrap()
+                .contains(&"Claude's title".to_string())
+            {
+                tokio::task::yield_now().await;
+            }
+            let set = cx
+                .send_request(SetSessionTitleRequest::new(session.session_id, "Mine"))
+                .block_task()
+                .await?;
+            assert_eq!(set.title, "Mine");
+            while !waited.lock().unwrap().contains(&"Mine".to_string()) {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert_eq!(*titles.lock().unwrap(), ["one", "Claude's title", "Mine"]);
+    let recorded = std::fs::read_to_string(&transcript).unwrap();
+    assert_eq!(
+        acp_adapter::claude::transcript::title(&recorded),
+        Some(("Mine".to_string(), true))
+    );
+}

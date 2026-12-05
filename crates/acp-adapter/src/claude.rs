@@ -78,12 +78,15 @@ pub struct ClaudeBackend {
     config: ClaudeConfig,
     /// The conversation the next new session continues, taken once.
     resume: Mutex<Option<String>>,
+    /// Titles the user set before their session had a transcript.
+    pending_titles: process::PendingTitles,
 }
 
 impl ClaudeBackend {
     pub fn new(config: ClaudeConfig) -> Self {
         Self {
             resume: Mutex::new(config.resume.clone()),
+            pending_titles: process::PendingTitles::default(),
             config,
         }
     }
@@ -113,7 +116,7 @@ impl Backend for ClaudeBackend {
             auth_methods: self.config.login_methods.clone(),
             logout: true,
             list_sessions: false,
-            set_title: false,
+            set_title: true,
         }
     }
 
@@ -128,12 +131,44 @@ impl Backend for ClaudeBackend {
         Box::pin(async move { process::logout(&program).await })
     }
 
+    fn set_title(
+        &self,
+        session: SessionId,
+        cwd: Option<PathBuf>,
+        title: String,
+    ) -> BoxFuture<'static, Result<String, crate::acp::Error>> {
+        let found = self.config_dir().and_then(|dir| {
+            transcript::find(
+                &dir,
+                cwd.as_deref().unwrap_or(std::path::Path::new("/")),
+                &session.0,
+            )
+        });
+        let pending = self.pending_titles.clone();
+        Box::pin(async move {
+            match found {
+                Some(path) => process::append_title(&path, &session.0, &title)
+                    .await
+                    .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?,
+                // No turn ran yet: the title is written once one made the
+                // transcript.
+                None => {
+                    if let Ok(mut pending) = pending.lock() {
+                        pending.insert(session.0.to_string(), title.clone());
+                    }
+                }
+            }
+            Ok(title)
+        })
+    }
+
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let found = self
             .config_dir()
             .and_then(|dir| transcript::find(&dir, &open.cwd, &open.session_id.0));
         let config = self.config.clone();
         let config_dir = self.config_dir();
+        let pending_titles = self.pending_titles.clone();
         Box::pin(async move {
             if config.check_sign_in
                 && process::sign_in(&config.program).await == auth::SignIn::SignedOut
@@ -141,18 +176,21 @@ impl Backend for ClaudeBackend {
                 return Err(crate::acp::Error::auth_required()
                     .data("Claude Code is not signed in".to_string()));
             }
-            let history = match (&found, open.load) {
+            let (history, title) = match (&found, open.load) {
                 (Some(path), true) => {
                     let jsonl = tokio::fs::read_to_string(path).await.map_err(|error| {
                         crate::acp::Error::internal_error().data(error.to_string())
                     })?;
-                    transcript::read(&open.session_id, &open.cwd, &jsonl)
+                    (
+                        transcript::read(&open.session_id, &open.cwd, &jsonl),
+                        transcript::title(&jsonl),
+                    )
                 }
                 (None, true) => {
                     return Err(crate::acp::Error::invalid_params()
                         .data(format!("Claude Code has no session {}", open.session_id.0)));
                 }
-                _ => transcript::History::default(),
+                _ => (transcript::History::default(), None),
             };
             let (commands, commanded) = mpsc::unbounded_channel();
             let (events, received) = mpsc::unbounded_channel();
@@ -166,7 +204,12 @@ impl Backend for ClaudeBackend {
                 permission_helper: config.permission_helper,
                 mcp_servers: open.mcp_servers,
                 args: config.args,
+                config_dir: config_dir.clone(),
+                pending_titles,
             };
+            if let Some((title, by_user)) = title {
+                let _ = events.send(AgentEvent::Titled { title, by_user });
+            }
             // The commands a client completes from until Claude Code runs and
             // says its own.
             let known = commands::known(config_dir.as_deref(), &open.cwd);

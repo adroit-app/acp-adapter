@@ -33,7 +33,16 @@ pub struct Launch {
     pub permission_helper: Vec<OsString>,
     pub mcp_servers: Vec<McpServer>,
     pub args: Vec<OsString>,
+    /// Claude Code's configuration directory, where the session's transcript
+    /// is.
+    pub config_dir: Option<PathBuf>,
+    /// Titles the user set before the session had a transcript, by session,
+    /// written once a turn made one.
+    pub pending_titles: PendingTitles,
 }
+
+/// Titles waiting for their session's transcript, by session id.
+pub type PendingTitles = std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>;
 
 /// Claude Code's MCP configuration: the permission prompt tool, then the
 /// servers the client gave the session.
@@ -200,6 +209,8 @@ pub async fn drive(
     let mut running: Option<Running> = None;
     let mut waiting: HashMap<AskId, Writer> = HashMap::new();
     let mut asked = 0u64;
+    // The title last read from the transcript.
+    let mut title: Option<String> = None;
     let (calls, mut called) = mpsc::unbounded_channel::<(Value, Writer)>();
     loop {
         let told = tokio::select! {
@@ -279,14 +290,63 @@ pub async fn drive(
                 claude.asked(ask, PermissionCall::from_arguments(&call))
             },
         };
+        let turn_ended = told.iter().any(|event| {
+            matches!(
+                event,
+                AgentEvent::TurnEnded { .. }
+                    | AgentEvent::TurnFailed { .. }
+                    | AgentEvent::SignInRequired { .. }
+            )
+        });
         for event in told {
             let _ = events.send(event);
+        }
+        if turn_ended && let Some(titled) = titles_after_turn(&launch, &mut title).await {
+            let _ = events.send(titled);
         }
     }
     if let Some(mut running) = running {
         let _ = running.child.start_kill();
         let _ = running.child.wait().await;
     }
+}
+
+/// After a turn: writes a title the user set before the transcript existed,
+/// and tells the title the transcript holds when it is new. The transcript
+/// exists once a turn ran.
+async fn titles_after_turn(launch: &Launch, told: &mut Option<String>) -> Option<AgentEvent> {
+    let dir = launch.config_dir.as_ref()?;
+    let path = crate::claude::transcript::find(dir, &launch.cwd, &launch.session)?;
+    let pending = launch
+        .pending_titles
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(&launch.session));
+    if let Some(title) = pending
+        && let Err(error) = append_title(&path, &launch.session, &title).await
+    {
+        tracing::warn!(%error, "could not record the session's title");
+    }
+    let jsonl = tokio::fs::read_to_string(&path).await.ok()?;
+    let (title, by_user) = crate::claude::transcript::title(&jsonl)?;
+    if told.as_deref() == Some(title.as_str()) {
+        return None;
+    }
+    *told = Some(title.clone());
+    Some(AgentEvent::Titled { title, by_user })
+}
+
+/// Appends a title the user set to the transcript at `path`, as Claude Code
+/// records a rename.
+pub async fn append_title(path: &Path, session: &str, title: &str) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await?;
+    let mut line = crate::claude::transcript::title_entry(session, title);
+    line.push('\n');
+    file.write_all(line.as_bytes()).await?;
+    file.flush().await
 }
 
 /// Carries out one thing the translation said. True when Claude Code could
@@ -392,6 +452,8 @@ mod tests {
             permission_helper: vec!["/bin/acp-adapter".into(), "__permission-mcp".into()],
             mcp_servers: Vec::new(),
             args: Vec::new(),
+            config_dir: None,
+            pending_titles: PendingTitles::default(),
         }
     }
 
