@@ -127,7 +127,7 @@ impl Backend for CodexBackend {
             auth_methods: self.config.login_methods.clone(),
             logout: true,
             list_sessions: true,
-            set_title: false,
+            set_title: true,
         }
     }
 
@@ -141,6 +141,24 @@ impl Backend for CodexBackend {
             process::call(&launch, "account/logout", serde_json::Value::Null)
                 .await
                 .map(|_| ())
+        })
+    }
+
+    fn set_title(
+        &self,
+        session: SessionId,
+        _cwd: Option<PathBuf>,
+        title: String,
+    ) -> BoxFuture<'static, Result<String, crate::acp::Error>> {
+        let launch = process::Launch {
+            program: self.config.program.clone(),
+            args: self.config.args.clone(),
+            cwd: std::env::temp_dir(),
+        };
+        Box::pin(async move {
+            let params = serde_json::json!({ "threadId": session.0, "name": title });
+            process::call(&launch, "thread/name/set", params).await?;
+            Ok(title)
         })
     }
 

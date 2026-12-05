@@ -512,6 +512,16 @@ impl Codex {
                 (None, Some(id)) => {
                     self.thread = Some(id.to_string());
                     self.session = SessionId::new(id);
+                    if let Some(name) = result["thread"]["name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                    {
+                        // Told once the session is open.
+                        step.events.push(AgentEvent::Titled {
+                            title: name.to_string(),
+                            by_user: false,
+                        });
+                    }
                     self.phase = Phase::Open;
                     if self.start.replay {
                         let request = self.items_request(None);
@@ -646,6 +656,17 @@ impl Codex {
                     _ => SubagentState::Stopped,
                 };
                 self.subagent(session.0.as_ref(), state, step);
+            }
+            "thread/name/updated" if own => {
+                if let Some(name) = params["threadName"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                {
+                    step.events.push(AgentEvent::Titled {
+                        title: name.to_string(),
+                        by_user: false,
+                    });
+                }
             }
             "thread/tokenUsage/updated" if own => {
                 let usage = &params["tokenUsage"];

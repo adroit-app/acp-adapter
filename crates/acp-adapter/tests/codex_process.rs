@@ -329,3 +329,22 @@ async fn a_signed_out_codex_refuses_the_session_with_auth_required_and_logout_si
     assert!(!log.lines().any(|line| line == "thread/start"), "{log}");
     assert!(log.lines().any(|line| line == "account/logout"), "{log}");
 }
+
+#[cfg(feature = "session-title")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_the_client_sets_becomes_the_codex_thread_s_name() {
+    use acp_adapter::acp::v1::schema::SetSessionTitleRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    session_with(config(&log), dir.path(), async |cx, session| {
+        let set = cx
+            .send_request(SetSessionTitleRequest::new(session, "Release prep"))
+            .block_task()
+            .await?;
+        assert_eq!(set.title, "Release prep");
+        Ok(())
+    })
+    .await;
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.lines().any(|line| line == "thread/name/set"), "{log}");
+}

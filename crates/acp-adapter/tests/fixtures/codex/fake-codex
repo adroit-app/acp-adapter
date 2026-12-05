@@ -109,6 +109,8 @@ while (my $line = <STDIN>) {
     } elsif ($method eq 'thread/list') {
         send_message({ id => $id, result => { data => [ { id => 'thr-listed', cwd => '/work', preview => 'Fix the test',
             name => undef, createdAt => 1796489620, updatedAt => 1796489629, turns => [] } ], nextCursor => undef } });
+    } elsif ($method eq 'thread/name/set') {
+        send_message({ id => $id, result => {} });
     } elsif ($method eq 'account/logout') {
         send_message({ id => $id, result => {} });
     } elsif (defined $id) {

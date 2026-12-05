@@ -521,3 +521,31 @@ fn a_turn_codex_fails_as_unauthorized_needs_a_sign_in() {
         }]
     );
 }
+
+#[test]
+fn a_thread_s_name_titles_the_session_when_it_opens_and_when_codex_renames_it() {
+    let mut codex = Codex::new(Start {
+        thread: Some("thr-1".into()),
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let resumed = codex.message(
+        &json!({ "id": 2, "result": { "thread": { "id": "thr-1", "name": "Release prep" } } }),
+    );
+    assert_eq!(
+        resumed.events,
+        [AgentEvent::Titled {
+            title: "Release prep".into(),
+            by_user: false
+        }]
+    );
+    let renamed = codex.message(&json!({ "method": "thread/name/updated", "params": { "threadId": "thr-1", "threadName": "Ship it" } }));
+    assert_eq!(
+        renamed.events,
+        [AgentEvent::Titled {
+            title: "Ship it".into(),
+            by_user: false
+        }]
+    );
+}
