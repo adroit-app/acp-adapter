@@ -1,0 +1,157 @@
+//! The adapter driving a stand-in for Codex (`fixtures/codex/fake-codex`)
+//! over pipes, as an in-process ACP client sees it.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use acp_adapter::acp::Client;
+use acp_adapter::acp::schema::ProtocolVersion;
+use acp_adapter::acp::v1::schema::{
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+    SessionNotification, SessionUpdate, StopReason,
+};
+use acp_adapter::codex::{CodexConfig, adapter};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/codex")
+        .join(name)
+}
+
+fn config(log: &Path) -> CodexConfig {
+    let mut config = CodexConfig::new();
+    config.program = fixture("fake-codex");
+    config.args = vec!["--log".into(), log.as_os_str().to_owned()];
+    config
+}
+
+/// Opens a session in `cwd`, runs `body` on it, and gives the agent's words
+/// the client was told with the session each was on.
+async fn session_with(
+    config: CodexConfig,
+    cwd: &Path,
+    body: impl AsyncFnOnce(
+        &acp_adapter::acp::v1::ConnectionTo<acp_adapter::acp::Agent>,
+        acp_adapter::acp::v1::schema::SessionId,
+    ) -> Result<(), acp_adapter::acp::Error>
+    + Send
+    + 'static,
+) -> Vec<(String, String)> {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let seen = said.clone();
+    let cwd = cwd.to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    && let ContentBlock::Text(text) = chunk.content
+                {
+                    seen.lock()
+                        .unwrap()
+                        .push((notification.session_id.0.to_string(), text.text));
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            body(&cx, session.session_id).await
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    said.lock().unwrap().clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_its_codex_thread_and_each_prompt_is_a_turn_of_one_app_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let said = session_with(config(&log), dir.path(), async |cx, session| {
+        assert_eq!(session.0.as_ref(), "thr-fake-1");
+        for text in ["one", "two"] {
+            let response = cx
+                .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        said,
+        [
+            ("thr-fake-1".to_string(), "echo: one".to_string()),
+            ("thr-fake-1".to_string(), "echo: two".to_string()),
+        ]
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    let starts = log
+        .lines()
+        .filter(|line| line.ends_with("app-server"))
+        .count();
+    assert_eq!(starts, 1, "{log}");
+    assert_eq!(
+        log.lines().filter(|line| *line == "turn/start").count(),
+        2,
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_is_interrupted_and_ends_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    session_with(config(&log), dir.path(), async |cx, session| {
+        // The adapter takes the cancel after the prompt, as the client sent
+        // them; the interrupt waits for Codex to name the turn.
+        let waiting = cx.send_request(PromptRequest::new(session.clone(), vec!["wait".into()]));
+        cx.send_notification(CancelNotification::new(session))?;
+        let response = waiting.block_task().await?;
+        assert_eq!(response.stop_reason, StopReason::Cancelled);
+        Ok(())
+    })
+    .await;
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.lines().any(|line| line == "turn/interrupt"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_older_than_acp_adapter_drives_is_refused_with_the_release_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = CodexConfig::new();
+    config.program = fixture("fake-codex-old");
+    let cwd = dir.path().to_path_buf();
+    let client = Client.v1().connect_with(adapter(config), async move |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let error = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await
+            .expect_err("an old Codex is refused");
+        let data = error.data.map(|data| data.to_string()).unwrap_or_default();
+        assert!(data.contains("0.150.0"), "{data}");
+        assert!(data.contains("0.163.0"), "{data}");
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}

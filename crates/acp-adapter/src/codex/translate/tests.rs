@@ -1,0 +1,298 @@
+use super::*;
+use crate::acp::v1::schema::{EnvVariable, McpServerHttp, McpServerStdio};
+use pretty_assertions::assert_eq;
+
+fn start() -> Start {
+    Start {
+        cwd: PathBuf::from("/work"),
+        ..Start::default()
+    }
+}
+
+/// A translation whose thread `thr-1` is open, and what it sent so far.
+fn opened(start: Start) -> (Codex, Vec<Value>) {
+    let mut codex = Codex::new(start);
+    let mut sent = codex.begin().send;
+    let step = codex.message(&json!({ "id": 1, "result": { "userAgent": "acp-adapter/0.174.0" } }));
+    sent.extend(step.send);
+    let step = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    sent.extend(step.send);
+    assert!(matches!(step.opened, Some(Ok(_))), "{:?}", step.opened);
+    (codex, sent)
+}
+
+fn prompt(codex: &mut Codex, id: &str, text: &str) -> Step {
+    codex.command(AgentCommand::Prompt {
+        id: PromptId(id.into()),
+        prompt: vec![ContentBlock::from(text.to_string())],
+    })
+}
+
+fn taken(id: &str) -> AgentEvent {
+    AgentEvent::Taken {
+        id: PromptId(id.into()),
+    }
+}
+
+#[test]
+fn the_app_server_is_initialized_as_acp_adapter_and_told_it_is_initialized() {
+    let mut codex = Codex::new(start());
+    let first = codex.begin();
+    assert_eq!(first.send.len(), 1);
+    assert_eq!(first.send[0]["method"], "initialize");
+    assert_eq!(first.send[0]["params"]["clientInfo"]["name"], "acp-adapter");
+    let step = codex.message(&json!({ "id": 1, "result": {} }));
+    assert_eq!(step.send[0], json!({ "method": "initialized" }));
+    assert_eq!(step.send[1]["method"], "thread/start");
+    assert_eq!(step.send[1]["params"]["cwd"], "/work");
+}
+
+#[test]
+fn a_new_session_starts_a_thread_whose_id_becomes_the_session_s() {
+    let (codex, sent) = opened(Start {
+        model: Some("gpt-5.5".into()),
+        ..start()
+    });
+    assert_eq!(sent[2]["method"], "thread/start");
+    assert_eq!(sent[2]["params"]["model"], "gpt-5.5");
+    assert_eq!(codex.session(), &SessionId::new("thr-1"));
+}
+
+#[test]
+fn a_session_that_goes_on_with_a_thread_resumes_it() {
+    let (_, sent) = opened(Start {
+        thread: Some("thr-1".into()),
+        ..start()
+    });
+    assert_eq!(sent[2]["method"], "thread/resume");
+    assert_eq!(sent[2]["params"]["threadId"], "thr-1");
+}
+
+#[test]
+fn a_thread_codex_does_not_have_is_refused_as_missing() {
+    let mut codex = Codex::new(Start {
+        thread: Some("gone".into()),
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let step = codex
+        .message(&json!({ "id": 2, "error": { "code": -32600, "message": "no rollout found" } }));
+    assert!(
+        matches!(&step.opened, Some(Err(Refused::NoThread(error))) if error.contains("no rollout found")),
+        "{:?}",
+        step.opened
+    );
+}
+
+#[test]
+fn an_app_server_that_ends_while_opening_refuses_the_session() {
+    let mut codex = Codex::new(start());
+    codex.begin();
+    let step = codex.exited();
+    assert!(matches!(step.opened, Some(Err(Refused::Failed(_)))));
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
+    let (mut codex, _) = opened(start());
+    let step = prompt(&mut codex, "p1", "Fix the test");
+    assert_eq!(
+        step.send,
+        [json!({
+            "id": 3,
+            "method": "turn/start",
+            "params": {
+                "threadId": "thr-1",
+                "input": [{ "type": "text", "text": "Fix the test", "text_elements": [] }],
+                "clientUserMessageId": "p1",
+            },
+        })]
+    );
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn the_prompt_is_taken_when_its_turn_starts_and_once_only() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let response = codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
+    assert_eq!(response.events, [taken("p1")]);
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    assert!(started.events.is_empty());
+}
+
+#[test]
+fn a_turn_said_started_before_its_response_takes_the_prompt() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    assert_eq!(started.events, [taken("p1")]);
+}
+
+#[test]
+fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let step =
+        codex.message(&json!({ "id": 3, "error": { "code": -32600, "message": "thread busy" } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::TurnFailed {
+            error: "thread busy".into()
+        }]
+    );
+}
+
+#[test]
+fn the_agent_s_words_stream_as_chunks_of_their_item_and_are_not_repeated() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    let delta = codex.message(&json!({ "method": "item/agentMessage/delta", "params": { "threadId": "thr-1", "turnId": "t1", "itemId": "msg_1", "delta": "Hello" } }));
+    assert_eq!(
+        delta.events,
+        [AgentEvent::Update {
+            session: SessionId::new("thr-1"),
+            update: message_chunk("msg_1", "Hello"),
+        }]
+    );
+    let completed = codex.message(&json!({ "method": "item/completed", "params": { "threadId": "thr-1", "turnId": "t1", "completedAtMs": 1, "item": { "type": "agentMessage", "id": "msg_1", "text": "Hello" } } }));
+    assert!(completed.events.is_empty());
+}
+
+#[test]
+fn an_agent_message_that_did_not_stream_is_told_whole() {
+    let (mut codex, _) = opened(start());
+    let completed = codex.message(&json!({ "method": "item/completed", "params": { "threadId": "thr-1", "turnId": "t1", "completedAtMs": 1, "item": { "type": "agentMessage", "id": "msg_2", "text": "Done." } } }));
+    assert_eq!(
+        completed.events,
+        [AgentEvent::Update {
+            session: SessionId::new("thr-1"),
+            update: message_chunk("msg_2", "Done."),
+        }]
+    );
+}
+
+#[test]
+fn notifications_of_another_thread_are_not_the_session_s() {
+    let (mut codex, _) = opened(start());
+    let delta = codex.message(&json!({ "method": "item/agentMessage/delta", "params": { "threadId": "thr-other", "itemId": "m", "delta": "x" } }));
+    assert!(delta.events.is_empty());
+}
+
+#[test]
+fn each_way_a_turn_completes_ends_the_session_s_turn() {
+    for (status, error, expected) in [
+        (
+            "completed",
+            Value::Null,
+            AgentEvent::TurnEnded {
+                stop: StopReason::EndTurn,
+            },
+        ),
+        (
+            "interrupted",
+            Value::Null,
+            AgentEvent::TurnEnded {
+                stop: StopReason::Cancelled,
+            },
+        ),
+        (
+            "failed",
+            json!({ "message": "stream disconnected" }),
+            AgentEvent::TurnFailed {
+                error: "stream disconnected".into(),
+            },
+        ),
+    ] {
+        let (mut codex, _) = opened(start());
+        prompt(&mut codex, "p1", "hi");
+        codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+        let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": status, "error": error, "items": [] } } }));
+        assert_eq!(step.events, [expected], "{status}");
+    }
+}
+
+#[test]
+fn a_turn_the_session_did_not_start_ends_nothing() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t9", "status": "completed" } } }));
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn an_interrupt_stops_the_turn_in_flight_by_its_id() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    let step = codex.command(AgentCommand::Interrupt);
+    assert_eq!(
+        step.send,
+        [
+            json!({ "id": 4, "method": "turn/interrupt", "params": { "threadId": "thr-1", "turnId": "t1" } })
+        ]
+    );
+}
+
+#[test]
+fn an_interrupt_before_the_turn_is_named_waits_for_its_name() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let early = codex.command(AgentCommand::Interrupt);
+    assert!(early.send.is_empty());
+    let response = codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    assert_eq!(response.events, [taken("p1")]);
+    assert_eq!(response.send[0]["method"], "turn/interrupt");
+    assert_eq!(response.send[0]["params"]["turnId"], "t1");
+}
+
+#[test]
+fn an_interrupt_with_no_turn_sends_nothing() {
+    let (mut codex, _) = opened(start());
+    assert!(codex.command(AgentCommand::Interrupt).send.is_empty());
+}
+
+#[test]
+fn an_app_server_that_ends_during_a_turn_ends_it_and_fails_later_prompts() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    assert_eq!(codex.exited().events, [AgentEvent::Exited]);
+    let step = prompt(&mut codex, "p2", "again");
+    assert!(step.send.is_empty());
+    assert!(matches!(&step.events[..], [AgentEvent::TurnFailed { .. }]));
+}
+
+#[test]
+fn a_request_acp_adapter_does_not_answer_is_refused_so_the_turn_goes_on() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(
+        &json!({ "id": "srv-1", "method": "item/tool/call", "params": { "threadId": "thr-1" } }),
+    );
+    assert_eq!(step.send[0]["id"], "srv-1");
+    assert_eq!(step.send[0]["error"]["code"], -32601);
+}
+
+#[test]
+fn the_client_s_mcp_servers_join_codex_s_own() {
+    let servers = vec![
+        McpServer::Stdio(
+            McpServerStdio::new("files", "/bin/files")
+                .args(vec!["--root".to_string(), "/".to_string()])
+                .env(vec![EnvVariable::new("TOKEN", "t")]),
+        ),
+        McpServer::Http(McpServerHttp::new("docs", "https://docs.example/mcp")),
+    ];
+    let (_, sent) = opened(Start {
+        mcp_servers: servers,
+        ..start()
+    });
+    let config = &sent[2]["params"]["config"]["mcp_servers"];
+    assert_eq!(
+        config["files"],
+        json!({ "command": "/bin/files", "args": ["--root", "/"], "env": { "TOKEN": "t" } })
+    );
+    assert_eq!(config["docs"]["url"], "https://docs.example/mcp");
+}

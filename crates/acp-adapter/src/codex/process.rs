@@ -1,0 +1,239 @@
+//! Codex's app server for one session: started when the session opens, fed
+//! what the translation says, and ended with the session.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::adapter::{AgentCommand, AgentEvent};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+
+use crate::codex::translate::{Codex, Refused, Step, Thread};
+
+/// How the app server is started.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// The `codex` program.
+    pub program: PathBuf,
+    /// Arguments for Codex before `app-server`, such as `-c key=value`.
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+}
+
+/// How long the app server may take to open a thread, history included.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long `codex --version` may take.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The arguments the app server is started with.
+pub fn arguments(launch: &Launch) -> Vec<OsString> {
+    let mut args = launch.args.clone();
+    args.push("app-server".into());
+    args
+}
+
+/// A running app server.
+pub struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl Server {
+    /// Starts `codex app-server` as `launch` says.
+    pub fn start(launch: &Launch) -> std::io::Result<Self> {
+        let mut child = Command::new(&launch.program)
+            .args(arguments(launch))
+            .current_dir(&launch.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "acp_adapter::codex", "{line}");
+                }
+            });
+        }
+        Ok(Self {
+            stdin: child.stdin.take().expect("piped"),
+            lines: BufReader::new(child.stdout.take().expect("piped")).lines(),
+            child,
+        })
+    }
+
+    /// Writes `messages`, one a line.
+    pub async fn write(&mut self, messages: &[Value]) {
+        for message in messages {
+            let mut line = message.to_string();
+            line.push('\n');
+            if self.stdin.write_all(line.as_bytes()).await.is_err() {
+                tracing::warn!("Codex's app server stopped reading");
+                return;
+            }
+        }
+        if !messages.is_empty() {
+            let _ = self.stdin.flush().await;
+        }
+    }
+
+    /// The next message the app server wrote; `None` once it ended. Lines
+    /// that are not JSON are skipped.
+    pub async fn read(&mut self) -> Option<Value> {
+        loop {
+            match self.lines.next_line().await {
+                Ok(Some(line)) => {
+                    if let Ok(message) = serde_json::from_str(&line) {
+                        return Some(message);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+/// A session's app server with its thread open.
+pub struct Opened {
+    pub server: Server,
+    pub codex: Codex,
+    pub thread: Thread,
+    /// What the agent did while the thread opened, told once the session is.
+    pub events: Vec<AgentEvent>,
+}
+
+fn refused(refused: Refused) -> crate::acp::Error {
+    match refused {
+        Refused::NoThread(error) => crate::acp::Error::invalid_params().data(error),
+        Refused::Failed(error) => crate::acp::Error::internal_error().data(error),
+    }
+}
+
+/// Starts the app server and opens the session's thread.
+pub async fn open(launch: &Launch, mut codex: Codex) -> Result<Opened, crate::acp::Error> {
+    let mut server = Server::start(launch).map_err(|error| {
+        crate::acp::Error::internal_error().data(format!(
+            "could not start {}: {error}",
+            launch.program.display()
+        ))
+    })?;
+    let mut events = Vec::new();
+    let mut step = codex.begin();
+    let opening = async {
+        loop {
+            server.write(&step.send).await;
+            events.append(&mut step.events);
+            if let Some(opened) = step.opened.take() {
+                return opened;
+            }
+            step = match server.read().await {
+                Some(message) => codex.message(&message),
+                None => codex.exited(),
+            };
+        }
+    };
+    let opened = tokio::time::timeout(OPEN_TIMEOUT, opening).await;
+    match opened {
+        Ok(Ok(thread)) => Ok(Opened {
+            server,
+            codex,
+            thread,
+            events,
+        }),
+        Ok(Err(error)) => {
+            server.stop().await;
+            Err(refused(error))
+        }
+        Err(_) => {
+            server.stop().await;
+            Err(crate::acp::Error::internal_error()
+                .data("Codex's app server did not open the thread in time".to_string()))
+        }
+    }
+}
+
+/// Drives one session's app server until `commands` closes.
+pub async fn drive(
+    mut server: Server,
+    mut codex: Codex,
+    mut commands: mpsc::UnboundedReceiver<AgentCommand>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let mut alive = true;
+    loop {
+        let step: Step = tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => codex.command(command),
+                None => break,
+            },
+            message = async {
+                if alive { server.read().await } else { std::future::pending().await }
+            } => match message {
+                Some(message) => codex.message(&message),
+                None => {
+                    alive = false;
+                    codex.exited()
+                }
+            },
+        };
+        if alive {
+            server.write(&step.send).await;
+        }
+        for event in step.events {
+            let _ = events.send(event);
+        }
+    }
+    server.stop().await;
+}
+
+/// What `program --version` prints.
+pub async fn version(program: &Path) -> Result<String, crate::acp::Error> {
+    let output = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(VERSION_TIMEOUT, output).await {
+        Ok(Ok(output)) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(Err(error)) => Err(crate::acp::Error::internal_error()
+            .data(format!("could not run {}: {error}", program.display()))),
+        Err(_) => Err(crate::acp::Error::internal_error()
+            .data(format!("`{} --version` did not finish", program.display()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_server_is_started_after_codex_s_own_arguments() {
+        let launch = Launch {
+            program: "codex".into(),
+            args: vec!["-c".into(), "model_reasoning_effort=high".into()],
+            cwd: "/work".into(),
+        };
+        assert_eq!(
+            arguments(&launch),
+            [
+                OsString::from("-c"),
+                OsString::from("model_reasoning_effort=high"),
+                OsString::from("app-server"),
+            ]
+        );
+    }
+}

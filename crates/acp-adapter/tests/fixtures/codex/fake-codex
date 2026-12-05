@@ -1,0 +1,117 @@
+#!/usr/bin/env perl
+# A stand-in for `codex`, for tests that drive the adapter's process end to
+# end without Codex. `--version` names a release the adapter drives.
+# `app-server` speaks the app-server protocol on stdio: it answers each turn
+# with "echo: <text>"; a prompt "wait" runs until interrupted, and a prompt
+# "ask" asks to run a command and echoes the decision. `--log FILE` before
+# `app-server` appends the arguments and every method received to FILE.
+use strict;
+use warnings;
+use JSON::PP;
+
+$| = 1;
+my $json = JSON::PP->new->canonical;
+if (@ARGV && $ARGV[0] eq '--version') { print "codex-cli 0.174.0\n"; exit 0 }
+if (@ARGV && ($ARGV[0] eq 'login' || $ARGV[0] eq 'logout')) { print "@ARGV\n"; exit 0 }
+my ($log, $signed_out);
+my @args = @ARGV;
+for (my $i = 0; $i < @args; $i++) {
+    if ($args[$i] eq '--log') { $log = $args[++$i] }
+    elsif ($args[$i] eq '--signed-out') { $signed_out = 1 }
+}
+sub note {
+    return unless $log;
+    open my $out, '>>', $log or die "$log: $!";
+    print {$out} "@_\n";
+    close $out;
+}
+note(join ' ', @ARGV);
+sub send_message { print $json->encode($_[0]), "\n" }
+sub notify { send_message({ method => $_[0], params => $_[1] }) }
+
+my ($threads, $turns) = (0, 0);
+my $thread = '';
+my $waiting;    # the turn that runs until interrupted
+my $asking;     # the turn whose approval is open
+sub now_ms { int(time() * 1000) }
+sub reply_turn {
+    my ($turn, $text) = @_;
+    my $item = "msg-$turn";
+    notify('item/started', { threadId => $thread, turnId => $turn, startedAtMs => now_ms(),
+        item => { type => 'agentMessage', id => $item, text => '' } });
+    notify('item/agentMessage/delta', { threadId => $thread, turnId => $turn, itemId => $item, delta => $text });
+    notify('item/completed', { threadId => $thread, turnId => $turn, completedAtMs => now_ms(),
+        item => { type => 'agentMessage', id => $item, text => $text } });
+    notify('turn/completed', { threadId => $thread, turn => { id => $turn, status => 'completed', items => [] } });
+}
+
+while (my $line = <STDIN>) {
+    my $message = eval { $json->decode($line) } or next;
+    my $method = $message->{method};
+    my $id = $message->{id};
+    if (!defined $method) {
+        # The answer to an approval.
+        if (defined $asking) {
+            my $turn = $asking;
+            undef $asking;
+            reply_turn($turn, "answered: $message->{result}{decision}");
+        }
+        next;
+    }
+    note($method);
+    my $params = $message->{params} // {};
+    if ($method eq 'initialize') {
+        send_message({ id => $id, result => { userAgent => 'acp-adapter/0.174.0', codexHome => '/tmp/codex',
+            platformFamily => 'unix', platformOs => 'macos' } });
+    } elsif ($method eq 'initialized') {
+    } elsif ($method eq 'account/read') {
+        my $account = $signed_out ? undef : { type => 'chatgpt', email => 'user@example.com', planType => 'plus' };
+        send_message({ id => $id, result => { account => $account, requiresOpenaiAuth => JSON::PP::true } });
+    } elsif ($method eq 'thread/start' || $method eq 'thread/resume') {
+        $threads++;
+        $thread = $params->{threadId} // "thr-fake-$threads";
+        send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
+            model => 'gpt-5.5', approvalPolicy => 'on-request' } });
+    } elsif ($method eq 'turn/start') {
+        $turns++;
+        my $turn = "turn-$turns";
+        my $text = join '', map { $_->{text} // '' } @{ $params->{input} // [] };
+        send_message({ id => $id, result => { turn => { id => $turn, status => 'inProgress', items => [] } } });
+        notify('turn/started', { threadId => $thread, turn => { id => $turn, status => 'inProgress', items => [] } });
+        if ($text eq 'wait') {
+            $waiting = $turn;
+        } elsif ($text eq 'ask') {
+            $asking = $turn;
+            send_message({ id => "approval-$turn", method => 'item/commandExecution/requestApproval',
+                params => { threadId => $thread, turnId => $turn, itemId => "cmd-$turn", startedAtMs => now_ms(),
+                    command => 'ls', cwd => '/work', commandActions => [] } });
+        } else {
+            reply_turn($turn, "echo: $text");
+        }
+    } elsif ($method eq 'turn/interrupt') {
+        send_message({ id => $id, result => {} });
+        if (defined $waiting) {
+            notify('turn/completed', { threadId => $thread, turn => { id => $waiting, status => 'interrupted', items => [] } });
+            undef $waiting;
+        }
+    } elsif ($method eq 'skills/list') {
+        send_message({ id => $id, result => { data => [ { cwd => $params->{cwds}[0] // '/', errors => [],
+            skills => [ { name => 'deploy', description => 'Deploy the app', enabled => JSON::PP::true,
+                path => '/skills/deploy/SKILL.md', scope => 'repo' } ] } ] } });
+    } elsif ($method eq 'thread/items/list') {
+        send_message({ id => $id, result => { data => [
+            { turnId => 'turn-old', startedAtMs => 1796489629000, completedAtMs => 1796489629000,
+              item => { type => 'userMessage', id => 'u-old', clientId => 'p-old',
+                content => [ { type => 'text', text => 'earlier', text_elements => [] } ] } },
+            { turnId => 'turn-old', startedAtMs => 1796489629100, completedAtMs => 1796489629900,
+              item => { type => 'agentMessage', id => 'msg-old', text => 'echo: earlier' } },
+        ], nextCursor => undef } });
+    } elsif ($method eq 'thread/list') {
+        send_message({ id => $id, result => { data => [ { id => 'thr-listed', cwd => '/work', preview => 'Fix the test',
+            name => undef, createdAt => 1796489620, updatedAt => 1796489629, turns => [] } ], nextCursor => undef } });
+    } elsif ($method eq 'account/logout') {
+        send_message({ id => $id, result => {} });
+    } elsif (defined $id) {
+        send_message({ id => $id, error => { code => -32601, message => "fake-codex does not know $method" } });
+    }
+}

@@ -5,6 +5,7 @@
 //!   queue of prompts sent while a turn runs, permission requests,
 //!   deduplication of resent prompts and steering.
 //! - [`claude`] puts Claude Code behind it.
+//! - [`codex`] puts Codex behind it.
 //! - [`wrap`] passes an agent that already speaks ACP through.
 //!
 //! ```no_run
@@ -28,6 +29,7 @@
 
 pub mod adapter;
 pub mod claude;
+pub mod codex;
 pub mod revision;
 pub mod wrap;
 
@@ -37,4 +39,5 @@ pub use agent_client_protocol as acp;
 
 pub use adapter::{Adapter, Backend};
 pub use claude::ClaudeConfig;
+pub use codex::CodexConfig;
 pub use revision::{AcpRevision, acp_revision};
