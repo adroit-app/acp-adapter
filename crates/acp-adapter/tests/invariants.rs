@@ -4,11 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use acp_adapter_core::acp::v1::schema::{
+use acp_adapter::acp::v1::schema::{
     ContentBlock, PermissionOption, PermissionOptionKind, SessionId, StopReason, ToolCallUpdate,
     ToolCallUpdateFields,
 };
-use acp_adapter_core::{
+use acp_adapter::adapter::{
     AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Question, RequestId,
     Session, Submit,
 };

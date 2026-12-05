@@ -42,7 +42,7 @@ fn an_image_in_a_prompt_goes_as_a_base64_image_block() {
     let written = claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::Image(
-            acp_adapter_core::acp::v1::schema::ImageContent::new("iVBOR", "image/png"),
+            crate::acp::v1::schema::ImageContent::new("iVBOR", "image/png"),
         )],
     });
     let ToClaude::Write(message) = &written[0] else {
@@ -170,10 +170,7 @@ fn a_tool_use_is_a_tool_call_and_its_result_completes_it() {
         panic!("a tool call: {called:?}")
     };
     assert_eq!(call.tool_call_id.0.as_ref(), "t1");
-    assert_eq!(
-        call.kind,
-        acp_adapter_core::acp::v1::schema::ToolKind::Execute
-    );
+    assert_eq!(call.kind, crate::acp::v1::schema::ToolKind::Execute);
     assert_eq!(call.status, ToolCallStatus::InProgress);
 
     let finished = claude.message(&json!({ "type": "user", "message": { "content": [

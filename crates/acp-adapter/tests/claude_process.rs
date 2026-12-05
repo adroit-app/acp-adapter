@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use acp_adapter_claude::{ClaudeConfig, adapter};
-use acp_adapter_core::acp::Client;
-use acp_adapter_core::acp::schema::ProtocolVersion;
-use acp_adapter_core::acp::v1::schema::{
+use acp_adapter::acp::Client;
+use acp_adapter::acp::schema::ProtocolVersion;
+use acp_adapter::acp::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
     SessionUpdate, StopReason,
 };
+use acp_adapter::claude::{ClaudeConfig, adapter};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 fn fake_claude() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/fake-claude")
 }
 
 fn config(log: &Path, exit_after_turn: bool) -> ClaudeConfig {
@@ -47,7 +47,7 @@ async fn two_prompts(config: ClaudeConfig, cwd: &Path) -> Vec<String> {
                 }
                 Ok(())
             },
-            acp_adapter_core::acp::on_receive_notification!(),
+            acp_adapter::acp::on_receive_notification!(),
         )
         .connect_with(adapter(config), async move |cx| {
             cx.send_request(InitializeRequest::new(ProtocolVersion::V1))

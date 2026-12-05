@@ -16,9 +16,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use acp_adapter_core::acp::BoxFuture;
-use acp_adapter_core::acp::v1::schema::SessionId;
-use acp_adapter_core::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
+use crate::acp::BoxFuture;
+use crate::acp::v1::schema::SessionId;
+use crate::adapter::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
 use tokio::sync::mpsc;
 
 /// How Claude Code is run.
@@ -105,7 +105,7 @@ impl Backend for ClaudeBackend {
         SessionId::new(resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
     }
 
-    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter_core::acp::Error>> {
+    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let found = self
             .config_dir()
             .and_then(|dir| transcript::find(&dir, &open.cwd, &open.session_id.0));
@@ -114,12 +114,12 @@ impl Backend for ClaudeBackend {
             let history = match (&found, open.load) {
                 (Some(path), true) => {
                     let jsonl = tokio::fs::read_to_string(path).await.map_err(|error| {
-                        acp_adapter_core::acp::Error::internal_error().data(error.to_string())
+                        crate::acp::Error::internal_error().data(error.to_string())
                     })?;
                     transcript::read(&open.session_id, &open.cwd, &jsonl)
                 }
                 (None, true) => {
-                    return Err(acp_adapter_core::acp::Error::invalid_params()
+                    return Err(crate::acp::Error::invalid_params()
                         .data(format!("Claude Code has no session {}", open.session_id.0)));
                 }
                 _ => transcript::History::default(),

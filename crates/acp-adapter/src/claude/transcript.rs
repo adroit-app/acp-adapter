@@ -3,13 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-use acp_adapter_core::acp::v1::schema::{
+use crate::acp::v1::schema::{
     ContentBlock, ContentChunk, ImageContent, MessageId, SessionId, SessionUpdate,
 };
-use acp_adapter_core::{AgentEvent, PromptId};
+use crate::adapter::{AgentEvent, PromptId};
 use serde_json::Value;
 
-use crate::translate::Claude;
+use crate::claude::translate::Claude;
 
 /// Claude Code's configuration directory: `CLAUDE_CONFIG_DIR`, or `.claude`
 /// in the home directory.

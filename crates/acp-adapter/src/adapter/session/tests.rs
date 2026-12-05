@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::{AgentCommand, AgentEvent, Answer, AskId, Question};
+use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, Question};
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind, SessionId, SessionUpdate,
     StopReason, SubagentUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields,

@@ -11,7 +11,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, PermissionOptionKind, SessionId, SessionUpdate, StopReason,
 };
 
-use crate::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
+use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 
 /// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
 const KEY_LIMIT: usize = 255;

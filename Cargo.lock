@@ -5,12 +5,9 @@ version = 4
 [[package]]
 name = "acp-adapter"
 version = "0.0.0"
-
-[[package]]
-name = "acp-adapter-claude"
-version = "0.0.0"
 dependencies = [
- "acp-adapter-core",
+ "agent-client-protocol",
+ "futures",
  "libc",
  "pretty_assertions",
  "serde",
@@ -22,17 +19,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "acp-adapter-core"
+name = "acp-adapter-cli"
 version = "0.0.0"
 dependencies = [
- "agent-client-protocol",
- "futures",
- "pretty_assertions",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
+ "acp-adapter",
 ]
 
 [[package]]

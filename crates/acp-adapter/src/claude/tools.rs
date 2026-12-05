@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use acp_adapter_core::acp::v1::schema::{
+use crate::acp::v1::schema::{
     Diff, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCallContent, ToolCallLocation,
     ToolKind,
 };

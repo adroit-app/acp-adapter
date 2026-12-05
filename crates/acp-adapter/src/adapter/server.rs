@@ -19,12 +19,14 @@ use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::agent::{AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question};
-use crate::ext::{
+use crate::adapter::agent::{
+    AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question,
+};
+use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
     QueueRemoveRequest, QueueRemoveResponse,
 };
-use crate::session::{ClientView, Effect, Outcome, RequestId, Session, Submit};
+use crate::adapter::session::{ClientView, Effect, Outcome, RequestId, Session, Submit};
 
 /// What the adapter tells the client about the agent behind it.
 #[derive(Clone, Debug, PartialEq)]

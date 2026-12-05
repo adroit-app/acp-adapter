@@ -5,15 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
-use acp_adapter_claude::transcript;
-use acp_adapter_claude::translate::Claude;
-use acp_adapter_core::acp::v1::schema::{ContentBlock, SessionId};
-use acp_adapter_core::{AgentCommand, AgentEvent, PromptId};
+use acp_adapter::acp::v1::schema::{ContentBlock, SessionId};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, PromptId};
+use acp_adapter::claude::transcript;
+use acp_adapter::claude::translate::Claude;
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
+        .join("tests/fixtures/claude")
         .join(name)
 }
 

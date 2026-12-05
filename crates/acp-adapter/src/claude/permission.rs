@@ -4,7 +4,7 @@
 //!
 //! Claude Code starts the server itself, from the MCP configuration the
 //! adapter writes; the server is the adapter's own program run with the
-//! bridge's address (see [`crate::ClaudeConfig::permission_helper`]).
+//! bridge's address (see [`crate::claude::ClaudeConfig::permission_helper`]).
 
 use std::path::Path;
 

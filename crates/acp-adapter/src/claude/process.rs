@@ -7,15 +7,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use acp_adapter_core::acp::v1::schema::McpServer;
-use acp_adapter_core::{AgentCommand, AgentEvent, AskId};
+use crate::acp::v1::schema::McpServer;
+use crate::adapter::{AgentCommand, AgentEvent, AskId};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
-use crate::permission::{self, Listener, Writer};
-use crate::translate::{Claude, PermissionCall, ToClaude};
+use crate::claude::permission::{self, Listener, Writer};
+use crate::claude::translate::{Claude, PermissionCall, ToClaude};
 
 /// How one session's Claude Code is started.
 #[derive(Clone, Debug)]
@@ -340,7 +340,7 @@ async fn carry_out(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acp_adapter_core::acp::v1::schema::McpServerStdio;
+    use crate::acp::v1::schema::McpServerStdio;
     use pretty_assertions::assert_eq;
 
     fn launch() -> Launch {

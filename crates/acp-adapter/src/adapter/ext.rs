@@ -12,7 +12,7 @@ use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 
-use crate::session::Held;
+use crate::adapter::session::Held;
 
 /// The `_meta` key of the idempotency key.
 pub const IDEMPOTENCY_KEY: &str = "idempotencyKey";

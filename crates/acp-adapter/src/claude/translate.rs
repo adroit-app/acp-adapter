@@ -11,18 +11,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
-use acp_adapter_core::acp::v1::schema::{
+use crate::acp::v1::schema::{
     AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk, Cost,
     EmbeddedResourceResource, IdleStateUpdate, Meta, PermissionOption, PermissionOptionKind, Plan,
     RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
-use acp_adapter_core::{
+use crate::adapter::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
 };
 use serde_json::{Value, json};
 
-use crate::tools;
+use crate::claude::tools;
 
 /// What the translation tells the process to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -323,7 +323,7 @@ impl Claude {
                         StateUpdate::Idle(IdleStateUpdate::new().stop_reason(if failed {
                             None
                         } else {
-                            Some(acp_adapter_core::acp::v1::schema::IdleStopReason::EndTurn)
+                            Some(crate::acp::v1::schema::IdleStopReason::EndTurn)
                         })),
                     )),
                 ));

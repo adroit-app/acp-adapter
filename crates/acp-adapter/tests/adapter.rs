@@ -4,16 +4,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use acp_adapter_core::acp::schema::ProtocolVersion;
-use acp_adapter_core::acp::v1::schema::{
+use acp_adapter::acp::schema::ProtocolVersion;
+use acp_adapter::acp::v1::schema::{
     ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOption,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
     SessionUpdate, StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
-use acp_adapter_core::acp::{BoxFuture, Client};
-use acp_adapter_core::ext::{QueueListRequest, QueueRemoveRequest};
-use acp_adapter_core::{
+use acp_adapter::acp::{BoxFuture, Client};
+use acp_adapter::adapter::ext::{QueueListRequest, QueueRemoveRequest};
+use acp_adapter::adapter::{
     Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Answer, AskId, Backend, Open, Opened,
     Question,
 };
@@ -41,7 +41,7 @@ impl Backend for Scripted {
         }
     }
 
-    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter_core::acp::Error>> {
+    fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
         let (commands, mut commanded) = mpsc::unbounded_channel::<AgentCommand>();
         let (events, received) = mpsc::unbounded_channel();
         let (finish, mut finished) = mpsc::unbounded_channel::<()>();
@@ -164,7 +164,7 @@ async fn a_client_prompts_and_sees_the_agent_s_words_before_the_turn_ends() {
                 seen.lock().unwrap().push(notification);
                 Ok(())
             },
-            acp_adapter_core::acp::on_receive_notification!(),
+            acp_adapter::acp::on_receive_notification!(),
         )
         .connect_with(Adapter::new(backend), async |cx| {
             let init = cx
@@ -207,7 +207,7 @@ async fn a_permission_the_agent_asks_reaches_the_client_and_its_answer_the_agent
                 seen.lock().unwrap().push(notification);
                 Ok(())
             },
-            acp_adapter_core::acp::on_receive_notification!(),
+            acp_adapter::acp::on_receive_notification!(),
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
@@ -219,7 +219,7 @@ async fn a_permission_the_agent_asks_reaches_the_client_and_its_answer_the_agent
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow")),
                 ))
             },
-            acp_adapter_core::acp::on_receive_request!(),
+            acp_adapter::acp::on_receive_request!(),
         )
         .connect_with(Adapter::new(backend), async |cx| {
             cx.send_request(InitializeRequest::new(ProtocolVersion::V1))

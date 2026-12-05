@@ -43,10 +43,8 @@ Run `just ci` before reporting a change as done. CI runs the same recipe.
 
 | Path | What lives there |
 | --- | --- |
-| `crates/core/` | the ACP Agent side every agent shares: sessions, the prompt queue, permissions, deduplication |
-| `crates/claude/` | Claude Code: the translation of its stream-json, its transcripts, its permission prompt tool and its process |
-| `crates/wrap/` | agents that already speak ACP, passed through |
-| `crates/acp-adapter/` | the `acp-adapter` program |
+| `crates/acp-adapter/` | the library: the ACP Agent side every agent shares (`adapter`), each agent's translation and process (`claude`, …); everything a program embedding the adapter needs, and nothing of a command line |
+| `crates/acp-adapter-cli/` | the program, whose binary is `acp-adapter`: arguments, stdio, the permission tool's entry point |
 | `docs/` | concept, ADRs, specs |
 | `scripts/` | the release's version stamp |
 
@@ -76,10 +74,11 @@ Scoped Commits:
 
 | Scope | Covers |
 | --- | --- |
-| `core` | `crates/core/` |
-| `claude` | `crates/claude/` |
-| `wrap` | `crates/wrap/` |
-| `app` | `crates/acp-adapter/` |
+| `adapter` | `crates/acp-adapter/src/adapter/`, the shared ACP Agent side |
+| `claude` | `crates/acp-adapter/src/claude/`, Claude Code |
+| `wrap` | `crates/acp-adapter/src/wrap/`, agents that already speak ACP |
+| `lib` | the rest of `crates/acp-adapter/` |
+| `cli` | `crates/acp-adapter-cli/` |
 | `docs` | `docs/concept.md`, `README.md`, `AGENTS.md`, `LICENSE` |
 | `adr` | `docs/adr/` |
 | `spec` | `docs/spec/` |
