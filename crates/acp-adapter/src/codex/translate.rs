@@ -16,12 +16,20 @@ use crate::acp::v1::schema::{
     RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
-use crate::adapter::{AgentCommand, AgentEvent, PromptId};
+use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::EmbeddedResourceResource;
 use crate::claude::translate::{file_path, mention};
-use crate::codex::items;
+use crate::codex::{asks, items};
+
+/// A question's id, from the JSON-RPC id of the server request it answers.
+fn ask_id(id: &Value) -> AskId {
+    AskId(match id {
+        Value::String(id) => format!("ask-{id}"),
+        other => format!("ask-{other}"),
+    })
+}
 
 /// The name acp-adapter gives itself to the app server.
 pub const CLIENT_NAME: &str = "acp-adapter";
@@ -121,6 +129,8 @@ pub struct Codex {
     /// The time, in milliseconds since the epoch, for an item Codex did not
     /// stamp.
     clock: fn() -> u64,
+    /// The server requests the user is asked, by the question's id.
+    asks: HashMap<AskId, Ask>,
 }
 
 #[derive(Debug)]
@@ -128,6 +138,15 @@ struct Tool {
     session: SessionId,
     /// When the call started, in milliseconds since the epoch.
     started: u64,
+    title: String,
+}
+
+/// A server request waiting on the user's answer.
+#[derive(Debug)]
+struct Ask {
+    id: Value,
+    method: String,
+    params: Value,
 }
 
 /// A subagent's state as its client is told it.
@@ -186,6 +205,7 @@ impl Codex {
             usage: None,
             reasoning: 0,
             clock,
+            asks: HashMap::new(),
         }
     }
 
@@ -259,7 +279,14 @@ impl Codex {
                 self.interrupting = true;
                 self.interrupt(&mut step);
             }
-            AgentCommand::Answer { .. } => {}
+            AgentCommand::Answer { ask, answer } => {
+                // A request Codex withdrew, or one of an ended server, has
+                // no one waiting on its answer.
+                if let Some(asked) = self.asks.remove(&ask) {
+                    let result = asks::reply(&asked.method, &asked.params, &answer);
+                    step.send.push(json!({ "id": asked.id, "result": result }));
+                }
+            }
         }
         step
     }
@@ -275,6 +302,7 @@ impl Codex {
         let ended_something = self.in_turn || self.sending.is_some();
         self.phase = Phase::Gone;
         self.calls.clear();
+        self.asks.clear();
         self.sending = None;
         self.turn = None;
         self.in_turn = false;
@@ -476,6 +504,10 @@ impl Codex {
                         .push(update(session, thought_chunk(item, &text)));
                 }
             }
+            "serverRequest/resolved" => {
+                // Codex settled the request itself, as when its turn ended.
+                self.asks.remove(&ask_id(&params["requestId"]));
+            }
             "item/started" => {
                 let at = params["startedAtMs"].as_u64().unwrap_or_else(self.clock);
                 self.item_started(session, &params["item"], at, step);
@@ -500,6 +532,7 @@ impl Codex {
             Tool {
                 session: session.clone(),
                 started: at,
+                title: items::describe(item).title,
             },
         );
         let call = tool_call(id, item, ToolCallStatus::InProgress, timing(at, None));
@@ -689,7 +722,30 @@ impl Codex {
         step.events.push(event);
     }
 
-    fn server_request(&mut self, method: &str, id: Value, _message: &Value, step: &mut Step) {
+    fn server_request(&mut self, method: &str, id: Value, message: &Value, step: &mut Step) {
+        let params = &message["params"];
+        if asks::answers(method) {
+            let session = self
+                .session_of(params)
+                .unwrap_or_else(|| self.session.clone());
+            let title = params["itemId"]
+                .as_str()
+                .and_then(|item| self.tools.get(item))
+                .map(|tool| tool.title.clone());
+            if let Some(question) = asks::question(method, params, session, title) {
+                let ask = ask_id(&id);
+                self.asks.insert(
+                    ask.clone(),
+                    Ask {
+                        id,
+                        method: method.to_string(),
+                        params: params.clone(),
+                    },
+                );
+                step.events.push(AgentEvent::Asked { ask, question });
+                return;
+            }
+        }
         // What acp-adapter does not answer is refused, so the turn goes on.
         step.send.push(json!({
             "id": id,

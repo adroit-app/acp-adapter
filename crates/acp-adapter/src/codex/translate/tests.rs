@@ -358,3 +358,44 @@ fn an_image_reaches_codex_as_an_image_and_a_local_one_by_its_path() {
         ])
     );
 }
+
+fn approval(id: &str) -> Value {
+    json!({ "id": id, "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "thr-1", "turnId": "t1", "itemId": "call-1", "startedAtMs": 1, "command": "ls", "cwd": "/work" } })
+}
+
+#[test]
+fn an_approval_codex_asks_is_a_question_whose_answer_is_its_response() {
+    let (mut codex, _) = opened(start());
+    let asked = codex.message(&approval("srv-7"));
+    assert!(asked.send.is_empty(), "the request waits for the user");
+    let [AgentEvent::Asked { ask, question }] = &asked.events[..] else {
+        panic!("{:?}", asked.events);
+    };
+    assert_eq!(question.session(), &SessionId::new("thr-1"));
+    let answered = codex.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: crate::adapter::Answer::Selected {
+            option: "allow-always".into(),
+        },
+    });
+    assert_eq!(
+        answered.send,
+        [json!({ "id": "srv-7", "result": { "decision": "acceptForSession" } })]
+    );
+}
+
+#[test]
+fn a_request_codex_settled_itself_is_not_answered_again() {
+    let (mut codex, _) = opened(start());
+    let asked = codex.message(&approval("srv-8"));
+    let [AgentEvent::Asked { ask, .. }] = &asked.events[..] else {
+        panic!("{:?}", asked.events);
+    };
+    codex.message(&json!({ "method": "serverRequest/resolved", "params": { "threadId": "thr-1", "requestId": "srv-8" } }));
+    let answered = codex.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: crate::adapter::Answer::Cancelled,
+    });
+    assert!(answered.send.is_empty());
+}

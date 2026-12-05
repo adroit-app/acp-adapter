@@ -189,3 +189,60 @@ async fn a_steering_prompt_interrupts_codex_s_turn_and_runs_next() {
         "{log}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_s_approval_reaches_the_client_and_its_answer_codex() {
+    use acp_adapter::acp::v1::schema::{
+        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+        SelectedPermissionOutcome,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let seen = said.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    && let ContentBlock::Text(text) = chunk.content
+                {
+                    seen.lock().unwrap().push(text.text);
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: RequestPermissionRequest, responder, _cx| {
+                assert_eq!(request.tool_call.fields.title.as_deref(), Some("ls"));
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                        "allow-always",
+                    )),
+                ))
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(adapter(config(&log)), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let response = cx
+                .send_request(PromptRequest::new(session.session_id, vec!["ask".into()]))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert_eq!(*said.lock().unwrap(), ["answered: acceptForSession"]);
+}
