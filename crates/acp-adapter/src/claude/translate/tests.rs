@@ -209,7 +209,10 @@ fn a_tool_use_is_a_tool_call_and_its_result_completes_it() {
     assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
     assert_eq!(
         update.fields.content,
-        Some(vec![ContentBlock::from("a.rs".to_string()).into()])
+        Some(vec![
+            ContentBlock::from("```console\na.rs\n```".to_string()).into()
+        ]),
+        "a command's output is shown as code"
     );
 }
 

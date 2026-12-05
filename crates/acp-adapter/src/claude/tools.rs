@@ -250,6 +250,56 @@ pub fn result_text(content: &Value) -> String {
     }
 }
 
+/// A tool's result as the text its content shows. ACP clients render text
+/// as Markdown, so output that is not Markdown — a command's output, a
+/// file's contents, a search listing — is shown as a fenced code block;
+/// a fence keeps it verbatim in any client that renders Markdown, where an
+/// embedded resource would show differently from client to client. Prose,
+/// such as a subagent's report or a fetched page's summary, stays Markdown.
+pub fn shown_result(name: &str, input: &Value, text: &str) -> String {
+    let language = match name {
+        "Bash" | "BashOutput" | "KillShell" | "KillBash" => Some("console"),
+        "Read" => Some(
+            input["file_path"]
+                .as_str()
+                .and_then(|path| Path::new(path).extension())
+                .and_then(|extension| extension.to_str())
+                .map_or("", language_of),
+        ),
+        "Grep" | "Glob" | "LS" => Some(""),
+        _ => None,
+    };
+    match language {
+        Some(language) => fenced(text, language),
+        None => text.to_string(),
+    }
+}
+
+/// `text` in a code fence longer than any run of backticks inside it.
+fn fenced(text: &str, language: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}{language}\n{text}\n{fence}")
+}
+
+/// The Markdown language name of a file extension, where they differ or are
+/// known; the extension itself otherwise.
+fn language_of(extension: &str) -> &str {
+    match extension {
+        "rs" => "rust",
+        "py" => "python",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "rb" => "ruby",
+        "md" => "markdown",
+        "sh" | "bash" | "zsh" => "sh",
+        "yml" => "yaml",
+        "kt" => "kotlin",
+        "hs" => "haskell",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +442,74 @@ mod tests {
             result_text(&json!([{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }])),
             "a\nb"
         );
+    }
+    #[test]
+    fn command_output_is_shown_as_a_console_code_block() {
+        assert_eq!(
+            shown_result("Bash", &json!({ "command": "ls" }), "a.rs\nb.rs"),
+            "```console\na.rs\nb.rs\n```"
+        );
+    }
+
+    #[test]
+    fn a_file_s_contents_are_code_in_the_file_s_language() {
+        assert_eq!(
+            shown_result(
+                "Read",
+                &json!({ "file_path": "/w/src/main.rs" }),
+                "fn main() {}"
+            ),
+            "```rust\nfn main() {}\n```"
+        );
+        assert_eq!(
+            shown_result(
+                "Read",
+                &json!({ "file_path": "/w/notes" }),
+                "# not a heading"
+            ),
+            "```\n# not a heading\n```"
+        );
+    }
+
+    #[test]
+    fn search_listings_are_code_without_a_language() {
+        assert_eq!(
+            shown_result("Grep", &json!({ "pattern": "x" }), "src/a.rs:1: x"),
+            "```\nsrc/a.rs:1: x\n```"
+        );
+        assert_eq!(
+            shown_result("Glob", &json!({ "pattern": "*.rs" }), "a.rs"),
+            "```\na.rs\n```"
+        );
+    }
+
+    #[test]
+    fn the_fence_is_longer_than_any_run_of_backticks_inside() {
+        assert_eq!(
+            shown_result(
+                "Read",
+                &json!({ "file_path": "/w/README.md" }),
+                "```sh\nls\n```"
+            ),
+            "````markdown\n```sh\nls\n```\n````"
+        );
+    }
+
+    #[test]
+    fn prose_results_stay_markdown() {
+        for name in [
+            "Task",
+            "Agent",
+            "WebFetch",
+            "WebSearch",
+            "Skill",
+            "mcp__docs__search",
+        ] {
+            assert_eq!(
+                shown_result(name, &json!({}), "**Found** it"),
+                "**Found** it",
+                "{name}"
+            );
+        }
     }
 }

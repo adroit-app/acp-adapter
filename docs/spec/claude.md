@@ -28,7 +28,12 @@ reaches it as a link.
   Claude Code only counts, without text, shows as a count on the turn's
   usage, not as a thought.
 - Each tool call with an ACP kind, a title, the files it touches and, for
-  edits, the change as a diff; then its result.
+  edits, the change as a diff; then its result. Results that are not prose —
+  a command's output, a file's contents, a search listing — show as a fenced
+  code block (a file's in its language), so a client that renders text as
+  Markdown, as ACP v2 asks, shows them verbatim; prose results such as a
+  subagent's report stay Markdown. `rawOutput` keeps the result as Claude
+  Code gave it.
 - Claude Code's to-do list as the session's plan.
 - A subagent's work in a child session of its own, for a client that
   advertises `subagents`; otherwise its tool calls show on the session.

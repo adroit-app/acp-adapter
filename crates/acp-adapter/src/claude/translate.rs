@@ -66,6 +66,7 @@ struct Tool {
     session: SessionId,
     /// When the tool call started, in milliseconds since the epoch.
     started: u64,
+    input: Value,
 }
 
 /// One Claude Code session's translation.
@@ -384,7 +385,8 @@ impl Claude {
                     .raw_output(answers.clone())
                     .content(vec![ContentBlock::from(answer_lines(&answers)).into()]);
             } else if !text.is_empty() && (failed || !shows_diff) {
-                fields = fields.content(vec![ContentBlock::from(text).into()]);
+                let shown = tools::shown_result(&tool.name, &tool.input, &text);
+                fields = fields.content(vec![ContentBlock::from(shown).into()]);
             }
             let session = tool.session.clone();
             let ended_subagent = tools::is_subagent(&tool.name);
@@ -524,6 +526,7 @@ impl Claude {
                 name: name.clone(),
                 session: session.clone(),
                 started,
+                input: input.clone(),
             },
         );
         if name == tools::TODO_WRITE {
