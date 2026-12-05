@@ -502,3 +502,42 @@ fn an_exit_forgets_what_was_pending_and_says_the_agent_is_gone() {
             .is_empty()
     );
 }
+
+// The signed-out shapes below are assumed; see `claude::auth`.
+
+#[test]
+fn a_turn_claude_code_could_not_run_signed_out_ends_needing_a_sign_in() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    let advice = claude.message(&json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "model": "<synthetic>", "role": "assistant",
+            "content": [{ "type": "text", "text": "Not logged in · Please run /login" }] } }));
+    assert!(advice.is_empty(), "the terminal advice is not shown");
+    let ended = claude.message(
+        &json!({ "type": "result", "subtype": "success", "is_error": true,
+        "result": "Not logged in · Please run /login", "errors": [] }),
+    );
+    assert_eq!(
+        ended,
+        [AgentEvent::SignInRequired {
+            error: "Not logged in · Please run /login".into()
+        }]
+    );
+}
+
+#[test]
+fn an_unauthorized_result_ends_the_turn_needing_a_sign_in() {
+    let mut claude = claude();
+    let ended = claude.message(
+        &json!({ "type": "result", "subtype": "error_during_execution",
+        "is_error": true, "api_error_status": 401, "errors": ["OAuth token has expired"] }),
+    );
+    assert_eq!(
+        ended,
+        [AgentEvent::SignInRequired {
+            error: "OAuth token has expired".into()
+        }]
+    );
+}

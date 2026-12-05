@@ -22,7 +22,7 @@ use crate::adapter::{
 };
 use serde_json::{Value, json};
 
-use crate::claude::tools;
+use crate::claude::{auth, tools};
 
 /// What the translation tells the process to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +87,9 @@ pub struct Claude {
     context_size: Option<u64>,
     /// Whether a prompt was taken and its turn has not ended.
     in_turn: bool,
+    /// What Claude Code told its terminal user when the turn could not
+    /// start for lack of a sign-in.
+    sign_in: Option<String>,
 }
 
 impl Claude {
@@ -103,6 +106,7 @@ impl Claude {
             context_used: 0,
             context_size: None,
             in_turn: false,
+            sign_in: None,
         }
     }
 
@@ -411,6 +415,12 @@ impl Claude {
     }
 
     fn assistant(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        if let Some(advice) = auth::sign_in_message(message) {
+            // Advice for Claude Code's own terminal; the client is told
+            // auth_required when the turn ends.
+            self.sign_in = Some(advice);
+            return;
+        }
         let id = message["message"]["id"]
             .as_str()
             .unwrap_or_default()
@@ -518,6 +528,11 @@ impl Claude {
         }
         self.streamed.clear();
         self.thought.clear();
+        let sign_in = self.sign_in.take();
+        if let Some(error) = auth::sign_in_result(message).or(sign_in) {
+            events.push(AgentEvent::SignInRequired { error });
+            return;
+        }
         let subtype = message["subtype"].as_str().unwrap_or_default();
         if subtype == "success" && message["is_error"] != true {
             let stop = match message["stop_reason"].as_str() {

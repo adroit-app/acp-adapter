@@ -6,6 +6,7 @@
 //! ([`ClaudeConfig::permission_helper`]); a program embedding this crate
 //! serves it by calling [`permission::serve`] when started that way.
 
+pub mod auth;
 pub mod permission;
 pub mod process;
 pub mod tools;
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::acp::BoxFuture;
-use crate::acp::v1::schema::SessionId;
+use crate::acp::v1::schema::{AuthMethodTerminal, SessionId};
 use crate::adapter::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
 use tokio::sync::mpsc;
 
@@ -40,6 +41,14 @@ pub struct ClaudeConfig {
     /// Claude Code's configuration directory, where its transcripts are;
     /// [`transcript::config_dir`] when unset.
     pub config_dir: Option<PathBuf>,
+    /// The terminal methods that sign Claude Code in, offered to clients
+    /// that run them ([`auth::login_methods`]). None by default: their
+    /// arguments go to the program the client starts, which only that
+    /// program knows how to take.
+    pub login_methods: Vec<AuthMethodTerminal>,
+    /// Whether opening a session first asks `claude auth status` and refuses
+    /// with `auth_required` when Claude Code is not signed in.
+    pub check_sign_in: bool,
 }
 
 impl ClaudeConfig {
@@ -55,6 +64,8 @@ impl ClaudeConfig {
             permission_helper: helper,
             args: Vec::new(),
             config_dir: None,
+            login_methods: Vec::new(),
+            check_sign_in: true,
         }
     }
 }
@@ -96,8 +107,8 @@ impl Backend for ClaudeBackend {
             load_session: true,
             image: true,
             embedded_context: true,
-            auth_methods: Vec::new(),
-            logout: false,
+            auth_methods: self.config.login_methods.clone(),
+            logout: true,
         }
     }
 
@@ -107,12 +118,23 @@ impl Backend for ClaudeBackend {
         SessionId::new(resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
     }
 
+    fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
+        let program = self.config.program.clone();
+        Box::pin(async move { process::logout(&program).await })
+    }
+
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let found = self
             .config_dir()
             .and_then(|dir| transcript::find(&dir, &open.cwd, &open.session_id.0));
         let config = self.config.clone();
         Box::pin(async move {
+            if config.check_sign_in
+                && process::sign_in(&config.program).await == auth::SignIn::SignedOut
+            {
+                return Err(crate::acp::Error::auth_required()
+                    .data("Claude Code is not signed in".to_string()));
+            }
             let history = match (&found, open.load) {
                 (Some(path), true) => {
                     let jsonl = tokio::fs::read_to_string(path).await.map_err(|error| {

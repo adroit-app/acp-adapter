@@ -337,6 +337,44 @@ async fn carry_out(
     false
 }
 
+/// How long `claude auth …` may take before its answer is given up on.
+const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks `program auth status --json` whether Claude Code is signed in. A
+/// program that cannot be run, or that does not answer in time, leaves it
+/// unknown.
+pub async fn sign_in(program: &Path) -> crate::claude::auth::SignIn {
+    let output = Command::new(program)
+        .args(["auth", "status", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(AUTH_TIMEOUT, output).await {
+        Ok(Ok(output)) => crate::claude::auth::sign_in(&String::from_utf8_lossy(&output.stdout)),
+        _ => crate::claude::auth::SignIn::Unknown,
+    }
+}
+
+/// Signs Claude Code out with `program auth logout`.
+pub async fn logout(program: &Path) -> Result<(), crate::acp::Error> {
+    let status = Command::new(program)
+        .args(["auth", "logout"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(AUTH_TIMEOUT, status).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(crate::acp::Error::internal_error()
+            .data(format!("`claude auth logout` failed: {status}"))),
+        Ok(Err(error)) => Err(crate::acp::Error::internal_error().data(error.to_string())),
+        Err(_) => Err(crate::acp::Error::internal_error()
+            .data("`claude auth logout` did not finish".to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
