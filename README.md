@@ -14,8 +14,9 @@ Rust rewrite, for three reasons:
   queued and can be listed and withdrawn, a resent prompt runs once, a turn
   can be steered, permission requests always close, and a reloaded session
   replays its history — whether or not the agent can do these itself.
-- **It follows current ACP**, including subagent sessions, elicitation and
-  usage updates, and takes ACP v2 as it settles.
+- **It follows current ACP**: it speaks ACP v2 first, with v1 for clients
+  that only speak v1, including subagent sessions, elicitation and usage
+  updates.
 
 It is **not** command-line compatible with the Go program. Both install a
 binary named `acp-adapter`.
@@ -45,7 +46,10 @@ acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
 
 As a library (`cargo add acp-adapter`), the adapter is an ACP agent a
-client connects to in-process:
+client connects to in-process. The v2 front is behind the `v2` feature,
+which turns on the ACP SDK's unstable v2; without it the library serves v1
+only. The SDK is pinned exactly, so moving to a new SDK release moves
+acp-adapter and the programs embedding it together.
 
 ```rust
 use acp_adapter::acp::Client;
@@ -53,7 +57,7 @@ use acp_adapter::claude::{self, ClaudeConfig};
 
 let helper = vec![std::env::current_exe()?.into(), "--serve-permission-tool".into()];
 let agent = claude::adapter(ClaudeConfig::new(helper));
-Client.v1().connect_with(agent, async |cx| {
+Client.v2().connect_with(agent, async |cx| {
     // initialize, session/new, session/prompt, …
     Ok(())
 }).await?;

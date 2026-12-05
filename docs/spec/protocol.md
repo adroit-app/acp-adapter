@@ -1,0 +1,56 @@
+# ACP versions
+
+acp-adapter speaks ACP v2, and ACP v1 to clients that ask for it. Each
+connection speaks the version the client's `initialize` asks for: v2 or
+newer gets v2, anything else gets v1. Both serve the same sessions.
+
+## The revision
+
+ACP v2 is in Preview, so "v2" alone does not say what goes on the wire.
+Every `initialize` response says what this build speaks under
+`_meta.acpAdapter.acp`:
+
+```json
+{ "_meta": { "acpAdapter": { "acp": { "protocols": [2, 1], "v2Revision": "1.22.0", "sdk": "5.6.1" } } } }
+```
+
+- `protocols`: the ACP versions served, highest first.
+- `v2Revision`: the version of the ACP schema that defines this build's v2
+  messages. Two programs with the same `v2Revision` speak the same v2.
+  Absent when the build does not serve v2.
+- `sdk`: the version of the ACP SDK the build is made with.
+
+The library states the same through `acp_adapter::acp_revision()`.
+
+## What v2 does here
+
+- `session/prompt` is answered when the agent takes the prompt into the
+  conversation, with the message id it was taken as; the same id names the
+  `user_message` update that tells the prompt's content. A prompt sent while
+  a turn runs is held and taken when the turn ends, in the order prompts
+  came.
+- The session tells `state_update` as its foreground work changes:
+  `running` when a turn starts, `requires_action` while the agent waits on
+  the user's answer, and `idle` with the stop reason when the turn ends. A
+  turn that fails ends `idle` with the `error` stop reason; one that needed a
+  sign-in carries `auth_required` (`-32000`) as that error.
+- `idempotencyKey` recognises a resent prompt: it is answered with the
+  message id the first was taken as, and runs once.
+- `session/cancel` drops held prompts, which are answered `-32800`, and
+  stops the turn, which ends `idle` with `cancelled`.
+- `session/close` does the same and ends the session; its turn ends at
+  once.
+- `session/resume` opens a session the agent has a history of. With
+  `replayFrom`, the history is replayed first and ends with
+  `replay_complete`. A session already open on the connection is only
+  told its current state.
+- `session/list` lists the sessions open on this connection.
+- `auth/logout` signs the agent out when the agent can.
+
+The extensions in [acp-extensions.md](acp-extensions.md) that v2 has no
+equivalent for are served on v2 too.
+
+## Not served on v2
+
+`session/delete`, `session/set_config_option`, `auth/login` and the
+draft features beyond the v2 baseline.

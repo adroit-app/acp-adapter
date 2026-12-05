@@ -1,8 +1,17 @@
 # ACP extensions
 
-acp-adapter speaks ACP v1. On top of it, it defines a few extensions that
-give v1 clients what ACP v2 makes part of the protocol. Clients that do not
-know them lose nothing: every extension is optional to use.
+acp-adapter defines a few extensions of its own. Most give v1 clients what
+ACP v2 makes part of the protocol; the rest add what neither version has.
+Clients that do not know them lose nothing: every extension is optional to
+use.
+
+| Extension | v1 | v2 |
+| --- | --- | --- |
+| Prompts held during a turn | served | v2's own held prompts |
+| `_meta.idempotencyKey` | served | v2's own `idempotencyKey` |
+| `_meta.acpAdapter.steer` | served | served |
+| `_acp-adapter/queue/*` | served | served |
+| `_meta.acpAdapter.thinkingTokens` | served | served |
 
 These are a format acp-adapter defines for others, so they are described in
 full.

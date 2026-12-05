@@ -1,7 +1,8 @@
 # The `acp-adapter` program
 
-`acp-adapter` speaks ACP v1 as an Agent on its stdin and stdout. A client
-starts it as it starts any ACP agent.
+`acp-adapter` speaks ACP as an Agent on its stdin and stdout: v2, and v1 to
+clients that ask for it (see [protocol.md](protocol.md)). A client starts it
+as it starts any ACP agent.
 
 ## Commands
 

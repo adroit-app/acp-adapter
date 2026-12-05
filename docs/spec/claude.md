@@ -63,7 +63,8 @@ waits on one.
 acp-adapter uses Claude Code signed in as the user signed it in.
 
 - A session does not open while Claude Code is not signed in:
-  `session/new` and `session/load` fail with `auth_required` (`-32000`).
+  `session/new`, `session/load` and `session/resume` fail with
+  `auth_required` (`-32000`).
 - A turn that fails because the sign-in is missing or expired is answered
   with `auth_required`, not with Claude Code's advice to run `/login`. The
   prompts held behind it stay held; the next prompt sends them first, in
@@ -80,7 +81,7 @@ acp-adapter uses Claude Code signed in as the user signed it in.
 
 ## Not supported
 
-- `session/list`, `session/resume`, `session/close` and session modes.
+- On v1, `session/list`, `session/resume` and `session/close`; on v2,
+  what [protocol.md](protocol.md) lists. Session modes on either.
 - `authenticate`: no login runs inside the ACP connection.
 - `auth/status` and `auth/status_update`.
-- ACP v2.
