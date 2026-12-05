@@ -18,6 +18,8 @@ fn opened(start: Start) -> (Codex, Vec<Value>) {
     let step = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
     sent.extend(step.send);
     assert!(matches!(step.opened, Some(Ok(_))), "{:?}", step.opened);
+    // No skills.
+    codex.message(&json!({ "id": 3, "result": { "data": [] } }));
     (codex, sent)
 }
 
@@ -101,7 +103,7 @@ fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
     assert_eq!(
         step.send,
         [json!({
-            "id": 3,
+            "id": 4,
             "method": "turn/start",
             "params": {
                 "threadId": "thr-1",
@@ -117,7 +119,7 @@ fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
 fn the_prompt_is_taken_when_its_turn_starts_and_once_only() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    let response = codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
+    let response = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
     assert_eq!(response.events, [taken("p1")]);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
     assert!(started.events.is_empty());
@@ -136,7 +138,7 @@ fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
     let step =
-        codex.message(&json!({ "id": 3, "error": { "code": -32600, "message": "thread busy" } }));
+        codex.message(&json!({ "id": 4, "error": { "code": -32600, "message": "thread busy" } }));
     assert_eq!(
         step.events,
         [AgentEvent::TurnFailed {
@@ -149,7 +151,7 @@ fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
 fn the_agent_s_words_stream_as_chunks_of_their_item_and_are_not_repeated() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
     let delta = codex.message(&json!({ "method": "item/agentMessage/delta", "params": { "threadId": "thr-1", "turnId": "t1", "itemId": "msg_1", "delta": "Hello" } }));
     assert_eq!(
         delta.events,
@@ -209,7 +211,7 @@ fn each_way_a_turn_completes_ends_the_session_s_turn() {
     ] {
         let (mut codex, _) = opened(start());
         prompt(&mut codex, "p1", "hi");
-        codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+        codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
         let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": status, "error": error, "items": [] } } }));
         assert_eq!(step.events, [expected], "{status}");
     }
@@ -226,12 +228,12 @@ fn a_turn_the_session_did_not_start_ends_nothing() {
 fn an_interrupt_stops_the_turn_in_flight_by_its_id() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
     let step = codex.command(AgentCommand::Interrupt);
     assert_eq!(
         step.send,
         [
-            json!({ "id": 4, "method": "turn/interrupt", "params": { "threadId": "thr-1", "turnId": "t1" } })
+            json!({ "id": 5, "method": "turn/interrupt", "params": { "threadId": "thr-1", "turnId": "t1" } })
         ]
     );
 }
@@ -242,7 +244,7 @@ fn an_interrupt_before_the_turn_is_named_waits_for_its_name() {
     prompt(&mut codex, "p1", "hi");
     let early = codex.command(AgentCommand::Interrupt);
     assert!(early.send.is_empty());
-    let response = codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    let response = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
     assert_eq!(response.events, [taken("p1")]);
     assert_eq!(response.send[0]["method"], "turn/interrupt");
     assert_eq!(response.send[0]["params"]["turnId"], "t1");
@@ -258,7 +260,7 @@ fn an_interrupt_with_no_turn_sends_nothing() {
 fn an_app_server_that_ends_during_a_turn_ends_it_and_fails_later_prompts() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 3, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
     assert_eq!(codex.exited().events, [AgentEvent::Exited]);
     let step = prompt(&mut codex, "p2", "again");
     assert!(step.send.is_empty());
@@ -398,4 +400,79 @@ fn a_request_codex_settled_itself_is_not_answered_again() {
         answer: crate::adapter::Answer::Cancelled,
     });
     assert!(answered.send.is_empty());
+}
+
+#[test]
+fn the_thread_s_skills_are_listed_and_offered_with_the_built_in_commands() {
+    let mut codex = Codex::new(start());
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let opened = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    assert_eq!(opened.send[0]["method"], "skills/list");
+    assert_eq!(opened.send[0]["params"]["cwds"], json!(["/work"]));
+    let listed = codex.message(&json!({ "id": 3, "result": { "data": [{ "cwd": "/work", "errors": [], "skills": [
+        { "name": "deploy", "description": "Deploy the app", "enabled": true, "path": "/s/deploy/SKILL.md", "scope": "repo" },
+    ] }] } }));
+    let [
+        AgentEvent::Update {
+            update: SessionUpdate::AvailableCommandsUpdate(update),
+            ..
+        },
+    ] = &listed.events[..]
+    else {
+        panic!("{:?}", listed.events);
+    };
+    let names: Vec<&str> = update
+        .available_commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"compact") && names.contains(&"deploy"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn changed_skills_are_listed_again() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(&json!({ "method": "skills/changed", "params": {} }));
+    assert_eq!(step.send[0]["method"], "skills/list");
+    assert_eq!(step.send[0]["params"]["forceReload"], true);
+}
+
+#[test]
+fn a_built_in_command_runs_codex_s_operation_as_the_prompt_s_turn() {
+    let (mut codex, _) = opened(start());
+    let step = prompt(&mut codex, "p1", "/compact");
+    assert_eq!(step.send[0]["method"], "thread/compact/start");
+    assert_eq!(step.send[0]["params"], json!({ "threadId": "thr-1" }));
+    let answered = codex.message(&json!({ "id": step.send[0]["id"], "result": {} }));
+    assert_eq!(answered.events, [taken("p1")]);
+    let (mut codex, _) = opened(start());
+    let step = prompt(&mut codex, "p1", "/review-branch main");
+    assert_eq!(step.send[0]["method"], "review/start");
+    assert_eq!(
+        step.send[0]["params"]["target"],
+        json!({ "type": "baseBranch", "branch": "main" })
+    );
+}
+
+#[test]
+fn a_skill_named_in_a_prompt_reaches_codex_as_its_skill_input() {
+    let mut codex = Codex::new(start());
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    codex.message(&json!({ "id": 3, "result": { "data": [{ "cwd": "/work", "errors": [], "skills": [
+        { "name": "deploy", "description": "Deploy", "enabled": true, "path": "/s/deploy/SKILL.md", "scope": "repo" },
+    ] }] } }));
+    let step = prompt(&mut codex, "p1", "/deploy to staging");
+    assert_eq!(
+        step.send[0]["params"]["input"],
+        json!([
+            { "type": "text", "text": "$deploy to staging", "text_elements": [] },
+            { "type": "skill", "name": "deploy", "path": "/s/deploy/SKILL.md" },
+        ])
+    );
 }

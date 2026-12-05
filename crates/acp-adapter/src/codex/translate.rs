@@ -12,15 +12,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
-    ContentBlock, ContentChunk, IdleStateUpdate, IdleStopReason, McpServer, MessageId, Meta, Plan,
-    RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    AvailableCommandsUpdate, ContentBlock, ContentChunk, IdleStateUpdate, IdleStopReason,
+    McpServer, MessageId, Meta, Plan, RunningStateUpdate, SessionId, SessionUpdate, StateUpdate,
+    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    UsageUpdate,
 };
 use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::EmbeddedResourceResource;
 use crate::claude::translate::{file_path, mention};
+use crate::codex::commands::{self, Run, Skill};
 use crate::codex::{asks, items};
 
 /// A question's id, from the JSON-RPC id of the server request it answers.
@@ -85,6 +87,7 @@ enum Call {
     /// A turn for this prompt.
     Turn(PromptId),
     Interrupt,
+    Skills,
 }
 
 #[derive(Debug, PartialEq)]
@@ -131,6 +134,8 @@ pub struct Codex {
     clock: fn() -> u64,
     /// The server requests the user is asked, by the question's id.
     asks: HashMap<AskId, Ask>,
+    /// The skills Codex listed, offered as commands.
+    skills: Vec<Skill>,
 }
 
 #[derive(Debug)]
@@ -206,6 +211,7 @@ impl Codex {
             reasoning: 0,
             clock,
             asks: HashMap::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -218,6 +224,11 @@ impl Codex {
         self.next += 1;
         self.calls.insert(self.next, call);
         json!({ "id": self.next, "method": method, "params": params })
+    }
+
+    fn skills_request(&mut self, reload: bool) -> Value {
+        let params = json!({ "cwds": [self.start.cwd], "forceReload": reload });
+        self.request(Call::Skills, "skills/list", params)
     }
 
     /// The first message: `initialize`.
@@ -263,13 +274,41 @@ impl Codex {
                     });
                     return step;
                 }
-                let params = json!({
-                    "threadId": self.thread,
-                    "input": input(&prompt),
-                    "clientUserMessageId": id.0,
-                });
+                let (method, params) = match commands::run(&prompt, &self.skills) {
+                    Run::Turn => (
+                        "turn/start",
+                        json!({
+                            "threadId": self.thread,
+                            "input": input(&prompt),
+                            "clientUserMessageId": id.0,
+                        }),
+                    ),
+                    Run::Skill { skill, rest } => {
+                        // Codex's composer names a skill as `$name` in the
+                        // text beside the skill itself.
+                        let mut given =
+                            vec![text_input(format!("${} {rest}", skill.name).trim_end())];
+                        given.push(
+                            json!({ "type": "skill", "name": skill.name, "path": skill.path }),
+                        );
+                        given.extend(input(&prompt[1..]));
+                        (
+                            "turn/start",
+                            json!({
+                                "threadId": self.thread,
+                                "input": given,
+                                "clientUserMessageId": id.0,
+                            }),
+                        )
+                    }
+                    Run::Compact => ("thread/compact/start", json!({ "threadId": self.thread })),
+                    Run::Review(target) => (
+                        "review/start",
+                        json!({ "threadId": self.thread, "target": target, "delivery": "inline" }),
+                    ),
+                };
                 self.sending = Some(id.clone());
-                let request = self.request(Call::Turn(id), "turn/start", params);
+                let request = self.request(Call::Turn(id), method, params);
                 step.send.push(request);
             }
             AgentCommand::Interrupt => {
@@ -375,6 +414,8 @@ impl Codex {
                         id: id.to_string(),
                         ..Thread::default()
                     }));
+                    let skills = self.skills_request(false);
+                    step.send.push(skills);
                 }
                 (error, _) => {
                     let error = error.unwrap_or_else(|| "the app server named no thread".into());
@@ -402,6 +443,16 @@ impl Codex {
                     self.interrupt(step);
                 }
             },
+            Call::Skills => {
+                if error.is_none() {
+                    self.skills = commands::skills(result);
+                    let offered = AvailableCommandsUpdate::new(commands::available(&self.skills));
+                    step.events.push(update(
+                        self.session.clone(),
+                        SessionUpdate::AvailableCommandsUpdate(offered),
+                    ));
+                }
+            }
             Call::Interrupt => {
                 if let Some(error) = error {
                     tracing::debug!(%error, "Codex refused an interrupt");
@@ -433,6 +484,11 @@ impl Codex {
     }
 
     fn notification(&mut self, method: &str, params: &Value, step: &mut Step) {
+        if method == "skills/changed" {
+            let skills = self.skills_request(true);
+            step.send.push(skills);
+            return;
+        }
         let Some(session) = self.session_of(params) else {
             return;
         };

@@ -6,6 +6,7 @@
 //! <id>` opens the same conversation.
 
 pub mod asks;
+pub mod commands;
 pub mod items;
 pub mod process;
 pub mod translate;

@@ -56,11 +56,15 @@ fn prompted() -> Codex {
     codex.message(&json!({ "id": 1, "result": {} }));
     let opened = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
     assert!(matches!(opened.opened, Some(Ok(_))));
+    codex.message(&json!({ "id": 3, "result": { "data": [] } }));
     let step = codex.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
     });
-    assert_eq!(step.send[0]["id"], 3, "the replays answer turn/start as 3");
+    assert_eq!(
+        step.send[0]["id"], 4,
+        "the transcripts answer turn/start as 4"
+    );
     codex
 }
 
