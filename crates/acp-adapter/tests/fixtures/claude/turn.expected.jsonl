@@ -1,8 +1,8 @@
 {"session":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":""},{"name":"compact","description":""}]}}
 {"taken":"p1"}
-{"session":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The test probably fails on the off-by-one."}}}
-{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me plan "}}}
-{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"and run the tests."}}}
+{"session":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The test probably fails on the off-by-one."},"messageId":"msg_1/thinking"}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me plan "},"messageId":"msg_1"}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"and run the tests."},"messageId":"msg_1"}}
 {"session":"s1","update":{"sessionUpdate":"plan","entries":[{"content":"Run the tests","priority":"medium","status":"in_progress"},{"content":"Fix the off-by-one","priority":"medium","status":"pending"}]}}
 {"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_plan","title":"Update the plan","name":"TodoWrite","kind":"think","status":"in_progress","rawInput":{"todos":[{"content":"Run the tests","status":"in_progress","activeForm":"Running the tests"},{"content":"Fix the off-by-one","status":"pending","activeForm":"Fixing the off-by-one"}]}}}
 {"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_plan","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Todos have been modified successfully."}}],"rawOutput":"Todos have been modified successfully."}}
@@ -10,6 +10,6 @@
 {"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"failed","content":[{"type":"content","content":{"type":"text","text":"test result: FAILED. 1 failed"}}],"rawOutput":"test result: FAILED. 1 failed"}}
 {"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_edit","title":"Edit /work/src/lib.rs","name":"Edit","kind":"edit","status":"in_progress","content":[{"type":"diff","path":"/work/src/lib.rs","oldText":"i <= n","newText":"i < n"}],"locations":[{"path":"/work/src/lib.rs"}],"rawInput":{"file_path":"src/lib.rs","old_string":"i <= n","new_string":"i < n"}}}
 {"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_edit","status":"completed","rawOutput":"The file src/lib.rs has been updated."}}
-{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed: the loop ran one step too far."}}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed: the loop ran one step too far."},"messageId":"msg_3"}}
 {"session":"s1","update":{"sessionUpdate":"usage_update","used":13313,"size":1000000,"cost":{"amount":0.0421,"currency":"USD"},"_meta":{"acpAdapter":{"thinkingTokens":29}}}}
 {"turnEnded":"end_turn"}

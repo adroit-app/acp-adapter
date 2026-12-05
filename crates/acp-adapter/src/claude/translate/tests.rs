@@ -106,10 +106,7 @@ fn streamed_text_is_not_repeated_by_the_whole_message() {
     }
     assert_eq!(
         updates(&events),
-        [(
-            "s".into(),
-            SessionUpdate::AgentMessageChunk(ContentChunk::new("pong".to_string().into()))
-        )]
+        [("s".into(), message_chunk("m1", "pong"))]
     );
 }
 
@@ -124,14 +121,8 @@ fn without_stream_events_the_whole_message_says_the_text() {
     assert_eq!(
         updates(&events),
         [
-            (
-                "s".into(),
-                SessionUpdate::AgentThoughtChunk(ContentChunk::new("hmm".to_string().into()))
-            ),
-            (
-                "s".into(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new("pong".to_string().into()))
-            ),
+            ("s".into(), thought_chunk("m1", "hmm")),
+            ("s".into(), message_chunk("m1", "pong")),
         ]
     );
 }
@@ -191,12 +182,7 @@ fn thinking_text_is_still_a_thought() {
         "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "Check the loop." } } }));
     assert_eq!(
         updates(&thought),
-        [(
-            "s".into(),
-            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                "Check the loop.".to_string().into()
-            ))
-        )]
+        [("s".into(), thought_chunk("m1", "Check the loop."))]
     );
 }
 
@@ -580,5 +566,39 @@ fn an_unauthorized_result_ends_the_turn_needing_a_sign_in() {
         [AgentEvent::SignInRequired {
             error: "OAuth token has expired".into()
         }]
+    );
+}
+
+#[test]
+fn every_chunk_names_its_message_and_thinking_is_a_message_of_its_own() {
+    let mut claude = claude();
+    let mut events = Vec::new();
+    for message in [
+        json!({ "type": "stream_event", "api_message_id": "m1",
+                "event": { "type": "message_start", "message": { "id": "m1", "usage": {} } } }),
+        json!({ "type": "stream_event", "api_message_id": "m1",
+                "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "hmm" } } }),
+        json!({ "type": "stream_event", "api_message_id": "m1",
+                "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "pong" } } }),
+        json!({ "type": "assistant", "message": { "id": "m2", "content": [{ "type": "text", "text": "whole" }] } }),
+    ] {
+        events.extend(claude.message(&message));
+    }
+    let ids: Vec<Option<String>> = updates(&events)
+        .into_iter()
+        .map(|(_, update)| match update {
+            SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
+                chunk.message_id.map(|id| id.0.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            Some("m1/thinking".to_string()),
+            Some("m1".to_string()),
+            Some("m2".to_string())
+        ]
     );
 }

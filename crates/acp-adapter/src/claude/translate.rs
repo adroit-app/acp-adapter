@@ -13,9 +13,10 @@ use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
     AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk, Cost,
-    EmbeddedResourceResource, IdleStateUpdate, Meta, PermissionOption, PermissionOptionKind, Plan,
-    RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    EmbeddedResourceResource, IdleStateUpdate, MessageId, Meta, PermissionOption,
+    PermissionOptionKind, Plan, RunningStateUpdate, SessionId, SessionUpdate, StateUpdate,
+    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    UsageUpdate,
 };
 use crate::adapter::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
@@ -353,24 +354,14 @@ impl Claude {
                 match delta["type"].as_str() {
                     Some("text_delta") => {
                         if let Some(text) = delta["text"].as_str().filter(|text| !text.is_empty()) {
-                            events.push(self.update(
-                                session,
-                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                    text.to_string().into(),
-                                )),
-                            ));
+                            events.push(self.update(session, message_chunk(&id, text)));
                         }
                     }
                     Some("thinking_delta") => {
                         if let Some(text) =
                             delta["thinking"].as_str().filter(|text| !text.is_empty())
                         {
-                            events.push(self.update(
-                                session,
-                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                    text.to_string().into(),
-                                )),
-                            ));
+                            events.push(self.update(session, thought_chunk(&id, text)));
                         }
                     }
                     _ => {}
@@ -423,22 +414,12 @@ impl Claude {
             match block["type"].as_str() {
                 Some("text") if !streamed => {
                     if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
-                        events.push(self.update(
-                            session.clone(),
-                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                text.to_string().into(),
-                            )),
-                        ));
+                        events.push(self.update(session.clone(), message_chunk(&id, text)));
                     }
                 }
                 Some("thinking") if !streamed => {
                     if let Some(text) = block["thinking"].as_str().filter(|text| !text.is_empty()) {
-                        events.push(self.update(
-                            session.clone(),
-                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                text.to_string().into(),
-                            )),
-                        ));
+                        events.push(self.update(session.clone(), thought_chunk(&id, text)));
                     }
                 }
                 Some("tool_use") => self.tool_use(block, &session, events),
@@ -557,6 +538,23 @@ impl Claude {
             events.push(AgentEvent::TurnFailed { error });
         }
     }
+}
+
+/// A chunk of the model message `id`; Claude Code names every message.
+fn message_chunk(id: &str, text: &str) -> SessionUpdate {
+    SessionUpdate::AgentMessageChunk(
+        ContentChunk::new(text.to_string().into())
+            .message_id((!id.is_empty()).then(|| MessageId::new(id))),
+    )
+}
+
+/// A chunk of the thinking of the model message `id`, which is a message of
+/// its own beside the text.
+fn thought_chunk(id: &str, text: &str) -> SessionUpdate {
+    SessionUpdate::AgentThoughtChunk(
+        ContentChunk::new(text.to_string().into())
+            .message_id((!id.is_empty()).then(|| MessageId::new(format!("{id}/thinking")))),
+    )
 }
 
 /// A prompt's content as Claude Code's user message content.
