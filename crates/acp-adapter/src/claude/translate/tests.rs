@@ -137,25 +137,66 @@ fn without_stream_events_the_whole_message_says_the_text() {
 }
 
 #[test]
-fn thinking_that_came_only_as_a_token_tally_is_told_as_a_thought() {
+fn a_thinking_tally_without_text_is_no_thought_and_goes_with_the_turn_s_usage() {
     let mut claude = claude();
     claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
         "event": { "type": "message_start", "message": { "id": "m1", "usage": {} } } }));
     claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
         "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "" } } }));
-    let events = claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
+    let tallied = claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
         "event": { "type": "message_delta", "usage": { "output_tokens": 30,
             "output_tokens_details": { "thinking_tokens": 12 } } } }));
-    let [(_, SessionUpdate::AgentThoughtChunk(chunk))] = &updates(&events)[..] else {
-        panic!("one thought: {events:?}")
+    assert!(
+        tallied.is_empty(),
+        "a thought carries only what the agent wrote: {tallied:?}"
+    );
+    let ended = claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
+        "modelUsage": { "claude-opus-5-5": { "contextWindow": 1000000 } },
+    }));
+    let [(_, SessionUpdate::UsageUpdate(usage))] = &updates(&ended)[..] else {
+        panic!("the turn's usage: {ended:?}")
     };
     assert_eq!(
-        chunk.content,
-        ContentBlock::from("Thought for 12 tokens.".to_string())
-    );
-    assert_eq!(
-        chunk.meta.as_ref().unwrap()["acpAdapter"]["thinkingTokens"],
+        usage.meta.as_ref().unwrap()["acpAdapter"]["thinkingTokens"],
         12
+    );
+}
+
+#[test]
+fn a_turn_s_thinking_tokens_are_what_its_result_counts_when_it_counts_them() {
+    let mut claude = claude();
+    claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
+        "event": { "type": "message_delta", "usage": { "output_tokens_details": { "thinking_tokens": 3 } } } }));
+    let ended = claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false,
+        "usage": { "output_tokens_details": { "thinking_tokens": 40 } },
+        "modelUsage": { "claude-opus-5-5": { "contextWindow": 1000000 } },
+    }));
+    let [(_, SessionUpdate::UsageUpdate(usage))] = &updates(&ended)[..] else {
+        panic!("the turn's usage: {ended:?}")
+    };
+    assert_eq!(
+        usage.meta.as_ref().unwrap()["acpAdapter"]["thinkingTokens"],
+        40
+    );
+}
+
+#[test]
+fn thinking_text_is_still_a_thought() {
+    let mut claude = claude();
+    claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
+        "event": { "type": "message_start", "message": { "id": "m1", "usage": {} } } }));
+    let thought = claude.message(&json!({ "type": "stream_event", "api_message_id": "m1",
+        "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "Check the loop." } } }));
+    assert_eq!(
+        updates(&thought),
+        [(
+            "s".into(),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                "Check the loop.".to_string().into()
+            ))
+        )]
     );
 }
 

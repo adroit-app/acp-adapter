@@ -80,8 +80,8 @@ pub struct Claude {
     /// Messages whose text came as stream events, so the whole message does
     /// not repeat it.
     streamed: HashSet<String>,
-    /// Messages whose thinking came with text.
-    thought: HashSet<String>,
+    /// The thinking tokens the turn's messages counted so far.
+    thinking_tokens: u64,
     /// The tokens the context holds after the latest message.
     context_used: u64,
     context_size: Option<u64>,
@@ -102,7 +102,7 @@ impl Claude {
             subagents: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
-            thought: HashSet::new(),
+            thinking_tokens: 0,
             context_used: 0,
             context_size: None,
             in_turn: false,
@@ -228,7 +228,7 @@ impl Claude {
     fn forget_process(&mut self) {
         self.asks.clear();
         self.streamed.clear();
-        self.thought.clear();
+        self.thinking_tokens = 0;
     }
 
     fn update(&self, session: SessionId, update: SessionUpdate) -> AgentEvent {
@@ -365,7 +365,6 @@ impl Claude {
                         if let Some(text) =
                             delta["thinking"].as_str().filter(|text| !text.is_empty())
                         {
-                            self.thought.insert(id);
                             events.push(self.update(
                                 session,
                                 SessionUpdate::AgentThoughtChunk(ContentChunk::new(
@@ -380,24 +379,13 @@ impl Claude {
             Some("message_delta") => {
                 let usage = &event["usage"];
                 self.track_usage(usage);
-                // Short thinking comes as an empty block and a tally of
-                // tokens: say that the agent thought, and how much.
-                let tokens = usage["output_tokens_details"]["thinking_tokens"]
+                // Short thinking comes as an empty block and only a tally of
+                // tokens. No thought is told for it, as a thought carries
+                // only what the agent wrote; the tally goes with the turn's
+                // usage.
+                self.thinking_tokens += usage["output_tokens_details"]["thinking_tokens"]
                     .as_u64()
                     .unwrap_or(0);
-                if tokens > 0 && !self.thought.contains(&id) {
-                    let mut meta = Meta::new();
-                    meta.insert("acpAdapter".into(), json!({ "thinkingTokens": tokens }));
-                    events.push(
-                        self.update(
-                            session,
-                            SessionUpdate::AgentThoughtChunk(
-                                ContentChunk::new(format!("Thought for {tokens} tokens.").into())
-                                    .meta(meta),
-                            ),
-                        ),
-                    );
-                }
             }
             _ => {}
         }
@@ -524,10 +512,18 @@ impl Claude {
             if let Some(cost) = message["total_cost_usd"].as_f64() {
                 usage = usage.cost(Cost::new(cost, "USD"));
             }
+            let thinking = message["usage"]["output_tokens_details"]["thinking_tokens"]
+                .as_u64()
+                .unwrap_or(self.thinking_tokens);
+            if thinking > 0 {
+                let mut meta = Meta::new();
+                meta.insert("acpAdapter".into(), json!({ "thinkingTokens": thinking }));
+                usage = usage.meta(meta);
+            }
             events.push(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)));
         }
         self.streamed.clear();
-        self.thought.clear();
+        self.thinking_tokens = 0;
         let sign_in = self.sign_in.take();
         if let Some(error) = auth::sign_in_result(message).or(sign_in) {
             events.push(AgentEvent::SignInRequired { error });

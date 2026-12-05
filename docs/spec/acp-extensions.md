@@ -77,10 +77,11 @@ with the same `prompts` list as `_acp-adapter/queue/list`.
 { "method": "_acp-adapter/queue/changed", "params": { "sessionId": "…", "prompts": [] } }
 ```
 
-## Thought tallies
+## Thinking tokens
 
-When an agent reports that it thought without saying what it thought, the
-`agent_thought_chunk` that says so carries the number of tokens:
+An `agent_thought_chunk` carries only text the agent wrote. When an agent
+reports how many tokens a turn spent thinking, the turn's `usage_update`
+carries the count, whether or not the agent said what it thought:
 
 ```json
 { "_meta": { "acpAdapter": { "thinkingTokens": 12 } } }

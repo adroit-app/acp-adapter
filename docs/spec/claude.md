@@ -16,7 +16,9 @@ and continues it.
 
 ## What the client sees
 
-- The agent's text and thinking, as it streams.
+- The agent's text and the thinking it writes out, as they stream. Thinking
+  Claude Code only counts, without text, shows as a count on the turn's
+  usage, not as a thought.
 - Each tool call with an ACP kind, a title, the files it touches and, for
   edits, the change as a diff; then its result.
 - Claude Code's to-do list as the session's plan.
