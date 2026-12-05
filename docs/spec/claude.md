@@ -40,7 +40,29 @@ option per answer.
 A cancelled turn answers every question still open, so Claude Code never
 waits on one.
 
+## Signing in
+
+acp-adapter uses Claude Code signed in as the user signed it in.
+
+- A session does not open while Claude Code is not signed in:
+  `session/new` and `session/load` fail with `auth_required` (`-32000`).
+- A turn that fails because the sign-in is missing or expired is answered
+  with `auth_required`, not with Claude Code's advice to run `/login`. The
+  prompts held behind it stay held; the next prompt sends them first, in
+  order. A prompt resent with the same idempotency key after signing in
+  runs again.
+- To a client that advertises `clientCapabilities.auth.terminal`, the
+  `initialize` response offers terminal login methods: a Claude
+  subscription and an Anthropic Console account. The client reruns the
+  adapter's program with the method's arguments in a terminal, which runs
+  `claude auth login`.
+- `logout` is advertised and runs `claude auth logout`. Sessions already
+  open are not closed; their turns fail with `auth_required` once Claude
+  Code refuses them.
+
 ## Not supported
 
 - `session/list`, `session/resume`, `session/close` and session modes.
+- `authenticate`: no login runs inside the ACP connection.
+- `auth/status` and `auth/status_update`.
 - ACP v2.

@@ -45,7 +45,7 @@ Run `just ci` before reporting a change as done. CI runs the same recipe.
 | --- | --- |
 | `crates/acp-adapter/` | the library: the ACP Agent side every agent shares (`adapter`), each agent's translation and process (`claude`, …); everything a program embedding the adapter needs, and nothing of a command line |
 | `crates/acp-adapter-cli/` | the program, whose binary is `acp-adapter`: arguments, stdio, the permission tool's entry point |
-| `docs/` | concept, ADRs, specs |
+| `docs/` | concept, ADRs, specs, and references on the agents driven |
 | `scripts/` | the release's version stamp |
 
 ## Language

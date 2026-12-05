@@ -9,6 +9,11 @@ starts it as it starts any ACP agent.
   [--permission-mode <mode>] [--claude <program>] [-- <claude args>…]`
   serves Claude Code. `--resume` makes the first new session continue that
   Claude Code conversation. Arguments after `--` go to Claude Code.
+- `acp-adapter claude --login [--console]` signs Claude Code in
+  (`claude auth login`) in the terminal it runs in and exits as the login
+  did, with `--console` for an Anthropic Console account. These are the
+  arguments of the login methods `acp-adapter claude` offers clients; a
+  client appends them to the command it starts the adapter with.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 

@@ -5,8 +5,9 @@
 //! The shapes matched here were not captured from a signed-out Claude Code
 //! by this project. They come from the official Claude Code ACP adapter's
 //! code and tests (`claude auth status --json` fields, the synthetic
-//! "run /login" message, `authentication_failed`, HTTP 401). How to capture
-//! the real ones is in `docs/spec/claude.md`; when they differ, the tests
+//! "run /login" message, `authentication_failed`, HTTP 401). Where they come
+//! from and how to capture the real ones is in
+//! `docs/references/claude-code-sign-in.md`; when they differ, the tests
 //! here are what to change first.
 
 use std::path::{Path, PathBuf};
