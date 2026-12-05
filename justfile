@@ -24,6 +24,8 @@ lint:
 # Run the tests.
 test:
     cargo test --workspace
+    # The library alone, without the v2 front the program turns on.
+    cargo test -p acp-adapter
 
 # Stamp a copy of the manifests the way a release does, so a placeholder the
 # release workflow would no longer find fails here, on every OS.
