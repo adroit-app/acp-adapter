@@ -1,6 +1,6 @@
 # Speak ACP v1, and take v2 when it is stable
 
-Status: Accepted
+Status: Superseded by 20261206-speak-acp-v2-first-and-keep-v1-for-clients-that-only-speak-it.md
 
 ## Context
 
