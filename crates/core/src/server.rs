@@ -9,11 +9,10 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CreateElicitationRequest, CreateElicitationResponse,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
-    LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpServer, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
@@ -110,7 +109,7 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
                 {
                     let inbox = inbox.clone();
                     async move |request: InitializeRequest, responder, _cx| {
-                        deliver(&inbox, Inbox::Initialize(request, responder))
+                        deliver(&inbox, Inbox::Initialize(Box::new(request), responder))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -119,7 +118,7 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
                 {
                     let inbox = inbox.clone();
                     async move |request: NewSessionRequest, responder, _cx| {
-                        deliver(&inbox, Inbox::New(request, responder))
+                        deliver(&inbox, Inbox::New(Box::new(request), responder))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -128,7 +127,7 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
                 {
                     let inbox = inbox.clone();
                     async move |request: LoadSessionRequest, responder, _cx| {
-                        deliver(&inbox, Inbox::Load(request, responder))
+                        deliver(&inbox, Inbox::Load(Box::new(request), responder))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -197,16 +196,19 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
     }
 }
 
-fn deliver(inbox: &mpsc::UnboundedSender<Inbox>, message: Inbox) -> agent_client_protocol::Result<()> {
+fn deliver(
+    inbox: &mpsc::UnboundedSender<Inbox>,
+    message: Inbox,
+) -> agent_client_protocol::Result<()> {
     inbox
         .send(message)
         .map_err(|_| agent_client_protocol::Error::internal_error().data("the adapter stopped"))
 }
 
 enum Inbox {
-    Initialize(InitializeRequest, Responder<InitializeResponse>),
-    New(NewSessionRequest, Responder<NewSessionResponse>),
-    Load(LoadSessionRequest, Responder<LoadSessionResponse>),
+    Initialize(Box<InitializeRequest>, Responder<InitializeResponse>),
+    New(Box<NewSessionRequest>, Responder<NewSessionResponse>),
+    Load(Box<LoadSessionRequest>, Responder<LoadSessionResponse>),
     Prompt(PromptRequest, Responder<PromptResponse>),
     Cancel(CancelNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
@@ -235,19 +237,22 @@ struct State<B> {
 impl<B: Backend> State<B> {
     async fn handle(&mut self, message: Inbox) {
         let result = match message {
-            Inbox::Initialize(request, responder) => self.initialize(request, responder),
-            Inbox::New(request, responder) => self.new_session(request, responder).await,
-            Inbox::Load(request, responder) => self.load_session(request, responder).await,
+            Inbox::Initialize(request, responder) => self.initialize(*request, responder),
+            Inbox::New(request, responder) => self.new_session(*request, responder).await,
+            Inbox::Load(request, responder) => self.load_session(*request, responder).await,
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
             Inbox::Cancel(notification) => {
                 self.with_session(&notification.session_id, Session::cancel);
                 Ok(())
             }
             Inbox::QueueList(request, responder) => {
-                let prompts = self
-                    .sessions
-                    .get(&request.session_id)
-                    .map(|live| live.session.held().into_iter().map(HeldPrompt::from).collect());
+                let prompts = self.sessions.get(&request.session_id).map(|live| {
+                    live.session
+                        .held()
+                        .into_iter()
+                        .map(HeldPrompt::from)
+                        .collect()
+                });
                 match prompts {
                     Some(prompts) => responder.respond(QueueListResponse { prompts }),
                     None => responder.respond_with_error(no_session(&request.session_id)),
@@ -463,7 +468,13 @@ impl<B: Backend> State<B> {
                 let prompts = self
                     .sessions
                     .get(id)
-                    .map(|live| live.session.held().into_iter().map(HeldPrompt::from).collect())
+                    .map(|live| {
+                        live.session
+                            .held()
+                            .into_iter()
+                            .map(HeldPrompt::from)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 self.cx.send_notification(QueueChangedNotification {
                     session_id: id.clone(),
@@ -578,7 +589,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
 
 /// The form elicitation for `questions`: one field per question, named
 /// `q<index>`, a single choice or a list of choices from its options.
-pub fn choice_elicitation(session: &SessionId, tool_call: &str, questions: &[ChoiceQuestion]) -> Value {
+pub fn choice_elicitation(
+    session: &SessionId,
+    tool_call: &str,
+    questions: &[ChoiceQuestion],
+) -> Value {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
     for (index, question) in questions.iter().enumerate() {
@@ -593,7 +608,10 @@ pub fn choice_elicitation(session: &SessionId, tool_call: &str, questions: &[Cho
                 choice
             })
             .collect();
-        let title = question.header.clone().unwrap_or_else(|| question.question.clone());
+        let title = question
+            .header
+            .clone()
+            .unwrap_or_else(|| question.question.clone());
         let field = if question.multiple {
             json!({
                 "type": "array", "title": title, "description": question.question,

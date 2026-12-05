@@ -211,7 +211,10 @@ async fn a_permission_the_agent_asks_reaches_the_client_and_its_answer_the_agent
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
-                asked_seen.lock().unwrap().push(request.tool_call.tool_call_id.0.to_string());
+                asked_seen
+                    .lock()
+                    .unwrap()
+                    .push(request.tool_call.tool_call_id.0.to_string());
                 responder.respond(RequestPermissionResponse::new(
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow")),
                 ))
@@ -279,7 +282,10 @@ async fn a_prompt_sent_during_a_turn_is_listed_held_and_can_be_withdrawn() {
             .block_task()
             .await?;
         assert!(removed.removed);
-        assert_eq!(second.block_task().await?.stop_reason, StopReason::Cancelled);
+        assert_eq!(
+            second.block_task().await?.stop_reason,
+            StopReason::Cancelled
+        );
         let finish = finish.lock().unwrap().clone().expect("opened");
         let _ = finish.send(());
         assert_eq!(first.block_task().await?.stop_reason, StopReason::EndTurn);

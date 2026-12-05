@@ -1,0 +1,413 @@
+//! Claude Code's process for one session: started when the first prompt
+//! comes, resumed by the session's id when it ended, and fed what the
+//! translation says.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use acp_adapter_core::acp::v1::schema::McpServer;
+use acp_adapter_core::{AgentCommand, AgentEvent, AskId};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+
+use crate::permission::{self, Listener, Writer};
+use crate::translate::{Claude, PermissionCall, ToClaude};
+
+/// How one session's Claude Code is started.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub cwd: PathBuf,
+    pub session: String,
+    /// Whether Claude Code already has a conversation under `session`, so the
+    /// first start resumes it rather than starting it.
+    pub resume: bool,
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
+    /// The program and arguments that serve the permission prompt tool; the
+    /// bridge's address is added last.
+    pub permission_helper: Vec<OsString>,
+    pub mcp_servers: Vec<McpServer>,
+    pub args: Vec<OsString>,
+}
+
+/// Claude Code's MCP configuration: the permission prompt tool, then the
+/// servers the client gave the session.
+pub fn mcp_config(helper: &[OsString], address: &str, servers: &[McpServer]) -> Value {
+    let mut config = serde_json::Map::new();
+    if let Some((program, args)) = helper.split_first() {
+        let mut args: Vec<Value> = args
+            .iter()
+            .map(|arg| json!(arg.to_string_lossy()))
+            .collect();
+        args.push(json!(address));
+        config.insert(
+            permission::SERVER.into(),
+            json!({ "type": "stdio", "command": program.to_string_lossy(), "args": args }),
+        );
+    }
+    for server in servers {
+        let Ok(server) = serde_json::to_value(server) else {
+            continue;
+        };
+        let Some(name) = server["name"].as_str() else {
+            continue;
+        };
+        let pairs = |list: &Value| -> Value {
+            Value::Object(
+                list.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pair| {
+                        Some((pair["name"].as_str()?.to_string(), pair["value"].clone()))
+                    })
+                    .collect(),
+            )
+        };
+        let entry = if let Some(command) = server["command"].as_str() {
+            json!({ "type": "stdio", "command": command, "args": server["args"], "env": pairs(&server["env"]) })
+        } else if let Some(url) = server["url"].as_str() {
+            let kind = server["type"].as_str().unwrap_or("http");
+            json!({ "type": kind, "url": url, "headers": pairs(&server["headers"]) })
+        } else {
+            continue;
+        };
+        config.insert(name.to_string(), entry);
+    }
+    json!({ "mcpServers": config })
+}
+
+/// The arguments Claude Code is started with.
+pub fn arguments(launch: &Launch, config: &Path, resume: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = launch.args.clone();
+    args.extend(
+        [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--permission-prompt-tool",
+            permission::TOOL,
+            "--mcp-config",
+        ]
+        .map(OsString::from),
+    );
+    args.push(config.as_os_str().to_owned());
+    if let Some(model) = &launch.model {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    if let Some(mode) = &launch.permission_mode {
+        args.push("--permission-mode".into());
+        args.push(mode.into());
+    }
+    args.push(if resume { "--resume" } else { "--session-id" }.into());
+    args.push(launch.session.clone().into());
+    args
+}
+
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    /// Whether this process took a prompt.
+    took: bool,
+}
+
+impl Running {
+    fn start(launch: &Launch, config: &Path, resume: bool) -> std::io::Result<Self> {
+        let mut child = Command::new(&launch.program)
+            .args(arguments(launch, config, resume))
+            .current_dir(&launch.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "acp_adapter::claude", "{line}");
+                }
+            });
+        }
+        Ok(Self {
+            stdin: child.stdin.take().expect("piped"),
+            lines: BufReader::new(child.stdout.take().expect("piped")).lines(),
+            child,
+            took: false,
+        })
+    }
+
+    /// Stops the turn in flight. Claude Code ends on an interrupt, and is
+    /// resumed for the next prompt.
+    fn interrupt(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: kill only sends a signal to the child it names.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+            return;
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Drives one session's Claude Code until `commands` closes.
+pub async fn drive(
+    launch: Launch,
+    mut claude: Claude,
+    mut commands: mpsc::UnboundedReceiver<AgentCommand>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let private = match tempfile::Builder::new().prefix("acp-adapter-").tempdir() {
+        Ok(private) => private,
+        Err(error) => {
+            tracing::error!(%error, "could not make a private directory");
+            return;
+        }
+    };
+    let listener = match Listener::bind(private.path()) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(%error, "could not listen for permission prompts");
+            return;
+        }
+    };
+    let config = private.path().join("mcp.json");
+    let written = std::fs::write(
+        &config,
+        mcp_config(
+            &launch.permission_helper,
+            listener.address(),
+            &launch.mcp_servers,
+        )
+        .to_string(),
+    );
+    if let Err(error) = written {
+        tracing::error!(%error, "could not write the MCP configuration");
+        return;
+    }
+    let mut resume = launch.resume;
+    let mut running: Option<Running> = None;
+    let mut waiting: HashMap<AskId, Writer> = HashMap::new();
+    let mut asked = 0u64;
+    let (calls, mut called) = mpsc::unbounded_channel::<(Value, Writer)>();
+    loop {
+        let told = tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => {
+                    for out in claude.command(command) {
+                        let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting).await;
+                        if failed {
+                            // Nothing was written; the prompt fails as it is.
+                            let _ = claude.exited();
+                            let _ = events.send(AgentEvent::TurnFailed {
+                                error: format!("could not start {}", launch.program.display()),
+                            });
+                        }
+                    }
+                    Vec::new()
+                }
+                None => break,
+            },
+            line = async {
+                match running.as_mut() {
+                    Some(running) => running.lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => match line {
+                Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
+                    Ok(message) => {
+                        let events = claude.message(&message);
+                        if events.iter().any(|event| matches!(event, AgentEvent::Taken { .. }))
+                            && let Some(running) = running.as_mut()
+                        {
+                            running.took = true;
+                        }
+                        events
+                    }
+                    Err(_) => Vec::new(),
+                },
+                _ => {
+                    let mut took = false;
+                    if let Some(mut ended) = running.take() {
+                        let _ = ended.child.wait().await;
+                        took = ended.took;
+                    }
+                    // The conversation exists now; the next start resumes it.
+                    resume = true;
+                    waiting.clear();
+                    if took && claude.untaken() {
+                        // It ended between turns, as after an interrupt, with
+                        // a prompt it never read: a new one reads it. One
+                        // that never took a prompt is not started again, so
+                        // a Claude Code that cannot start fails the turn.
+                        let mut failed = false;
+                        for out in claude.restarted() {
+                            failed |= carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting).await;
+                        }
+                        if failed { claude.exited() } else { Vec::new() }
+                    } else {
+                        claude.exited()
+                    }
+                }
+            },
+            accepted = listener.accept() => {
+                if let Ok((read, write)) = accepted {
+                    let calls = calls.clone();
+                    tokio::spawn(async move {
+                        if let Ok(call) = permission::read_call(read).await {
+                            let _ = calls.send((call, write));
+                        }
+                    });
+                }
+                Vec::new()
+            },
+            Some((call, write)) = called.recv() => {
+                asked += 1;
+                let ask = AskId(format!("ask-{asked}"));
+                waiting.insert(ask.clone(), write);
+                claude.asked(ask, PermissionCall::from_arguments(&call))
+            },
+        };
+        for event in told {
+            let _ = events.send(event);
+        }
+    }
+    if let Some(mut running) = running {
+        let _ = running.child.start_kill();
+        let _ = running.child.wait().await;
+    }
+}
+
+/// Carries out one thing the translation said. True when Claude Code could
+/// not be started for it.
+async fn carry_out(
+    out: ToClaude,
+    launch: &Launch,
+    config: &Path,
+    resume: &mut bool,
+    running: &mut Option<Running>,
+    waiting: &mut HashMap<AskId, Writer>,
+) -> bool {
+    match out {
+        ToClaude::Write(message) => {
+            if running.is_none() {
+                match Running::start(launch, config, *resume) {
+                    Ok(started) => {
+                        *running = Some(started);
+                        *resume = true;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "could not start Claude Code");
+                        return true;
+                    }
+                }
+            }
+            if let Some(process) = running.as_mut() {
+                let mut line = message.to_string();
+                line.push('\n');
+                if process.stdin.write_all(line.as_bytes()).await.is_err()
+                    || process.stdin.flush().await.is_err()
+                {
+                    tracing::warn!("Claude Code stopped reading");
+                }
+            }
+        }
+        ToClaude::Interrupt => {
+            if let Some(process) = running.as_mut() {
+                process.interrupt();
+            }
+        }
+        ToClaude::Reply { ask, reply } => {
+            if let Some(write) = waiting.remove(&ask) {
+                let _ = permission::write_reply(write, &reply).await;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_adapter_core::acp::v1::schema::McpServerStdio;
+    use pretty_assertions::assert_eq;
+
+    fn launch() -> Launch {
+        Launch {
+            program: "claude".into(),
+            cwd: "/work".into(),
+            session: "s1".into(),
+            resume: false,
+            model: Some("opus".into()),
+            permission_mode: None,
+            permission_helper: vec!["/bin/acp-adapter".into(), "__permission-mcp".into()],
+            mcp_servers: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn claude_code_runs_in_print_mode_with_stream_json_and_the_permission_tool() {
+        let args: Vec<String> = arguments(&launch(), Path::new("/tmp/mcp.json"), false)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--replay-user-messages",
+                "--permission-prompt-tool",
+                "mcp__acp-adapter-permission__approve",
+                "--mcp-config",
+                "/tmp/mcp.json",
+                "--model",
+                "opus",
+                "--session-id",
+                "s1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_claude_code_already_has_is_resumed() {
+        let args = arguments(&launch(), Path::new("/tmp/mcp.json"), true);
+        let tail: Vec<_> = args[args.len() - 2..].to_vec();
+        assert_eq!(tail, [OsString::from("--resume"), OsString::from("s1")]);
+    }
+
+    #[test]
+    fn the_mcp_configuration_names_the_permission_server_and_the_client_s_servers() {
+        let server = McpServer::Stdio(
+            McpServerStdio::new("files", "/bin/files")
+                .args(vec!["--root".to_string(), "/".to_string()]),
+        );
+        let config = mcp_config(&launch().permission_helper, "/tmp/p.sock", &[server]);
+        assert_eq!(
+            config["mcpServers"][permission::SERVER],
+            json!({ "type": "stdio", "command": "/bin/acp-adapter", "args": ["__permission-mcp", "/tmp/p.sock"] })
+        );
+        assert_eq!(config["mcpServers"]["files"]["command"], "/bin/files");
+        assert_eq!(
+            config["mcpServers"]["files"]["args"],
+            json!(["--root", "/"])
+        );
+    }
+}

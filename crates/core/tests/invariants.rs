@@ -192,10 +192,7 @@ fn run(seed: u64, steps: usize) {
     for (ask, count) in &ledger.closed_asks {
         assert_eq!(*count, 1, "seed {seed}: ask {ask} was answered once");
     }
-    assert!(
-        ledger.open_asks.is_empty(),
-        "seed {seed}: every ask closes"
-    );
+    assert!(ledger.open_asks.is_empty(), "seed {seed}: every ask closes");
     assert!(session.held().is_empty());
 }
 

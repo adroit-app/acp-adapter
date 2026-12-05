@@ -59,7 +59,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// Answer a prompt request.
-    Respond { request: RequestId, outcome: Outcome },
+    Respond {
+        request: RequestId,
+        outcome: Outcome,
+    },
     /// Tell the client of an update.
     Update {
         session: SessionId,

@@ -1,0 +1,630 @@
+//! Claude Code's stream-json, translated: what it prints becomes
+//! [`AgentEvent`]s, and [`AgentCommand`]s become what it reads. No IO.
+//!
+//! Claude Code runs as `claude -p --input-format stream-json --output-format
+//! stream-json --verbose --include-partial-messages --replay-user-messages`
+//! with a permission prompt tool. Each prompt is written as a user message
+//! whose `uuid` is the prompt's id; Claude Code says it took the prompt with a
+//! `command_lifecycle` message (`started`) or by replaying the user message
+//! back, whichever comes first.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+
+use acp_adapter_core::acp::v1::schema::{
+    AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk, Cost,
+    EmbeddedResourceResource, IdleStateUpdate, Meta, PermissionOption, PermissionOptionKind, Plan,
+    RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+};
+use acp_adapter_core::{
+    AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
+};
+use serde_json::{Value, json};
+
+use crate::tools;
+
+/// What the translation tells the process to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToClaude {
+    /// Write this message to Claude Code's stdin, starting Claude Code first
+    /// if it is not running.
+    Write(Value),
+    /// Stop the turn in flight.
+    Interrupt,
+    /// Answer the permission prompt tool's call `ask` with `reply`, the
+    /// tool's result.
+    Reply { ask: AskId, reply: Value },
+}
+
+/// A call of the permission prompt tool, as the tool received it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionCall {
+    pub tool_name: String,
+    pub input: Value,
+    pub tool_use_id: Option<String>,
+}
+
+impl PermissionCall {
+    /// Reads the tool's arguments.
+    pub fn from_arguments(arguments: &Value) -> Self {
+        Self {
+            tool_name: arguments["tool_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            input: arguments["input"].clone(),
+            tool_use_id: arguments["tool_use_id"].as_str().map(str::to_string),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Tool {
+    name: String,
+    session: SessionId,
+}
+
+/// One Claude Code session's translation.
+#[derive(Debug)]
+pub struct Claude {
+    session: SessionId,
+    cwd: PathBuf,
+    /// Prompts written that Claude Code has not said it took, with the
+    /// message each was written as.
+    pending: VecDeque<(PromptId, Value)>,
+    tools: HashMap<String, Tool>,
+    /// The child session of each subagent, by the tool use that started it.
+    subagents: HashMap<String, SessionId>,
+    asks: HashMap<AskId, PermissionCall>,
+    /// Messages whose text came as stream events, so the whole message does
+    /// not repeat it.
+    streamed: HashSet<String>,
+    /// Messages whose thinking came with text.
+    thought: HashSet<String>,
+    /// The tokens the context holds after the latest message.
+    context_used: u64,
+    context_size: Option<u64>,
+    /// Whether a prompt was taken and its turn has not ended.
+    in_turn: bool,
+}
+
+impl Claude {
+    pub fn new(session: SessionId, cwd: PathBuf) -> Self {
+        Self {
+            session,
+            cwd,
+            pending: VecDeque::new(),
+            tools: HashMap::new(),
+            subagents: HashMap::new(),
+            asks: HashMap::new(),
+            streamed: HashSet::new(),
+            thought: HashSet::new(),
+            context_used: 0,
+            context_size: None,
+            in_turn: false,
+        }
+    }
+
+    /// The session a message belongs to: a subagent's child session when
+    /// it carries the subagent's tool use, the session itself otherwise.
+    fn session_of(&self, message: &Value) -> SessionId {
+        message["parent_tool_use_id"]
+            .as_str()
+            .and_then(|tool| self.subagents.get(tool))
+            .cloned()
+            .unwrap_or_else(|| self.session.clone())
+    }
+
+    fn child_id(&self, tool_use_id: &str) -> SessionId {
+        SessionId::new(format!("{}/{tool_use_id}", self.session.0))
+    }
+
+    /// What to tell Claude Code for `command`.
+    pub fn command(&mut self, command: AgentCommand) -> Vec<ToClaude> {
+        match command {
+            AgentCommand::Prompt { id, prompt } => {
+                let message = json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": user_content(&prompt) },
+                    "parent_tool_use_id": null,
+                    "uuid": id.0,
+                });
+                self.pending.push_back((id, message.clone()));
+                vec![ToClaude::Write(message)]
+            }
+            AgentCommand::Interrupt => vec![ToClaude::Interrupt],
+            AgentCommand::Answer { ask, answer } => {
+                let Some(call) = self.asks.remove(&ask) else {
+                    return Vec::new();
+                };
+                vec![ToClaude::Reply {
+                    reply: reply(&call, &answer),
+                    ask,
+                }]
+            }
+        }
+    }
+
+    /// Claude Code's permission prompt tool was called.
+    pub fn asked(&mut self, ask: AskId, call: PermissionCall) -> Vec<AgentEvent> {
+        let id = call.tool_use_id.clone().unwrap_or_else(|| ask.0.clone());
+        let session = self
+            .tools
+            .get(&id)
+            .map(|tool| tool.session.clone())
+            .unwrap_or_else(|| self.session.clone());
+        let described = tools::describe(&call.tool_name, &call.input, &self.cwd);
+        let tool_call = ToolCallUpdate::new(
+            id,
+            ToolCallUpdateFields::new()
+                .title(described.title)
+                .kind(described.kind)
+                .locations(described.locations)
+                .content((!described.content.is_empty()).then_some(described.content))
+                .raw_input(call.input.clone()),
+        );
+        let question = if call.tool_name == tools::ASK_USER_QUESTION {
+            Question::Choice {
+                session,
+                tool_call,
+                questions: choice_questions(&call.input),
+            }
+        } else {
+            Question::Permission {
+                session,
+                tool_call,
+                options: vec![
+                    PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+                    PermissionOption::new(
+                        "allow-always",
+                        "Always allow",
+                        PermissionOptionKind::AllowAlways,
+                    ),
+                    PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+                ],
+                rule: Some(tools::rule(&call.tool_name, &call.input)),
+            }
+        };
+        self.asks.insert(ask.clone(), call);
+        vec![AgentEvent::Asked { ask, question }]
+    }
+
+    /// Whether a prompt was written that Claude Code has not taken.
+    pub fn untaken(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Claude Code's process ended.
+    pub fn exited(&mut self) -> Vec<AgentEvent> {
+        // A process that ended between turns, with nothing written to it,
+        // ended nothing the session waits on.
+        let ended_something = self.in_turn || !self.pending.is_empty();
+        self.pending.clear();
+        self.in_turn = false;
+        self.forget_process();
+        if ended_something {
+            vec![AgentEvent::Exited]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Claude Code's process ended before it took the prompts written to it,
+    /// and a new one is started: the prompts are written again. Nothing
+    /// changes for the session, as no turn ran.
+    pub fn restarted(&mut self) -> Vec<ToClaude> {
+        self.forget_process();
+        self.pending
+            .iter()
+            .map(|(_, message)| ToClaude::Write(message.clone()))
+            .collect()
+    }
+
+    fn forget_process(&mut self) {
+        self.asks.clear();
+        self.streamed.clear();
+        self.thought.clear();
+    }
+
+    fn update(&self, session: SessionId, update: SessionUpdate) -> AgentEvent {
+        AgentEvent::Update { session, update }
+    }
+
+    fn taken(&mut self, id: &str, events: &mut Vec<AgentEvent>) {
+        if let Some(index) = self.pending.iter().position(|(pending, _)| pending.0 == id) {
+            let (id, _) = self.pending.remove(index).expect("found");
+            self.in_turn = true;
+            events.push(AgentEvent::Taken { id });
+        }
+    }
+
+    /// One message Claude Code printed.
+    pub fn message(&mut self, message: &Value) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        match message["type"].as_str() {
+            Some("system") if message["subtype"] == "init" => {
+                let commands: Vec<AvailableCommand> = message["slash_commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|name| AvailableCommand::new(name, ""))
+                    .collect();
+                if !commands.is_empty() {
+                    events.push(self.update(
+                        self.session.clone(),
+                        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                            commands,
+                        )),
+                    ));
+                }
+            }
+            Some("command_lifecycle") if message["state"] == "started" => {
+                if let Some(id) = message["command_uuid"].as_str() {
+                    self.taken(id, &mut events);
+                }
+            }
+            Some("user") => self.user(message, &mut events),
+            Some("stream_event") => self.stream(message, &mut events),
+            Some("assistant") => self.assistant(message, &mut events),
+            Some("result") => self.result(message, &mut events),
+            _ => {}
+        }
+        events
+    }
+
+    fn user(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        if message["isReplay"] == true
+            && let Some(id) = message["uuid"].as_str()
+        {
+            self.taken(id, events);
+            return;
+        }
+        for block in message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let Some(tool) = self.tools.get(id) else {
+                continue;
+            };
+            let failed = block["is_error"] == true;
+            let text = tools::result_text(&block["content"]);
+            let mut fields = ToolCallUpdateFields::new()
+                .status(if failed {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                })
+                .raw_output(block["content"].clone());
+            // An edit's diff already says what it did; its result only says
+            // that it did.
+            let shows_diff = matches!(tool.name.as_str(), "Edit" | "Write" | "MultiEdit");
+            if !text.is_empty() && (failed || !shows_diff) {
+                fields = fields.content(vec![ContentBlock::from(text).into()]);
+            }
+            let session = tool.session.clone();
+            let ended_subagent = tools::is_subagent(&tool.name);
+            events.push(self.update(
+                session.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_string(), fields)),
+            ));
+            if ended_subagent && let Some(child) = self.subagents.get(id) {
+                events.push(self.update(
+                    session,
+                    SessionUpdate::SubagentUpdate(SubagentUpdate::new(child.clone()).state(
+                        StateUpdate::Idle(IdleStateUpdate::new().stop_reason(if failed {
+                            None
+                        } else {
+                            Some(acp_adapter_core::acp::v1::schema::IdleStopReason::EndTurn)
+                        })),
+                    )),
+                ));
+            }
+        }
+    }
+
+    fn stream(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let event = &message["event"];
+        let id = message["api_message_id"]
+            .as_str()
+            .or(event["message"]["id"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let session = self.session_of(message);
+        match event["type"].as_str() {
+            Some("message_start") => {
+                self.streamed.insert(id);
+                self.track_usage(&event["message"]["usage"]);
+            }
+            Some("content_block_delta") => {
+                let delta = &event["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(text) = delta["text"].as_str().filter(|text| !text.is_empty()) {
+                            events.push(self.update(
+                                session,
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    text.to_string().into(),
+                                )),
+                            ));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) =
+                            delta["thinking"].as_str().filter(|text| !text.is_empty())
+                        {
+                            self.thought.insert(id);
+                            events.push(self.update(
+                                session,
+                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                    text.to_string().into(),
+                                )),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => {
+                let usage = &event["usage"];
+                self.track_usage(usage);
+                // Short thinking comes as an empty block and a tally of
+                // tokens: say that the agent thought, and how much.
+                let tokens = usage["output_tokens_details"]["thinking_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if tokens > 0 && !self.thought.contains(&id) {
+                    let mut meta = Meta::new();
+                    meta.insert("acpAdapter".into(), json!({ "thinkingTokens": tokens }));
+                    events.push(
+                        self.update(
+                            session,
+                            SessionUpdate::AgentThoughtChunk(
+                                ContentChunk::new(format!("Thought for {tokens} tokens.").into())
+                                    .meta(meta),
+                            ),
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn track_usage(&mut self, usage: &Value) {
+        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+        let used = count("input_tokens")
+            + count("cache_creation_input_tokens")
+            + count("cache_read_input_tokens")
+            + count("output_tokens");
+        if used > 0 {
+            self.context_used = used;
+        }
+    }
+
+    fn assistant(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let id = message["message"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let streamed = self.streamed.contains(&id);
+        let session = self.session_of(message);
+        for block in message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            match block["type"].as_str() {
+                Some("text") if !streamed => {
+                    if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+                        events.push(self.update(
+                            session.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                text.to_string().into(),
+                            )),
+                        ));
+                    }
+                }
+                Some("thinking") if !streamed => {
+                    if let Some(text) = block["thinking"].as_str().filter(|text| !text.is_empty()) {
+                        events.push(self.update(
+                            session.clone(),
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                text.to_string().into(),
+                            )),
+                        ));
+                    }
+                }
+                Some("tool_use") => self.tool_use(block, &session, events),
+                _ => {}
+            }
+        }
+    }
+
+    fn tool_use(&mut self, block: &Value, session: &SessionId, events: &mut Vec<AgentEvent>) {
+        let Some(id) = block["id"].as_str() else {
+            return;
+        };
+        let name = block["name"].as_str().unwrap_or_default().to_string();
+        let input = &block["input"];
+        if self.tools.contains_key(id) {
+            return;
+        }
+        self.tools.insert(
+            id.to_string(),
+            Tool {
+                name: name.clone(),
+                session: session.clone(),
+            },
+        );
+        if name == tools::TODO_WRITE {
+            events.push(self.update(
+                session.clone(),
+                SessionUpdate::Plan(Plan::new(tools::plan(input))),
+            ));
+        }
+        let described = tools::describe(&name, input, &self.cwd);
+        events.push(
+            self.update(
+                session.clone(),
+                SessionUpdate::ToolCall(
+                    ToolCall::new(id.to_string(), described.title.clone())
+                        .name(name.clone())
+                        .kind(described.kind)
+                        .status(ToolCallStatus::InProgress)
+                        .locations(described.locations)
+                        .content(described.content)
+                        .raw_input(input.clone()),
+                ),
+            ),
+        );
+        if tools::is_subagent(&name) {
+            let child = self.child_id(id);
+            self.subagents.insert(id.to_string(), child.clone());
+            let mut update = SubagentUpdate::new(child)
+                .title(described.title)
+                .cwd(self.cwd.clone())
+                .state(StateUpdate::Running(RunningStateUpdate::new()));
+            if let Some(kind) = input["subagent_type"].as_str() {
+                update = update.description(kind.to_string());
+            }
+            events.push(self.update(session.clone(), SessionUpdate::SubagentUpdate(update)));
+        }
+    }
+
+    fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        self.in_turn = false;
+        if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
+            models
+                .values()
+                .find_map(|model| model["contextWindow"].as_u64())
+        }) {
+            self.context_size = Some(size);
+        }
+        if let Some(size) = self.context_size {
+            let mut usage = UsageUpdate::new(self.context_used, size);
+            if let Some(cost) = message["total_cost_usd"].as_f64() {
+                usage = usage.cost(Cost::new(cost, "USD"));
+            }
+            events.push(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)));
+        }
+        self.streamed.clear();
+        self.thought.clear();
+        let subtype = message["subtype"].as_str().unwrap_or_default();
+        if subtype == "success" && message["is_error"] != true {
+            let stop = match message["stop_reason"].as_str() {
+                Some("max_tokens") => StopReason::MaxTokens,
+                Some("refusal") => StopReason::Refusal,
+                _ => StopReason::EndTurn,
+            };
+            events.push(AgentEvent::TurnEnded { stop });
+        } else if subtype == "error_max_turns" {
+            events.push(AgentEvent::TurnEnded {
+                stop: StopReason::MaxTurnRequests,
+            });
+        } else {
+            let error = message["errors"]
+                .as_array()
+                .and_then(|errors| errors.first())
+                .and_then(Value::as_str)
+                .or(message["result"].as_str())
+                .filter(|error| !error.is_empty())
+                .unwrap_or(if subtype.is_empty() {
+                    "the turn failed"
+                } else {
+                    subtype
+                })
+                .to_string();
+            events.push(AgentEvent::TurnFailed { error });
+        }
+    }
+}
+
+/// A prompt's content as Claude Code's user message content.
+fn user_content(prompt: &[ContentBlock]) -> Vec<Value> {
+    prompt
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(json!({ "type": "text", "text": text.text })),
+            ContentBlock::Image(image) => Some(json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
+            })),
+            ContentBlock::ResourceLink(link) => {
+                Some(json!({ "type": "text", "text": format!("@{}", link.uri) }))
+            }
+            ContentBlock::Resource(resource) => match &resource.resource {
+                EmbeddedResourceResource::TextResourceContents(contents) => Some(json!({
+                    "type": "text",
+                    "text": format!(
+                        "<context ref=\"{}\">\n{}\n</context>",
+                        contents.uri, contents.text
+                    ),
+                })),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The questions of an AskUserQuestion call.
+fn choice_questions(input: &Value) -> Vec<ChoiceQuestion> {
+    input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|question| ChoiceQuestion {
+            question: question["question"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            header: question["header"].as_str().map(str::to_string),
+            options: question["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|option| ChoiceOption {
+                    label: option["label"].as_str().unwrap_or_default().to_string(),
+                    description: option["description"].as_str().map(str::to_string),
+                })
+                .collect(),
+            multiple: question["multiSelect"] == true,
+        })
+        .collect()
+}
+
+/// The permission prompt tool's result for `answer`.
+fn reply(call: &PermissionCall, answer: &Answer) -> Value {
+    match answer {
+        Answer::Selected { option } if option.starts_with("allow") => {
+            json!({ "behavior": "allow", "updatedInput": call.input })
+        }
+        Answer::Chosen { answers } => {
+            let mut input = call.input.clone();
+            let mut chosen = serde_json::Map::new();
+            for (question, labels) in choice_questions(&call.input).iter().zip(answers) {
+                chosen.insert(question.question.clone(), json!(labels.join(", ")));
+            }
+            input["answers"] = Value::Object(chosen);
+            json!({ "behavior": "allow", "updatedInput": input })
+        }
+        Answer::Cancelled => {
+            json!({ "behavior": "deny", "message": "The user dismissed the request." })
+        }
+        Answer::Selected { .. } => {
+            json!({ "behavior": "deny", "message": "The user rejected this tool call." })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

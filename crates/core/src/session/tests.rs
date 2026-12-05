@@ -88,7 +88,10 @@ fn a_prompt_on_an_idle_session_goes_to_the_agent_at_once() {
     let effects = session.prompt(RequestId(1), submit("hi"));
     assert_eq!(sent(&effects).len(), 1);
     assert_eq!(sent(&effects)[0].1, "hi");
-    assert!(responses(&effects).is_empty(), "answered when its turn ends");
+    assert!(
+        responses(&effects).is_empty(),
+        "answered when its turn ends"
+    );
 }
 
 #[test]
@@ -111,7 +114,10 @@ fn a_prompt_sent_while_a_turn_runs_is_held_until_the_turn_ends() {
     let mut session = session();
     session.prompt(RequestId(1), submit("first"));
     let held = session.prompt(RequestId(2), submit("second"));
-    assert!(sent(&held).is_empty(), "the agent gets one prompt at a time");
+    assert!(
+        sent(&held).is_empty(),
+        "the agent gets one prompt at a time"
+    );
     assert!(held.contains(&Effect::QueueChanged));
     assert_eq!(session.held().len(), 1);
 
@@ -130,7 +136,11 @@ fn held_prompts_go_to_the_agent_in_the_order_they_came() {
     session.prompt(RequestId(1), submit("first"));
     session.prompt(RequestId(2), submit("second"));
     session.prompt(RequestId(3), submit("third"));
-    let texts: Vec<String> = session.held().into_iter().map(|held| held_text(&held)).collect();
+    let texts: Vec<String> = session
+        .held()
+        .into_iter()
+        .map(|held| held_text(&held))
+        .collect();
     assert_eq!(texts, ["second", "third"]);
     assert_eq!(sent(&session.agent(ended()))[0].1, "second");
     assert_eq!(sent(&session.agent(ended()))[0].1, "third");
@@ -301,15 +311,21 @@ fn a_withdrawn_prompt_leaves_its_key_unused() {
 fn the_same_key_names_the_same_prompt_id_so_a_history_recognises_it() {
     let mut one = session();
     let mut other = session();
-    let a = sent(&one.prompt(RequestId(1), keyed("x", "k")))[0].0.clone();
-    let b = sent(&other.prompt(RequestId(1), keyed("x", "k")))[0].0.clone();
+    let a = sent(&one.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
+    let b = sent(&other.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
     assert_eq!(a, b);
 }
 
 #[test]
 fn a_keyed_prompt_whose_id_the_history_holds_is_not_run_again() {
     let mut first = session();
-    let id = sent(&first.prompt(RequestId(1), keyed("x", "k")))[0].0.clone();
+    let id = sent(&first.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
     let mut reloaded = session();
     reloaded.remember([id]);
     let again = reloaded.prompt(RequestId(2), keyed("x", "k"));
@@ -380,7 +396,11 @@ fn cancel_closes_every_open_question() {
         ask: AskId("a1".into()),
         answer: Answer::Cancelled
     }));
-    assert!(session.answered(AskId("a1".into()), Answer::Cancelled).is_empty());
+    assert!(
+        session
+            .answered(AskId("a1".into()), Answer::Cancelled)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -427,10 +447,15 @@ fn an_agent_that_exits_mid_turn_fails_the_turn_and_takes_the_next_prompt() {
         question: permission(None),
     });
     let effects = session.agent(AgentEvent::Exited);
-    assert!(matches!(&responses(&effects)[..], [(1, Outcome::Failed(_))]));
+    assert!(matches!(
+        &responses(&effects)[..],
+        [(1, Outcome::Failed(_))]
+    ));
     assert_eq!(sent(&effects)[0].1, "second");
     assert!(
-        session.answered(AskId("a1".into()), Answer::Cancelled).is_empty(),
+        session
+            .answered(AskId("a1".into()), Answer::Cancelled)
+            .is_empty(),
         "the question went with the process"
     );
 }
@@ -459,7 +484,9 @@ fn a_keyed_prompt_that_failed_before_the_agent_took_it_may_be_resent() {
 #[test]
 fn a_keyed_prompt_the_agent_took_is_not_run_again_even_if_its_turn_failed() {
     let mut session = session();
-    let id = sent(&session.prompt(RequestId(1), keyed("x", "k")))[0].0.clone();
+    let id = sent(&session.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
     session.agent(AgentEvent::Taken { id });
     session.agent(AgentEvent::Exited);
     let again = session.prompt(RequestId(2), keyed("x", "k"));

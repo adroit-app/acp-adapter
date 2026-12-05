@@ -1,0 +1,102 @@
+//! Recorded Claude Code output replayed through the translation, compared
+//! with what the client is to be told. The `.expected.jsonl` files are the
+//! golden record: run with `UPDATE_GOLDEN=1` to rewrite them, then review the
+//! difference.
+
+use std::path::{Path, PathBuf};
+
+use acp_adapter_claude::transcript;
+use acp_adapter_claude::translate::Claude;
+use acp_adapter_core::acp::v1::schema::{ContentBlock, SessionId};
+use acp_adapter_core::{AgentCommand, AgentEvent, PromptId};
+use serde_json::{Value, json};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// An event as a line of the golden record.
+fn record(event: &AgentEvent) -> Value {
+    match event {
+        AgentEvent::Taken { id } => json!({ "taken": id.0 }),
+        AgentEvent::Update { session, update } => {
+            json!({ "session": session.0, "update": update })
+        }
+        AgentEvent::TurnEnded { stop } => json!({ "turnEnded": stop }),
+        AgentEvent::TurnFailed { error } => json!({ "turnFailed": error }),
+        AgentEvent::Asked { ask, .. } => json!({ "asked": ask.0 }),
+        AgentEvent::Exited => json!({ "exited": true }),
+    }
+}
+
+fn compare(name: &str, records: Vec<Value>) {
+    let actual: String = records.iter().map(|record| format!("{record}\n")).collect();
+    let path = fixture(&format!("{name}.expected.jsonl"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("{} is missing; run with UPDATE_GOLDEN=1", path.display()));
+    pretty_assertions::assert_eq!(expected, actual, "{name} differs from its golden record");
+}
+
+/// Sends the prompt `p1`, then feeds the recorded output of `name`.
+fn replay(name: &str) -> Vec<Value> {
+    let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
+    claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
+    });
+    let output = std::fs::read_to_string(fixture(&format!("{name}.jsonl"))).unwrap();
+    output
+        .lines()
+        .flat_map(|line| claude.message(&serde_json::from_str(line).unwrap()))
+        .map(|event| record(&event))
+        .collect()
+}
+
+#[test]
+fn a_turn_with_thinking_a_plan_a_failed_command_and_an_edit() {
+    compare("turn", replay("turn"));
+}
+
+#[test]
+fn a_subagent_s_work_goes_to_its_child_session_and_an_overloaded_turn_fails() {
+    compare("subagent", replay("subagent"));
+}
+
+#[test]
+fn a_transcript_replays_the_conversation_the_user_had() {
+    let jsonl = std::fs::read_to_string(fixture("transcript.jsonl")).unwrap();
+    let history = transcript::read(&SessionId::new("s1"), Path::new("/work"), &jsonl);
+    let mut records: Vec<Value> = history
+        .updates
+        .iter()
+        .map(|(session, update)| json!({ "session": session.0, "update": update }))
+        .collect();
+    records.push(
+        json!({ "prompts": history.prompts.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),
+    );
+    compare("transcript", records);
+}
+
+#[test]
+fn every_turn_started_in_a_recording_ends_once() {
+    for name in ["turn", "subagent"] {
+        let ends = replay(name)
+            .iter()
+            .filter(|record| {
+                record.get("turnEnded").is_some() || record.get("turnFailed").is_some()
+            })
+            .count();
+        assert_eq!(ends, 1, "{name}");
+        let taken = replay(name)
+            .iter()
+            .filter(|record| record.get("taken").is_some())
+            .count();
+        assert_eq!(taken, 1, "{name}: the prompt is taken once");
+    }
+}
