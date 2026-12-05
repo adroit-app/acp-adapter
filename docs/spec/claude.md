@@ -49,6 +49,11 @@ A question Claude Code asks with options reaches a client that advertises
 form elicitation as an `elicitation/create` form, one field per question.
 Other clients get its first question as a permission request with one
 option per answer.
+Either way the question's tool call is titled by its first question and
+keeps every question in its `rawInput`; once answered, its `rawOutput` is
+`{ "answers": [{ "question", "chosen": [labels], "text"? }] }`, with
+`text` holding an answer the user wrote instead of choosing, and its
+content says each question and its answer on a line.
 
 A cancelled turn answers every question still open, so Claude Code never
 waits on one.

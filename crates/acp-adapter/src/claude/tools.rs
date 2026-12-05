@@ -181,7 +181,7 @@ pub fn describe(name: &str, input: &Value, cwd: &Path) -> Described {
             Vec::new(),
         ),
         ASK_USER_QUESTION => (
-            "Ask the user".to_string(),
+            text(&input["questions"][0], "question").unwrap_or_else(|| "Ask the user".to_string()),
             ToolKind::Think,
             Vec::new(),
             Vec::new(),

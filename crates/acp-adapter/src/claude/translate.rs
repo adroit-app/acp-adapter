@@ -91,6 +91,9 @@ pub struct Claude {
     /// What Claude Code told its terminal user when the turn could not
     /// start for lack of a sign-in.
     sign_in: Option<String>,
+    /// The answers given to questions Claude Code asked, by the tool use
+    /// that asked them, until its result comes.
+    answers: HashMap<String, Value>,
 }
 
 impl Claude {
@@ -108,6 +111,7 @@ impl Claude {
             context_size: None,
             in_turn: false,
             sign_in: None,
+            answers: HashMap::new(),
         }
     }
 
@@ -143,6 +147,12 @@ impl Claude {
                 let Some(call) = self.asks.remove(&ask) else {
                     return Vec::new();
                 };
+                if let (Answer::Chosen { answers }, Some(tool)) = (&answer, &call.tool_use_id)
+                    && call.tool_name == tools::ASK_USER_QUESTION
+                {
+                    self.answers
+                        .insert(tool.clone(), answered(&call.input, answers));
+                }
                 vec![ToClaude::Reply {
                     reply: reply(&call, &answer),
                     ask,
@@ -338,7 +348,13 @@ impl Claude {
             // An edit's diff already says what it did; its result only says
             // that it did.
             let shows_diff = matches!(tool.name.as_str(), "Edit" | "Write" | "MultiEdit");
-            if !text.is_empty() && (failed || !shows_diff) {
+            if let Some(answers) = self.answers.remove(id) {
+                // The question and its answer, rather than Claude Code's
+                // wording of them.
+                fields = fields
+                    .raw_output(answers.clone())
+                    .content(vec![ContentBlock::from(answer_lines(&answers)).into()]);
+            } else if !text.is_empty() && (failed || !shows_diff) {
                 fields = fields.content(vec![ContentBlock::from(text).into()]);
             }
             let session = tool.session.clone();
@@ -646,6 +662,61 @@ fn mention(path: &str) -> String {
     } else {
         format!("@{path}")
     }
+}
+
+/// The answers to an AskUserQuestion call: for each question, the options
+/// chosen and, when the user wrote an answer of their own, its text.
+fn answered(input: &Value, answers: &[Vec<String>]) -> Value {
+    let answers: Vec<Value> = choice_questions(input)
+        .iter()
+        .zip(answers)
+        .map(|(question, given)| {
+            let (chosen, written): (Vec<&String>, Vec<&String>) = given.iter().partition(|label| {
+                question
+                    .options
+                    .iter()
+                    .any(|option| &&option.label == label)
+            });
+            let mut answer = json!({ "question": question.question, "chosen": chosen });
+            if !written.is_empty() {
+                answer["text"] = json!(
+                    written
+                        .iter()
+                        .map(|text| text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            answer
+        })
+        .collect();
+    json!({ "answers": answers })
+}
+
+/// The answers as lines of `question → answer`.
+fn answer_lines(answers: &Value) -> String {
+    answers["answers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|answer| {
+            let mut given: Vec<String> = answer["chosen"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label.as_str().map(str::to_string))
+                .collect();
+            if let Some(text) = answer["text"].as_str() {
+                given.push(text.to_string());
+            }
+            format!(
+                "{} → {}",
+                answer["question"].as_str().unwrap_or_default(),
+                given.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The questions of an AskUserQuestion call.

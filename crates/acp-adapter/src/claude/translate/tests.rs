@@ -700,3 +700,76 @@ fn an_embedded_file_goes_as_its_text_under_its_path() {
         json!({ "type": "text", "text": "<context ref=\"/work/src/main.rs\">\nfn main() {}\n</context>" })
     );
 }
+
+#[test]
+fn a_question_s_tool_call_is_titled_by_the_question() {
+    let mut claude = claude();
+    let events = claude.message(
+        &json!({ "type": "assistant", "message": { "id": "m1", "content": [
+        { "type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": { "questions": [
+            { "question": "Which database?", "header": "Database", "multiSelect": false,
+              "options": [{ "label": "Postgres" }, { "label": "Redis" }] },
+        ] } },
+    ] } }),
+    );
+    let [(_, SessionUpdate::ToolCall(call))] = &updates(&events)[..] else {
+        panic!("a tool call: {events:?}")
+    };
+    assert_eq!(call.title, "Which database?");
+    assert_eq!(
+        call.raw_input.as_ref().unwrap()["questions"][0]["question"],
+        "Which database?"
+    );
+}
+
+#[test]
+fn the_answer_to_a_question_is_its_result_in_a_structured_form() {
+    let mut claude = claude();
+    let input = json!({ "questions": [
+        { "question": "Which database?", "multiSelect": false,
+          "options": [{ "label": "Postgres" }, { "label": "Redis" }] },
+        { "question": "Anything else?", "multiSelect": false, "options": [{ "label": "No" }] },
+    ] });
+    claude.message(
+        &json!({ "type": "assistant", "message": { "id": "m1", "content": [
+        { "type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": input },
+    ] } }),
+    );
+    claude.asked(
+        AskId("a".into()),
+        PermissionCall {
+            tool_name: "AskUserQuestion".into(),
+            input,
+            tool_use_id: Some("t1".into()),
+        },
+    );
+    claude.command(AgentCommand::Answer {
+        ask: AskId("a".into()),
+        answer: Answer::Chosen {
+            answers: vec![vec!["Redis".into()], vec!["Use SQLite for tests".into()]],
+        },
+    });
+    let finished = claude.message(&json!({ "type": "user", "message": { "content": [
+        { "type": "tool_result", "tool_use_id": "t1",
+          "content": "User has answered your questions: \"Which database?\"=\"Redis\"" },
+    ] } }));
+    let [(_, SessionUpdate::ToolCallUpdate(update))] = &updates(&finished)[..] else {
+        panic!("an update: {finished:?}")
+    };
+    assert_eq!(
+        update.fields.raw_output,
+        Some(json!({ "answers": [
+            { "question": "Which database?", "chosen": ["Redis"] },
+            { "question": "Anything else?", "chosen": [], "text": "Use SQLite for tests" },
+        ] }))
+    );
+    assert_eq!(
+        update.fields.content,
+        Some(vec![
+            ContentBlock::from(
+                "Which database? → Redis\nAnything else? → Use SQLite for tests".to_string()
+            )
+            .into()
+        ])
+    );
+}
