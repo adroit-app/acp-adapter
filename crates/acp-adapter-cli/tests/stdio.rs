@@ -122,3 +122,59 @@ async fn acp_adapter_claude_serves_a_v2_client_v2() {
         .expect("timed out")
         .expect("the connection failed");
 }
+
+/// A client that goes away while the adapter still has things to tell it is
+/// an ordinary end of the connection, not a failure of the program.
+#[test]
+fn a_client_that_goes_away_mid_turn_ends_the_program_without_an_error() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    for _ in 0..10 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
+            .args(["claude", "--claude"])
+            .arg(library_fixture("claude/fake-claude"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let cwd = std::env::temp_dir();
+        // The response to request `id`, skipping notifications.
+        let mut answer = |id: u64| loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "the adapter ended early"
+            );
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                break message;
+            }
+        };
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":2,"info":{{"name":"test","version":"0"}},"capabilities":{{}}}}}}"#).unwrap();
+        answer(0);
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{}}}}}"#,
+            serde_json::Value::from(cwd.display().to_string())
+        )
+        .unwrap();
+        let created = answer(1);
+        let session = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_string();
+        // Gone: nothing the adapter writes from here on is read.
+        drop(stdout);
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{}","prompt":[{{"type":"text","text":"hi"}}]}}}}"#, session).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

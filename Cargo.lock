@@ -25,6 +25,7 @@ dependencies = [
  "acp-adapter",
  "agent-client-protocol",
  "clap",
+ "serde_json",
  "tokio",
  "tracing-subscriber",
 ]

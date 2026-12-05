@@ -86,7 +86,7 @@ async fn main() -> ExitCode {
             let agent = acp_adapter::wrap::wrap(program, args.iter().cloned());
             ConnectTo::<Client>::connect_to(agent, Stdio::new())
                 .await
-                .map_err(|error| error.to_string())
+                .map_or_else(ended, Ok)
         }
         (false, Some(Agent::PermissionTool { address })) => {
             claude::permission::serve(&address, tokio::io::stdin(), tokio::io::stdout())
@@ -115,7 +115,7 @@ async fn main() -> ExitCode {
                 claude::adapter(config)
                     .connect_to(Stdio::new())
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_or_else(ended, Ok)
             }
             Err(error) => Err(format!("could not find this program: {error}")),
         },
@@ -129,6 +129,24 @@ async fn main() -> ExitCode {
             eprintln!("acp-adapter: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What a connection error comes to: none when the client went away, as a
+/// client may close its end while the adapter still writes the last updates
+/// of a turn; the error otherwise.
+fn ended(error: acp_adapter::acp::Error) -> Result<(), String> {
+    // The SDK keeps only the text of the IO error, so it is matched by the
+    // operating system's own wording of a closed pipe.
+    let closed: &[i32] = if cfg!(windows) { &[109, 232] } else { &[32] };
+    let text = error.to_string();
+    if closed
+        .iter()
+        .any(|code| text.contains(&std::io::Error::from_raw_os_error(*code).to_string()))
+    {
+        Ok(())
+    } else {
+        Err(text)
     }
 }
 
