@@ -52,6 +52,16 @@ The library states the same through `acp_adapter::acp_revision()`.
 The extensions in [acp-extensions.md](acp-extensions.md) that v2 has no
 equivalent for are served on v2 too.
 
+## Titles
+
+On either version, a session is titled as soon as its first prompt is taken,
+by the first line of the prompt, and the title is told in a
+`session_info_update` whenever it changes. A title the agent gives the
+conversation replaces it. `session/set_title` sets the title for an agent
+that keeps titles, and is advertised as `sessionCapabilities.title` for
+one; from then on the user's title wins over the agent's, and the agent keeps
+it for `session/load`, `session/resume` and `session/list`.
+
 ## Not served on v2
 
 `session/delete`, `session/set_config_option`, `auth/login` and the

@@ -68,6 +68,9 @@ pub enum AgentEvent {
     /// The agent's process ended. Its turn, if one ran, is over, and the
     /// questions it asked are gone.
     Exited,
+    /// The agent's title for the session: one it generated, or, with
+    /// `by_user`, one the user set, which no generated title replaces.
+    Titled { title: String, by_user: bool },
 }
 
 /// A question the agent waits on.

@@ -113,6 +113,7 @@ impl Backend for ClaudeBackend {
             auth_methods: self.config.login_methods.clone(),
             logout: true,
             list_sessions: false,
+            set_title: false,
         }
     }
 

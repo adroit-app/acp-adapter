@@ -40,7 +40,17 @@ impl Backend for Scripted {
             auth_methods: Vec::new(),
             logout: false,
             list_sessions: true,
+            set_title: true,
         }
+    }
+
+    fn set_title(
+        &self,
+        _session: acp_adapter::acp::v1::schema::SessionId,
+        _cwd: Option<std::path::PathBuf>,
+        title: String,
+    ) -> BoxFuture<'static, Result<String, acp_adapter::acp::Error>> {
+        Box::pin(async move { Ok(title) })
     }
 
     fn list_sessions(
@@ -370,4 +380,77 @@ async fn a_v2_client_lists_the_agent_s_sessions_after_the_ones_open_on_the_conne
         Ok(())
     })
     .await;
+}
+
+/// The titles a client was told, in order.
+fn titles(seen: &[Value]) -> Vec<String> {
+    seen.iter()
+        .filter(|update| update["sessionUpdate"] == "session_info_update")
+        .filter_map(|update| update["title"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_session_is_titled_by_its_first_prompt() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "Fix the test\nplease"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(titles(&seen), ["Fix the test"]);
+}
+
+#[cfg(feature = "session-title")]
+#[tokio::test]
+async fn a_title_the_client_sets_is_kept_trimmed_and_told() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        let capabilities = serde_json::to_value(&init.capabilities).unwrap();
+        assert!(
+            capabilities["session"]["title"].is_object(),
+            "{capabilities}"
+        );
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let set = cx
+            .send_request(v2::SetSessionTitleRequest::new(
+                session.session_id.clone(),
+                "  Release prep ",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(set.title, "Release prep");
+        let empty = cx
+            .send_request(v2::SetSessionTitleRequest::new(
+                session.session_id.clone(),
+                "   ",
+            ))
+            .block_task()
+            .await
+            .expect_err("an empty title is refused");
+        assert_eq!(empty.code, acp_adapter::acp::Error::invalid_params().code);
+        cx.send_request(prompt(&session.session_id, "hello"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(titles(&seen), ["Release prep"], "the user's title stands");
 }

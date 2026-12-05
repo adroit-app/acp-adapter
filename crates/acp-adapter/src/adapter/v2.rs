@@ -59,6 +59,14 @@ enum Inbox {
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
     Agent(v1::SessionId, AgentEvent),
     Answered(v1::SessionId, AskId, Answer),
+    #[cfg(feature = "session-title")]
+    SetTitle(
+        v2::SetSessionTitleRequest,
+        Responder<v2::SetSessionTitleResponse>,
+    ),
+    /// The user's title was kept; the session takes it.
+    #[cfg(feature = "session-title")]
+    Retitled(v1::SessionId, String),
 }
 
 fn deliver(inbox: &mpsc::UnboundedSender<Inbox>, message: Inbox) -> crate::acp::Result<()> {
@@ -156,6 +164,11 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 },
                 agent_client_protocol::on_receive_notification!(),
             );
+        #[cfg(feature = "session-title")]
+        let builder = builder.on_receive_request(
+            forward!(v2::SetSessionTitleRequest, Inbox::SetTitle),
+            agent_client_protocol::on_receive_request!(),
+        );
         builder
             .connect_with(client, async move |cx| {
                 let mut state = State {
@@ -299,6 +312,40 @@ impl<B: Backend> State<B> {
                 self.with_session(&session, |live| live.answered(ask, answer));
                 Ok(())
             }
+            #[cfg(feature = "session-title")]
+            Inbox::SetTitle(request, responder) => {
+                let id = session_id(&request.session_id);
+                let cwd = self.sessions.get(&id).map(|live| live.cwd.clone());
+                match crate::adapter::server::keep_title(
+                    self.backend.as_ref(),
+                    id.clone(),
+                    cwd,
+                    &request.title,
+                ) {
+                    Ok(keeping) => {
+                        let inbox = self.inbox.clone();
+                        tokio::spawn(async move {
+                            match keeping.await {
+                                Ok(title) => {
+                                    let _ = responder
+                                        .respond(v2::SetSessionTitleResponse::new(title.clone()));
+                                    let _ = inbox.send(Inbox::Retitled(id, title));
+                                }
+                                Err(error) => {
+                                    let _ = responder.respond_with_error(error);
+                                }
+                            }
+                        });
+                        Ok(())
+                    }
+                    Err(error) => responder.respond_with_error(error),
+                }
+            }
+            #[cfg(feature = "session-title")]
+            Inbox::Retitled(session, title) => {
+                self.with_session(&session, |live| live.retitle(title));
+                Ok(())
+            }
         };
         if let Err(error) = result {
             tracing::warn!(%error, "could not answer the client");
@@ -320,6 +367,7 @@ impl<B: Backend> State<B> {
             .as_ref()
             .is_some_and(|auth| auth.terminal.is_some());
         let info = self.backend.info();
+        let titles = info.set_title;
         let mut implementation = v2::Implementation::new(info.name, info.version);
         if let Some(title) = info.title {
             implementation = implementation.title(title);
@@ -348,8 +396,7 @@ impl<B: Backend> State<B> {
         responder.respond(
             v2::InitializeResponse::new(request.protocol_version, implementation)
                 .capabilities(
-                    v2::AgentCapabilities::new()
-                        .session(v2::SessionCapabilities::new().prompt(prompt)),
+                    v2::AgentCapabilities::new().session(session_capabilities(titles, prompt)),
                 )
                 .auth_methods(auth_methods)
                 .meta(revision_meta()),
@@ -649,6 +696,16 @@ impl<B: Backend> State<B> {
             }
         }
     }
+}
+
+/// The session capabilities a v2 client is told.
+fn session_capabilities(titles: bool, prompt: v2::PromptCapabilities) -> v2::SessionCapabilities {
+    let capabilities = v2::SessionCapabilities::new().prompt(prompt);
+    #[cfg(feature = "session-title")]
+    let capabilities = capabilities.title(titles.then(v2::SessionTitleCapabilities::new));
+    #[cfg(not(feature = "session-title"))]
+    let _ = titles;
+    capabilities
 }
 
 fn idle() -> Activity {

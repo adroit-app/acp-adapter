@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PermissionOptionKind, SessionId, SessionUpdate, StopReason,
+    ContentBlock, PermissionOptionKind, SessionId, SessionInfoUpdate, SessionUpdate, StopReason,
 };
 
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
@@ -174,6 +174,8 @@ pub struct Session {
     /// How often each key's prompt failed for a sign-in, so that its resend
     /// goes under an id the agent has not seen.
     retries: HashMap<String, u32>,
+    /// The session's title, and whether the user set it.
+    title: Option<(String, bool)>,
 }
 
 impl Session {
@@ -190,11 +192,43 @@ impl Session {
             always: HashSet::new(),
             paused: false,
             retries: HashMap::new(),
+            title: None,
         }
     }
 
     pub fn id(&self) -> &SessionId {
         &self.id
+    }
+
+    /// The session's title, once it has one.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_ref().map(|(title, _)| title.as_str())
+    }
+
+    /// The user set the session's title; it wins over the agent's from now
+    /// on.
+    pub fn retitle(&mut self, title: String) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.titled(title, true, &mut effects);
+        effects
+    }
+
+    /// Takes `title` unless the user's title stands, and tells it if it
+    /// changed.
+    fn titled(&mut self, title: String, by_user: bool, effects: &mut Vec<Effect>) {
+        let user_set = self.title.as_ref().is_some_and(|(_, user)| *user);
+        if user_set && !by_user {
+            return;
+        }
+        if self.title() == Some(title.as_str()) {
+            self.title = Some((title, by_user || user_set));
+            return;
+        }
+        self.title = Some((title.clone(), by_user));
+        effects.push(Effect::Update {
+            session: self.id.clone(),
+            update: SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title)),
+        });
     }
 
     /// Whether a turn is in flight.
@@ -441,6 +475,15 @@ impl Session {
         match event {
             AgentEvent::Taken { id } => {
                 let v2 = self.v2();
+                if self.title.is_none()
+                    && let Some(title) = self
+                        .turn
+                        .as_ref()
+                        .filter(|turn| turn.prompt.id == id)
+                        .and_then(|turn| prompt_title(&turn.prompt.prompt))
+                {
+                    self.titled(title, false, &mut effects);
+                }
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.prompt.id == id) {
                     turn.taken = true;
                     if v2 {
@@ -490,6 +533,7 @@ impl Session {
                 }
             }
             AgentEvent::Asked { ask, question } => self.asked(ask, question, &mut effects),
+            AgentEvent::Titled { title, by_user } => self.titled(title, by_user, &mut effects),
             AgentEvent::Exited => {
                 // The questions went with the process.
                 self.asks.clear();
@@ -650,6 +694,27 @@ impl Session {
             effects.push(Effect::QueueChanged);
         }
     }
+}
+
+/// The longest title a prompt gives a session, in characters.
+const TITLE_LIMIT: usize = 60;
+
+/// A title from a prompt: the first line of its text, trimmed and cut to
+/// [`TITLE_LIMIT`].
+fn prompt_title(prompt: &[ContentBlock]) -> Option<String> {
+    let line = prompt.iter().find_map(|block| match block {
+        ContentBlock::Text(text) => text
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty()),
+        _ => None,
+    })?;
+    if line.chars().count() <= TITLE_LIMIT {
+        return Some(line.to_string());
+    }
+    let cut: String = line.chars().take(TITLE_LIMIT - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
 }
 
 #[cfg(test)]

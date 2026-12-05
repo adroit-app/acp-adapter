@@ -11,7 +11,7 @@ name = "acp-adapter"
 path = "src/main.rs"
 
 [dependencies]
-acp-adapter = { workspace = true, features = ["v2"] }
+acp-adapter = { workspace = true, features = ["v2", "session-title"] }
 agent-client-protocol = { workspace = true, features = ["stdio"] }
 clap.workspace = true
 tokio = { workspace = true, features = ["io-std", "macros", "process", "rt-multi-thread"] }

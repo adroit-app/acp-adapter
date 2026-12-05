@@ -48,6 +48,7 @@ impl Backend for Scripted {
             ],
             logout: true,
             list_sessions: true,
+            set_title: false,
         }
     }
 

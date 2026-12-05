@@ -828,3 +828,86 @@ fn v1_tells_no_foreground_state() {
     let effects = session.prompt(RequestId(1), submit("hi"));
     assert!(states(&effects).is_empty());
 }
+
+/// The titles the effects tell the client.
+fn titles(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Update {
+                update: SessionUpdate::SessionInfoUpdate(info),
+                ..
+            } => match &info.title {
+                agent_client_protocol::schema::MaybeUndefined::Value(title) => Some(title.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn taken(session: &mut Session, prompt: &str) -> Vec<Effect> {
+    let effects = session.prompt(RequestId(0), submit(prompt));
+    let (id, _) = sent(&effects).remove(0);
+    let mut effects = session.agent(AgentEvent::Taken { id });
+    effects.extend(session.agent(AgentEvent::TurnEnded {
+        stop: StopReason::EndTurn,
+    }));
+    effects
+}
+
+#[test]
+fn the_first_prompt_taken_titles_the_session_by_its_first_line() {
+    let mut session = session();
+    let effects = taken(&mut session, "\n  Fix the failing test  \nIt fails on CI.");
+    assert_eq!(titles(&effects), ["Fix the failing test"]);
+    assert!(titles(&taken(&mut session, "And the other one")).is_empty());
+}
+
+#[test]
+fn a_long_first_line_is_cut_to_a_title() {
+    let mut session = session();
+    let line = "word ".repeat(30);
+    let title = titles(&taken(&mut session, &line)).remove(0);
+    assert!(title.chars().count() <= 60, "{title}");
+    assert!(title.ends_with('…'), "{title}");
+}
+
+#[test]
+fn the_agent_s_title_replaces_the_prompt_s_but_not_one_the_user_set() {
+    let mut session = session();
+    taken(&mut session, "Fix the test");
+    let agent = session.agent(AgentEvent::Titled {
+        title: "Off-by-one in last".into(),
+        by_user: false,
+    });
+    assert_eq!(titles(&agent), ["Off-by-one in last"]);
+    assert_eq!(
+        titles(&session.retitle("Release prep".into())),
+        ["Release prep"]
+    );
+    let ignored = session.agent(AgentEvent::Titled {
+        title: "Something else".into(),
+        by_user: false,
+    });
+    assert!(titles(&ignored).is_empty());
+    assert_eq!(session.title(), Some("Release prep"));
+}
+
+#[test]
+fn a_session_titled_already_keeps_its_title_when_a_prompt_is_taken() {
+    let mut session = session();
+    session.agent(AgentEvent::Titled {
+        title: "Stored title".into(),
+        by_user: true,
+    });
+    assert!(titles(&taken(&mut session, "hello")).is_empty());
+    let same = session.agent(AgentEvent::Titled {
+        title: "Stored title".into(),
+        by_user: true,
+    });
+    assert!(
+        titles(&same).is_empty(),
+        "an unchanged title is not told again"
+    );
+}

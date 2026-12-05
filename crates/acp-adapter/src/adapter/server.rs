@@ -49,6 +49,8 @@ pub struct AgentInfo {
     pub logout: bool,
     /// Whether [`Backend::list_sessions`] lists the agent's sessions.
     pub list_sessions: bool,
+    /// Whether [`Backend::set_title`] keeps a title the user sets.
+    pub set_title: bool,
 }
 
 /// A session the backend is asked to open.
@@ -99,6 +101,19 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Signs the agent out (`logout`), when [`AgentInfo::logout`] says it can.
     fn logout(&self) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
+    /// Keeps `title`, which the user chose, as the session's title where the
+    /// agent keeps titles (`session/set_title`), when [`AgentInfo::set_title`]
+    /// says it can. Gives the title as kept. `cwd` is the session's
+    /// working directory when it is open.
+    fn set_title(
+        &self,
+        _session: SessionId,
+        _cwd: Option<PathBuf>,
+        _title: String,
+    ) -> BoxFuture<'static, Result<String, agent_client_protocol::Error>> {
         Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
     }
 
@@ -284,6 +299,17 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                 },
                 agent_client_protocol::on_receive_request!(),
             );
+        #[cfg(feature = "session-title")]
+        let builder =
+            builder.on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: agent_client_protocol::v1::schema::SetSessionTitleRequest,
+                            responder,
+                            _cx| { deliver(&inbox, Inbox::SetTitle(request, responder)) }
+                },
+                agent_client_protocol::on_receive_request!(),
+            );
         let builder = builder.on_receive_request(
             {
                 let backend = self.backend.clone();
@@ -359,6 +385,14 @@ enum Inbox {
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
     Agent(SessionId, AgentEvent),
     Answered(SessionId, AskId, Answer),
+    #[cfg(feature = "session-title")]
+    SetTitle(
+        agent_client_protocol::v1::schema::SetSessionTitleRequest,
+        Responder<agent_client_protocol::v1::schema::SetSessionTitleResponse>,
+    ),
+    /// The user's title was kept; the session takes it.
+    #[cfg(feature = "session-title")]
+    Retitled(SessionId, String),
 }
 
 struct Live {
@@ -424,6 +458,37 @@ impl<B: Backend> State<B> {
                 self.with_session(&session, |live| live.answered(ask, answer));
                 Ok(())
             }
+            #[cfg(feature = "session-title")]
+            Inbox::SetTitle(request, responder) => {
+                let inbox = self.inbox.clone();
+                let id = request.session_id.clone();
+                match keep_title(self.backend.as_ref(), id.clone(), None, &request.title) {
+                    Ok(keeping) => {
+                        tokio::spawn(async move {
+                            match keeping.await {
+                                Ok(title) => {
+                                    let _ = responder.respond(
+                                        agent_client_protocol::v1::schema::SetSessionTitleResponse::new(
+                                            title.clone(),
+                                        ),
+                                    );
+                                    let _ = inbox.send(Inbox::Retitled(id, title));
+                                }
+                                Err(error) => {
+                                    let _ = responder.respond_with_error(error);
+                                }
+                            }
+                        });
+                        Ok(())
+                    }
+                    Err(error) => responder.respond_with_error(error),
+                }
+            }
+            #[cfg(feature = "session-title")]
+            Inbox::Retitled(session, title) => {
+                self.with_session(&session, |live| live.retitle(title));
+                Ok(())
+            }
         };
         if let Err(error) = result {
             tracing::warn!(%error, "could not answer the client");
@@ -446,6 +511,7 @@ impl<B: Backend> State<B> {
             .is_some_and(|elicitation| elicitation.form.is_some());
         let terminal = capabilities.auth.terminal;
         let info = self.backend.info();
+        let sessions = session_capabilities(&info);
         let mut auth = AgentAuthCapabilities::new();
         if info.logout {
             auth = auth.logout(LogoutCapabilities::new());
@@ -472,10 +538,7 @@ impl<B: Backend> State<B> {
                                 .image(info.image)
                                 .embedded_context(info.embedded_context),
                         )
-                        .session_capabilities(
-                            SessionCapabilities::new()
-                                .list(info.list_sessions.then(SessionListCapabilities::new)),
-                        )
+                        .session_capabilities(sessions)
                         .auth(auth),
                 )
                 .auth_methods(auth_methods)
@@ -678,6 +741,41 @@ impl<B: Backend> State<B> {
             }
         }
     }
+}
+
+/// The session capabilities the agent behind the adapter has.
+fn session_capabilities(info: &AgentInfo) -> SessionCapabilities {
+    let capabilities =
+        SessionCapabilities::new().list(info.list_sessions.then(SessionListCapabilities::new));
+    #[cfg(feature = "session-title")]
+    let capabilities = capabilities.title(
+        info.set_title
+            .then(agent_client_protocol::v1::schema::SessionTitleCapabilities::new),
+    );
+    capabilities
+}
+
+#[cfg(feature = "session-title")]
+/// Starts keeping a title the user set, once it is checked: trimmed, and
+/// not empty.
+pub(crate) fn keep_title<B: Backend + ?Sized>(
+    backend: &B,
+    session: SessionId,
+    cwd: Option<PathBuf>,
+    title: &str,
+) -> Result<
+    BoxFuture<'static, Result<String, agent_client_protocol::Error>>,
+    agent_client_protocol::Error,
+> {
+    if !backend.info().set_title {
+        return Err(agent_client_protocol::Error::method_not_found());
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("a session's title is not empty".to_string()));
+    }
+    Ok(backend.set_title(session, cwd, title.to_string()))
 }
 
 fn no_session(id: &SessionId) -> agent_client_protocol::Error {

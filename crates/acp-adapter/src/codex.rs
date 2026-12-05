@@ -127,6 +127,7 @@ impl Backend for CodexBackend {
             auth_methods: self.config.login_methods.clone(),
             logout: true,
             list_sessions: true,
+            set_title: false,
         }
     }
 
