@@ -627,3 +627,76 @@ fn the_commands_claude_code_describes_are_offered_with_their_descriptions_and_in
     );
     assert_eq!(commands[2]["name"], "pdf-viewer:open");
 }
+
+fn written_text(written: &[ToClaude]) -> Vec<Value> {
+    let ToClaude::Write(message) = &written[0] else {
+        panic!("written")
+    };
+    message["message"]["content"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_linked_file_is_mentioned_the_way_claude_code_mentions_files() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![
+            ContentBlock::from("look at".to_string()),
+            ContentBlock::ResourceLink(crate::acp::v1::schema::ResourceLink::new(
+                "main.rs",
+                "file:///work/src/main.rs",
+            )),
+            ContentBlock::ResourceLink(crate::acp::v1::schema::ResourceLink::new(
+                "notes",
+                "file:///work/my%20notes.md",
+            )),
+        ],
+    });
+    let content = written_text(&written);
+    assert_eq!(
+        content[1],
+        json!({ "type": "text", "text": "@/work/src/main.rs" })
+    );
+    assert_eq!(
+        content[2],
+        json!({ "type": "text", "text": "@\"/work/my notes.md\"" }),
+        "a path with a space is quoted, as Claude Code's own mentions are"
+    );
+}
+
+#[test]
+fn a_link_that_is_not_a_file_is_written_as_a_link() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::ResourceLink(
+            crate::acp::v1::schema::ResourceLink::new("spec", "https://example.com/spec"),
+        )],
+    });
+    assert_eq!(
+        written_text(&written)[0],
+        json!({ "type": "text", "text": "[spec](https://example.com/spec)" })
+    );
+}
+
+#[test]
+fn an_embedded_file_goes_as_its_text_under_its_path() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::Resource(
+            crate::acp::v1::schema::EmbeddedResource::new(
+                EmbeddedResourceResource::TextResourceContents(
+                    crate::acp::v1::schema::TextResourceContents::new(
+                        "fn main() {}",
+                        "file:///work/src/main.rs",
+                    ),
+                ),
+            ),
+        )],
+    });
+    assert_eq!(
+        written_text(&written)[0],
+        json!({ "type": "text", "text": "<context ref=\"/work/src/main.rs\">\nfn main() {}\n</context>" })
+    );
+}

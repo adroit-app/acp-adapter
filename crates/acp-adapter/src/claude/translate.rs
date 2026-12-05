@@ -594,14 +594,19 @@ fn user_content(prompt: &[ContentBlock]) -> Vec<Value> {
                 "source": { "type": "base64", "media_type": image.mime_type, "data": image.data },
             })),
             ContentBlock::ResourceLink(link) => {
-                Some(json!({ "type": "text", "text": format!("@{}", link.uri) }))
+                let text = match file_path(&link.uri) {
+                    Some(path) => mention(&path),
+                    None => format!("[{}]({})", link.name, link.uri),
+                };
+                Some(json!({ "type": "text", "text": text }))
             }
             ContentBlock::Resource(resource) => match &resource.resource {
                 EmbeddedResourceResource::TextResourceContents(contents) => Some(json!({
                     "type": "text",
                     "text": format!(
                         "<context ref=\"{}\">\n{}\n</context>",
-                        contents.uri, contents.text
+                        file_path(&contents.uri).unwrap_or_else(|| contents.uri.clone()),
+                        contents.text
                     ),
                 })),
                 _ => None,
@@ -609,6 +614,38 @@ fn user_content(prompt: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .collect()
+}
+
+/// The path a `file:` URI names, with its escapes undone.
+fn file_path(uri: &str) -> Option<String> {
+    let path = uri.strip_prefix("file://")?;
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(byte) = path
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Claude Code's own mention of a file: `@path`, quoted when the path has
+/// whitespace.
+fn mention(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("@\"{path}\"")
+    } else {
+        format!("@{path}")
+    }
 }
 
 /// The questions of an AskUserQuestion call.

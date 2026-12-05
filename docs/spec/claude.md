@@ -14,6 +14,14 @@ opens the same conversation, and `session/load` with an id of a
 conversation Claude Code has — started by acp-adapter or not — replays it
 and continues it.
 
+## Prompts
+
+A prompt may carry text, images, links to files and embedded files; the
+adapter advertises images and embedded context. A link to a file reaches
+Claude Code as its own `@path` mention, which it reads itself; an embedded
+file reaches it as its text under its path. A link that is not a file
+reaches it as a link.
+
 ## What the client sees
 
 - The agent's text and the thinking it writes out, as they stream. Thinking
