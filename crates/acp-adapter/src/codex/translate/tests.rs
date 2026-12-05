@@ -296,3 +296,65 @@ fn the_client_s_mcp_servers_join_codex_s_own() {
     );
     assert_eq!(config["docs"]["url"], "https://docs.example/mcp");
 }
+
+fn sent_input(prompt: Vec<ContentBlock>) -> Value {
+    let (mut codex, _) = opened(start());
+    let step = codex.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt,
+    });
+    step.send[0]["params"]["input"].clone()
+}
+
+#[test]
+fn a_linked_file_reaches_codex_as_an_at_mention_in_the_text() {
+    use crate::acp::v1::schema::ResourceLink;
+    let input = sent_input(vec![
+        ContentBlock::from("Look at".to_string()),
+        ContentBlock::ResourceLink(ResourceLink::new("a b.rs", "file:///work/a%20b.rs")),
+        ContentBlock::ResourceLink(ResourceLink::new("spec", "https://example.com/spec")),
+    ]);
+    assert_eq!(
+        input,
+        json!([
+            { "type": "text", "text": "Look at", "text_elements": [] },
+            { "type": "text", "text": "@\"/work/a b.rs\"", "text_elements": [] },
+            { "type": "text", "text": "[spec](https://example.com/spec)", "text_elements": [] },
+        ])
+    );
+}
+
+#[test]
+fn an_embedded_file_reaches_codex_as_its_text_under_its_path() {
+    use crate::acp::v1::schema::{
+        EmbeddedResource, EmbeddedResourceResource, TextResourceContents,
+    };
+    let input = sent_input(vec![ContentBlock::Resource(EmbeddedResource::new(
+        EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+            "fn main() {}",
+            "file:///work/main.rs",
+        )),
+    ))]);
+    assert_eq!(
+        input[0]["text"],
+        "<context ref=\"/work/main.rs\">\nfn main() {}\n</context>"
+    );
+}
+
+#[test]
+fn an_image_reaches_codex_as_an_image_and_a_local_one_by_its_path() {
+    use crate::acp::v1::schema::ImageContent;
+    let input = sent_input(vec![
+        ContentBlock::Image(ImageContent::new("aGk=", "image/png")),
+        ContentBlock::Image(
+            ImageContent::new("", "image/png").uri("file:///work/shot.png".to_string()),
+        ),
+    ]);
+    assert_eq!(
+        input,
+        json!([
+            { "type": "image", "url": "data:image/png;base64,aGk=" },
+            { "type": "localImage", "path": "/work/shot.png" },
+        ])
+    );
+}

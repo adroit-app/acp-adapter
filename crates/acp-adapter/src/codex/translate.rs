@@ -19,6 +19,8 @@ use crate::acp::v1::schema::{
 use crate::adapter::{AgentCommand, AgentEvent, PromptId};
 use serde_json::{Value, json};
 
+use crate::acp::v1::schema::EmbeddedResourceResource;
+use crate::claude::translate::{file_path, mention};
 use crate::codex::items;
 
 /// The name acp-adapter gives itself to the app server.
@@ -765,14 +767,42 @@ fn message_chunk(item: &str, text: &str) -> SessionUpdate {
     )
 }
 
-/// A prompt's content as the app server's user input.
-fn input(prompt: &[ContentBlock]) -> Vec<Value> {
+fn text_input(text: &str) -> Value {
+    json!({ "type": "text", "text": text, "text_elements": [] })
+}
+
+/// A prompt's content as the app server's user input. A linked file goes
+/// as an `@path` mention in the text, as Codex's own composer mentions
+/// files: the app server's `mention` input names apps and plugins, not
+/// files, and the model would not see a file passed that way.
+pub(crate) fn input(prompt: &[ContentBlock]) -> Vec<Value> {
     prompt
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text(text) => {
-                Some(json!({ "type": "text", "text": text.text, "text_elements": [] }))
-            }
+            ContentBlock::Text(text) => Some(text_input(&text.text)),
+            ContentBlock::Image(image) => Some(match image.uri.as_deref().and_then(file_path) {
+                Some(path) if image.data.is_empty() => {
+                    json!({ "type": "localImage", "path": path })
+                }
+                _ => json!({
+                    "type": "image",
+                    "url": format!("data:{};base64,{}", image.mime_type, image.data),
+                }),
+            }),
+            ContentBlock::ResourceLink(link) => Some(text_input(&match file_path(&link.uri) {
+                Some(path) => mention(&path),
+                None => format!("[{}]({})", link.name, link.uri),
+            })),
+            ContentBlock::Resource(resource) => match &resource.resource {
+                EmbeddedResourceResource::TextResourceContents(contents) => {
+                    Some(text_input(&format!(
+                        "<context ref=\"{}\">\n{}\n</context>",
+                        file_path(&contents.uri).unwrap_or_else(|| contents.uri.clone()),
+                        contents.text
+                    )))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect()

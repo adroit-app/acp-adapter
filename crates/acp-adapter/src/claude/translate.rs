@@ -720,7 +720,7 @@ fn user_content(prompt: &[ContentBlock]) -> Vec<Value> {
 }
 
 /// The path a `file:` URI names, with its escapes undone.
-fn file_path(uri: &str) -> Option<String> {
+pub(crate) fn file_path(uri: &str) -> Option<String> {
     let path = uri.strip_prefix("file://")?;
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -743,7 +743,7 @@ fn file_path(uri: &str) -> Option<String> {
 
 /// Claude Code's own mention of a file: `@path`, quoted when the path has
 /// whitespace.
-fn mention(path: &str) -> String {
+pub(crate) fn mention(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         format!("@\"{path}\"")
     } else {
