@@ -1,0 +1,84 @@
+# Codex
+
+What an ACP client gets from a Codex session behind acp-adapter.
+
+## Running
+
+acp-adapter runs the user's own `codex` through its app server, signed in
+as the user signed it in, with the user's Codex configuration. Each session
+runs its own app server from the moment it opens until it ends.
+
+It needs Codex 0.163.0 or newer; an older Codex is refused when a session
+opens, with a message saying which release is needed.
+
+A session's id is its Codex thread's id, so `codex resume <id>` opens the
+same conversation, and `session/load` or `session/resume` with the id of a
+thread Codex has — started by acp-adapter or not — replays it with the
+times Codex recorded and continues it. `session/list` lists Codex's
+threads, most recently updated first, titled by their name or their first
+message.
+
+The client's MCP servers reach Codex beside its own, those over stdio or
+HTTP.
+
+## Prompts
+
+A prompt may carry text, images, links to files and embedded files; the
+adapter advertises images and embedded context. A link to a file reaches
+Codex as an `@path` mention in the text, which it reads itself; an embedded
+file reaches it as its text under its path; an image as an image, a local
+one by its path. A link that is not a file reaches it as a link.
+
+Steering stops the turn in flight and runs the steering prompt next, as for
+every agent behind acp-adapter; Codex's own injection into a running turn
+is not used.
+
+## What the client sees
+
+- The agent's text and the reasoning summaries Codex writes, as they
+  stream; the tokens a turn spent reasoning show as a count on its usage.
+- Each command, file change, MCP or tool call, web search and image view as
+  a tool call with an ACP kind and a title; a file change as diffs; a
+  command's output as a fenced code block (a file Codex reads, in its
+  language); when each started and ended, from Codex's own times.
+- Codex's plan as the session's plan.
+- A subagent Codex spawns as a child session of its own, with its state,
+  for a client that advertises `subagents`; otherwise its tool calls show
+  on the session.
+- The context used and the window's size after each turn.
+- As the session's available commands: `compact`, `review`,
+  `review-branch` and `review-commit`, which run Codex's operations of the
+  same names, and Codex's skills, which reach Codex as its own skills.
+
+## Asking the user
+
+Each approval Codex asks — to run a command, change files or widen its
+sandbox — reaches the client as `session/request_permission` with the
+options allow, always allow and reject. "Always allow" is Codex's own
+approval for the rest of the session. A question a tool asks with options
+reaches the client as an elicitation form, or as a permission request with
+one option per answer, as for Claude Code.
+
+A cancelled turn answers every approval still open, so Codex never waits on
+one. An approval a session's own app server was asking ends with the
+session; it is not asked again in another.
+
+## Signing in
+
+- A session does not open while Codex has no account it needs:
+  `session/new`, `session/load` and `session/resume` fail with
+  `auth_required` (`-32000`).
+- A turn Codex fails as unauthorized is answered with `auth_required`.
+- To a client that advertises `clientCapabilities.auth.terminal`, the
+  `initialize` response offers terminal login methods: a ChatGPT account in
+  the browser, and the same by a device code. The client reruns the
+  adapter's program with the method's arguments in a terminal, which runs
+  `codex login`.
+- `logout` is advertised and signs Codex out.
+
+## Not supported
+
+- Session modes, models and config options.
+- Codex's terminal commands other than those listed above.
+- A question a tool asks without options.
+- `authenticate`: no login runs inside the ACP connection.

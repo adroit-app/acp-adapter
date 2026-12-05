@@ -23,10 +23,12 @@ binary named `acp-adapter`.
 
 ```console
 $ acp-adapter claude --model opus
+$ acp-adapter codex --model gpt-5.5
 ```
 
-An ACP client — Zed, for example — starts that command as its agent and
-talks to the user's own signed-in Claude Code through it.
+An ACP client — Zed, for example — starts one of those commands as its
+agent and talks to the user's own signed-in Claude Code or Codex through
+it.
 
 ## Install
 
@@ -36,12 +38,15 @@ nix profile install github:adroit-app/acp-adapter
 ```
 
 `acp-adapter claude` needs [Claude Code](https://docs.claude.com/en/docs/claude-code)
-installed and signed in.
+installed and signed in. `acp-adapter codex` needs
+[Codex](https://github.com/openai/codex) 0.163.0 or newer, installed and
+signed in.
 
 ## Usage
 
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
+acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
 acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
 
@@ -61,6 +66,14 @@ Client.v2().connect_with(agent, async |cx| {
     // initialize, session/new, session/prompt, …
     Ok(())
 }).await?;
+```
+
+Codex is embedded the same way, and needs no helper program:
+
+```rust
+use acp_adapter::codex::{self, CodexConfig};
+
+let agent = codex::adapter(CodexConfig::new());
 ```
 
 Claude Code asks for permissions through an MCP server it starts itself:
