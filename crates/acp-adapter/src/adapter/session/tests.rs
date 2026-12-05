@@ -580,3 +580,73 @@ fn without_the_subagents_capability_a_subagent_s_question_is_asked_on_the_sessio
         matches!(&effects[..], [Effect::Ask { question, .. }] if question.session() == &SessionId::new("s"))
     );
 }
+
+fn signed_out() -> AgentEvent {
+    AgentEvent::SignInRequired {
+        error: "Not logged in".into(),
+    }
+}
+
+#[test]
+fn a_turn_that_needs_a_sign_in_is_answered_auth_required() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    let effects = session.agent(signed_out());
+    assert_eq!(
+        responses(&effects),
+        [(1, Outcome::AuthRequired("Not logged in".into()))]
+    );
+}
+
+#[test]
+fn prompts_held_behind_a_turn_that_needs_a_sign_in_stay_held() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    session.prompt(RequestId(2), submit("second"));
+    let effects = session.agent(signed_out());
+    assert!(sent(&effects).is_empty(), "they would fail the same way");
+    assert_eq!(session.held().len(), 1);
+    assert!(!session.busy());
+}
+
+#[test]
+fn the_next_prompt_after_a_sign_in_failure_sends_the_held_prompts_first() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    session.prompt(RequestId(2), submit("second"));
+    session.agent(signed_out());
+    let effects = session.prompt(RequestId(3), submit("third"));
+    assert_eq!(sent(&effects)[0].1, "second");
+    assert_eq!(held_text(&session.held()[0]), "third");
+}
+
+#[test]
+fn a_keyed_prompt_that_needed_a_sign_in_runs_again_under_a_new_id_when_resent() {
+    let mut session = session();
+    let first = sent(&session.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
+    session.agent(AgentEvent::Taken { id: first.clone() });
+    session.agent(signed_out());
+    let again = sent(&session.prompt(RequestId(2), keyed("x", "k")));
+    assert_eq!(again.len(), 1, "an error leaves the key unused");
+    assert_ne!(
+        again[0].0, first,
+        "the agent may skip an id it has seen, so the resend gets its own"
+    );
+}
+
+#[test]
+fn cancel_after_a_sign_in_failure_drops_the_held_prompts() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    session.prompt(RequestId(2), submit("second"));
+    session.agent(signed_out());
+    let effects = session.cancel();
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::Cancelled))]
+    );
+    let next = session.prompt(RequestId(3), submit("third"));
+    assert_eq!(sent(&next)[0].1, "third");
+}

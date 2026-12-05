@@ -53,6 +53,8 @@ pub enum Outcome {
     Failed(String),
     /// The request was malformed; nothing ran.
     Invalid(String),
+    /// The prompt's turn failed because the agent needs the user to sign in.
+    AuthRequired(String),
 }
 
 /// What the caller carries out for the session.
@@ -122,6 +124,12 @@ pub struct Session {
     asks: HashMap<AskId, Question>,
     /// Rules the user allowed for the rest of the session.
     always: HashSet<String>,
+    /// The held prompts wait for the next prompt, as the last turn needed a
+    /// sign-in and sending them would fail the same way.
+    paused: bool,
+    /// How often each key's prompt failed for a sign-in, so that its resend
+    /// goes under an id the agent has not seen.
+    retries: HashMap<String, u32>,
 }
 
 impl Session {
@@ -136,6 +144,8 @@ impl Session {
             remembered: HashSet::new(),
             asks: HashMap::new(),
             always: HashSet::new(),
+            paused: false,
+            retries: HashMap::new(),
         }
     }
 
@@ -169,10 +179,13 @@ impl Session {
     /// history records the key with the message, or new.
     fn prompt_id(&self, key: Option<&str>) -> PromptId {
         let id = match key {
-            Some(key) => uuid::Uuid::new_v5(
-                &PROMPT_NAMESPACE,
-                format!("{}\n{key}", self.id.0).as_bytes(),
-            ),
+            Some(key) => {
+                let name = match self.retries.get(key) {
+                    Some(retry) => format!("{}\n{key}\n{retry}", self.id.0),
+                    None => format!("{}\n{key}", self.id.0),
+                };
+                uuid::Uuid::new_v5(&PROMPT_NAMESPACE, name.as_bytes())
+            }
             None => uuid::Uuid::new_v4(),
         };
         PromptId(id.to_string())
@@ -239,6 +252,14 @@ impl Session {
             self.held.push_back(prompt);
             effects.push(Effect::QueueChanged);
         }
+        if self.turn.is_none() && self.paused {
+            // The user is presumably signed in again: what waited goes
+            // first.
+            self.paused = false;
+            if let Some(next) = self.held.pop_front() {
+                self.send(next, &mut effects);
+            }
+        }
         effects
     }
 
@@ -250,6 +271,7 @@ impl Session {
     }
 
     fn send(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
+        self.paused = false;
         effects.push(Effect::Agent(AgentCommand::Prompt {
             id: prompt.id.clone(),
             prompt: prompt.prompt.clone(),
@@ -301,6 +323,7 @@ impl Session {
             }
             effects.push(Effect::QueueChanged);
         }
+        self.paused = false;
         self.interrupt(&mut effects);
         effects
     }
@@ -368,6 +391,13 @@ impl Session {
                     Outcome::Failed(error)
                 };
                 self.finish(outcome, &mut effects);
+            }
+            AgentEvent::SignInRequired { error } => {
+                if self.cancelling {
+                    self.finish(Outcome::Stopped(StopReason::Cancelled), &mut effects);
+                } else {
+                    self.finish(Outcome::AuthRequired(error), &mut effects);
+                }
             }
             AgentEvent::Asked { ask, question } => self.asked(ask, question, &mut effects),
             AgentEvent::Exited => {
@@ -476,8 +506,14 @@ impl Session {
         };
         self.cancelling = false;
         self.asks.clear();
+        let signed_out = matches!(outcome, Outcome::AuthRequired(_));
         if let Some(key) = &turn.prompt.key {
-            if !turn.taken && matches!(outcome, Outcome::Failed(_)) {
+            if signed_out {
+                // An error leaves the key unused; the agent may have recorded
+                // the id, so the resend goes under a new one.
+                self.keys.remove(key);
+                *self.retries.entry(key.clone()).or_default() += 1;
+            } else if !turn.taken && matches!(outcome, Outcome::Failed(_)) {
                 // It failed before the agent took it, so it never ran and
                 // a resend may run it.
                 self.keys.remove(key);
@@ -491,7 +527,9 @@ impl Session {
                 outcome: outcome.clone(),
             });
         }
-        if let Some(next) = self.held.pop_front() {
+        if signed_out {
+            self.paused = true;
+        } else if let Some(next) = self.held.pop_front() {
             self.send(next, effects);
             effects.push(Effect::QueueChanged);
         }

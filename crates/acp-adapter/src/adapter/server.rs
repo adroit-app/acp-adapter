@@ -8,11 +8,13 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CreateElicitationRequest, CreateElicitationResponse,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    McpServer, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
+    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification,
+    CreateElicitationRequest, CreateElicitationResponse, Implementation, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, LogoutCapabilities, LogoutRequest,
+    LogoutResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
@@ -38,6 +40,12 @@ pub struct AgentInfo {
     pub load_session: bool,
     pub image: bool,
     pub embedded_context: bool,
+    /// How the user signs the agent in. Advertised to clients that can run
+    /// them; only terminal methods are offered, as the agent's own login
+    /// runs in a terminal.
+    pub auth_methods: Vec<AuthMethodTerminal>,
+    /// Whether [`Backend::logout`] signs the agent out.
+    pub logout: bool,
 }
 
 /// A session the backend is asked to open.
@@ -81,6 +89,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Opens the agent for a session.
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, agent_client_protocol::Error>>;
+
+    /// Signs the agent out (`logout`), when [`AgentInfo::logout`] says it can.
+    fn logout(&self) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
 }
 
 /// The ACP Agent in front of `B`. Connect it to a client like any ACP agent:
@@ -169,6 +182,31 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
                     }
                 },
                 agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                {
+                    let backend = self.backend.clone();
+                    async move |_request: LogoutRequest,
+                                responder: Responder<LogoutResponse>,
+                                _cx| {
+                        if !backend.info().logout {
+                            return responder.respond_with_error(
+                                agent_client_protocol::Error::method_not_found(),
+                            );
+                        }
+                        // Signing out runs a program; it must not hold the
+                        // other requests.
+                        let logout = backend.logout();
+                        tokio::spawn(async move {
+                            let _ = match logout.await {
+                                Ok(()) => responder.respond(LogoutResponse::new()),
+                                Err(error) => responder.respond_with_error(error),
+                            };
+                        });
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
             );
         let backend = self.backend;
         builder
@@ -301,7 +339,20 @@ impl<B: Backend> State<B> {
             .elicitation
             .as_ref()
             .is_some_and(|elicitation| elicitation.form.is_some());
+        let terminal = capabilities.auth.terminal;
         let info = self.backend.info();
+        let mut auth = AgentAuthCapabilities::new();
+        if info.logout {
+            auth = auth.logout(LogoutCapabilities::new());
+        }
+        let auth_methods = if terminal {
+            info.auth_methods
+                .into_iter()
+                .map(AuthMethod::Terminal)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut implementation = Implementation::new(info.name, info.version);
         if let Some(title) = info.title {
             implementation = implementation.title(title);
@@ -315,8 +366,10 @@ impl<B: Backend> State<B> {
                             PromptCapabilities::new()
                                 .image(info.image)
                                 .embedded_context(info.embedded_context),
-                        ),
+                        )
+                        .auth(auth),
                 )
+                .auth_methods(auth_methods)
                 .agent_info(implementation),
         )
     }
@@ -452,6 +505,9 @@ impl<B: Backend> State<B> {
                     ),
                     Outcome::Invalid(error) => responder.respond_with_error(
                         agent_client_protocol::Error::invalid_params().data(error),
+                    ),
+                    Outcome::AuthRequired(error) => responder.respond_with_error(
+                        agent_client_protocol::Error::auth_required().data(error),
                     ),
                 }
             }

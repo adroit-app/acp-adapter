@@ -96,6 +96,8 @@ impl Backend for ClaudeBackend {
             load_session: true,
             image: true,
             embedded_context: true,
+            auth_methods: Vec::new(),
+            logout: false,
         }
     }
 

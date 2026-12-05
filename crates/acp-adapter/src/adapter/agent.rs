@@ -60,6 +60,9 @@ pub enum AgentEvent {
     TurnEnded { stop: StopReason },
     /// The turn in flight failed.
     TurnFailed { error: String },
+    /// The turn in flight failed because the agent is not signed in, or its
+    /// credentials are no longer valid.
+    SignInRequired { error: String },
     /// The agent asks the user something and waits for the answer.
     Asked { ask: AskId, question: Question },
     /// The agent's process ended. Its turn, if one ran, is over, and the

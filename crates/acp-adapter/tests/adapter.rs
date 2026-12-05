@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
-    ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOption,
+    AuthCapabilities, AuthMethod, AuthMethodTerminal, ClientCapabilities, ContentBlock,
+    ContentChunk, InitializeRequest, LogoutRequest, NewSessionRequest, PermissionOption,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
     SessionUpdate, StopReason, ToolCallUpdate, ToolCallUpdateFields,
@@ -27,6 +28,7 @@ struct Scripted {
     /// Prompts whose turn waits for `finish` before it ends.
     hold_turns: bool,
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    logged_out: Arc<Mutex<bool>>,
 }
 
 impl Backend for Scripted {
@@ -38,7 +40,16 @@ impl Backend for Scripted {
             load_session: false,
             image: false,
             embedded_context: false,
+            auth_methods: vec![
+                AuthMethodTerminal::new("login", "Log in").args(vec!["--login".to_string()]),
+            ],
+            logout: true,
         }
+    }
+
+    fn logout(&self) -> BoxFuture<'static, Result<(), acp_adapter::acp::Error>> {
+        *self.logged_out.lock().unwrap() = true;
+        Box::pin(async { Ok(()) })
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
@@ -63,6 +74,12 @@ impl Backend for Scripted {
                                 format!("echo: {text}").into(),
                             )),
                         });
+                        if text == "signed out" {
+                            let _ = events.send(AgentEvent::SignInRequired {
+                                error: "Not logged in".into(),
+                            });
+                            continue;
+                        }
                         if text == "ask" {
                             let _ = events.send(AgentEvent::Asked {
                                 ask: AskId("a1".into()),
@@ -134,6 +151,7 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
         Scripted {
             hold_turns,
             finish: finish.clone(),
+            logged_out: Arc::new(Mutex::new(false)),
         },
         finish,
     )
@@ -309,6 +327,77 @@ async fn a_prompt_for_a_session_never_opened_is_an_error() {
             .block_task()
             .await;
         assert!(failed.is_err());
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_client_that_runs_terminal_logins_is_offered_the_agent_s_login_and_logout() {
+    let (backend, _) = scripted(false);
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        let init = cx
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().auth(AuthCapabilities::new().terminal(true)),
+                ),
+            )
+            .block_task()
+            .await?;
+        assert!(
+            matches!(&init.auth_methods[..], [AuthMethod::Terminal(method)]
+            if method.id.0.as_ref() == "login" && method.args == ["--login"])
+        );
+        assert!(init.agent_capabilities.auth.logout.is_some());
+        cx.send_request(LogoutRequest::new()).block_task().await?;
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_run_a_terminal_login_is_offered_none() {
+    let (backend, _) = scripted(false);
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        let init = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        assert!(init.auth_methods.is_empty());
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_turn_that_needs_a_sign_in_fails_with_auth_required() {
+    let (backend, _) = scripted(false);
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        let failed = cx
+            .send_request(PromptRequest::new(
+                session.session_id,
+                vec!["signed out".into()],
+            ))
+            .block_task()
+            .await;
+        let error = failed.expect_err("the turn needed a sign-in");
+        assert_eq!(error.code, acp_adapter::acp::Error::auth_required().code);
         Ok(())
     });
     tokio::time::timeout(TIMEOUT, client)
