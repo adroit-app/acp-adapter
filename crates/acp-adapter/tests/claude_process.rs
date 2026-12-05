@@ -102,3 +102,69 @@ async fn claude_code_that_ended_is_resumed_for_the_next_prompt() {
     assert!(starts[0].contains("--session-id"));
     assert!(starts[1].contains("--resume"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_offers_claude_code_s_commands_before_claude_code_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let config = config(&log, false);
+    let skill = config
+        .config_dir
+        .clone()
+        .unwrap()
+        .join("skills/deploy/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: deploy\ndescription: Deploy the app\n---\n",
+    )
+    .unwrap();
+    let offered: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = offered.clone();
+    let waited = offered.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::AvailableCommandsUpdate(update) = notification.update {
+                    seen.lock().unwrap().extend(
+                        update
+                            .available_commands
+                            .into_iter()
+                            .map(|command| (command.name, command.description)),
+                    );
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            while waited.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let offered = offered.lock().unwrap().clone();
+    assert!(
+        offered
+            .iter()
+            .any(|(name, description)| name == "compact" && !description.is_empty()),
+        "{offered:?}"
+    );
+    assert!(
+        offered.contains(&("deploy".to_string(), "Deploy the app".to_string())),
+        "{offered:?}"
+    );
+    assert!(!log.exists(), "Claude Code was started");
+}

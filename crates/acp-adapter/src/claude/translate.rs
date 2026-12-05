@@ -97,6 +97,9 @@ pub struct Claude {
     /// The answers given to questions Claude Code asked, by the tool use
     /// that asked them, until its result comes.
     answers: HashMap<String, Value>,
+    /// Commands described before Claude Code ran, by name, to describe the
+    /// bare names its `init` lists.
+    known: HashMap<String, AvailableCommand>,
     /// The time, in milliseconds since the epoch, for a message Claude Code
     /// did not stamp.
     clock: fn() -> u64,
@@ -132,8 +135,19 @@ impl Claude {
             in_turn: false,
             sign_in: None,
             answers: HashMap::new(),
+            known: HashMap::new(),
             clock,
         }
+    }
+
+    /// Commands described before Claude Code ran; a name Claude Code lists
+    /// bare keeps its description and input.
+    pub fn knows(&mut self, commands: impl IntoIterator<Item = AvailableCommand>) {
+        self.known.extend(
+            commands
+                .into_iter()
+                .map(|command| (command.name.clone(), command)),
+        );
     }
 
     /// When `message` happened: its timestamp, or now.
@@ -293,7 +307,12 @@ impl Claude {
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(|name| AvailableCommand::new(name, ""))
+                    .map(|name| {
+                        self.known
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| AvailableCommand::new(name, ""))
+                    })
                     .collect();
                 if !commands.is_empty() {
                     events.push(self.update(

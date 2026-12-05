@@ -40,8 +40,10 @@ reaches it as a link.
 - Context usage and cost after each turn.
 - Claude Code's slash commands as the session's available commands: its
   built-in commands, the user's and the project's skills and commands, and
-  those of its plugins, each with its description and the input it takes
-  once Claude Code has described them.
+  those of its enabled plugins, each with its description and the input it
+  takes. They are offered as soon as the session opens, before Claude Code
+  runs, as found on disk; Claude Code's own list replaces them once it
+  runs.
 
 ## Asking the user
 

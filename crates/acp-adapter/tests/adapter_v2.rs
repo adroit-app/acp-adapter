@@ -49,6 +49,15 @@ impl Backend for Scripted {
         *self.finish.lock().unwrap() = Some(finish);
         let named = self.names.map(acp_adapter::acp::v1::schema::SessionId::new);
         let session = named.clone().unwrap_or_else(|| open.session_id.clone());
+        // The agent's commands, offered as the session opens.
+        let _ = events.send(AgentEvent::Update {
+            session: session.clone(),
+            update: SessionUpdate::AvailableCommandsUpdate(
+                acp_adapter::acp::v1::schema::AvailableCommandsUpdate::new(vec![
+                    acp_adapter::acp::v1::schema::AvailableCommand::new("review", "Review it"),
+                ]),
+            ),
+        });
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
                 if let AgentCommand::Prompt { id, prompt } = command {
@@ -227,6 +236,29 @@ async fn a_session_the_agent_names_itself_is_known_to_a_v2_client_by_that_name()
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn the_commands_an_agent_offers_as_a_session_opens_reach_a_v2_client() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let commands = seen
+        .iter()
+        .find(|update| update["sessionUpdate"] == "available_commands_update")
+        .expect("the commands reach the client");
+    assert_eq!(commands["availableCommands"][0]["name"], "review");
+    assert_eq!(commands["availableCommands"][0]["type"], "command");
 }
 
 #[tokio::test]

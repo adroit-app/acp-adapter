@@ -7,6 +7,7 @@
 //! serves it by calling [`permission::serve`] when started that way.
 
 pub mod auth;
+pub mod commands;
 pub mod permission;
 pub mod process;
 pub mod tools;
@@ -18,8 +19,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::acp::BoxFuture;
-use crate::acp::v1::schema::{AuthMethodTerminal, SessionId};
-use crate::adapter::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
+use crate::acp::v1::schema::{
+    AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
+};
+use crate::adapter::{Adapter, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened};
 use tokio::sync::mpsc;
 
 /// How Claude Code is run.
@@ -128,6 +131,7 @@ impl Backend for ClaudeBackend {
             .config_dir()
             .and_then(|dir| transcript::find(&dir, &open.cwd, &open.session_id.0));
         let config = self.config.clone();
+        let config_dir = self.config_dir();
         Box::pin(async move {
             if config.check_sign_in
                 && process::sign_in(&config.program).await == auth::SignIn::SignedOut
@@ -161,7 +165,17 @@ impl Backend for ClaudeBackend {
                 mcp_servers: open.mcp_servers,
                 args: config.args,
             };
-            let claude = translate::Claude::new(open.session_id, open.cwd);
+            // The commands a client completes from until Claude Code runs and
+            // says its own.
+            let known = commands::known(config_dir.as_deref(), &open.cwd);
+            let _ = events.send(AgentEvent::Update {
+                session: open.session_id.clone(),
+                update: SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                    known.clone(),
+                )),
+            });
+            let mut claude = translate::Claude::new(open.session_id, open.cwd);
+            claude.knows(known);
             tokio::spawn(process::drive(launch, claude, commanded, events));
             Ok(Opened {
                 link: AgentLink {

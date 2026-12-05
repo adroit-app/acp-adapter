@@ -829,3 +829,23 @@ fn a_timestamp_is_read_as_milliseconds_since_the_epoch() {
     assert_eq!(millis("2026-12-05T16:53:49.033Z"), Some(1_796_489_629_033));
     assert_eq!(millis("not a time"), None);
 }
+
+#[test]
+fn a_command_init_lists_bare_keeps_the_description_known_before_claude_code_ran() {
+    let mut claude = claude();
+    claude.knows(vec![
+        AvailableCommand::new("compact", "Free up context").input(Some(
+            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("<instructions>")),
+        )),
+    ]);
+    let events = claude.message(&json!({
+        "type": "system", "subtype": "init", "slash_commands": ["compact", "deploy"],
+    }));
+    let [(_, SessionUpdate::AvailableCommandsUpdate(update))] = &updates(&events)[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(update.available_commands[0].description, "Free up context");
+    assert!(update.available_commands[0].input.is_some());
+    assert_eq!(update.available_commands[1].name, "deploy");
+    assert_eq!(update.available_commands[1].description, "");
+}
