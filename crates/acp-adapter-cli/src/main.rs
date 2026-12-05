@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
+use acp_adapter::codex::{self, CodexConfig};
 use clap::{Parser, Subcommand};
 
 /// The hidden subcommand Claude Code starts as its permission prompt tool.
@@ -58,6 +59,29 @@ enum Agent {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
+    /// Codex, driven through its app server.
+    Codex {
+        /// The model Codex uses; its configuration decides without one.
+        #[arg(long)]
+        model: Option<String>,
+        /// A Codex thread the first new ACP session continues.
+        #[arg(long)]
+        resume: Option<String>,
+        /// The `codex` program.
+        #[arg(long, default_value = "codex")]
+        codex: PathBuf,
+        /// Sign Codex in (`codex login`) in this terminal and exit, instead
+        /// of serving ACP. ACP clients run this for the adapter's terminal
+        /// login methods.
+        #[arg(long)]
+        login: bool,
+        /// With `--login`, sign in by a code entered on another device.
+        #[arg(long, requires = "login")]
+        device_auth: bool,
+        /// More arguments for Codex, before `app-server`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Serves Claude Code's permission prompt tool, relaying to the adapter
     /// at the address given. Claude Code starts this itself.
     #[command(name = PERMISSION_TOOL, hide = true)]
@@ -78,7 +102,16 @@ async fn main() -> ExitCode {
         ..
     }) = &cli.agent
     {
-        return login(program, *console).await;
+        return login(claude::auth::login_command(program, *console)).await;
+    }
+    if let Some(Agent::Codex {
+        login: true,
+        device_auth,
+        codex: program,
+        ..
+    }) = &cli.agent
+    {
+        return login(codex::auth::login_command(program, *device_auth)).await;
     }
     let result = match (cli.wrap, cli.agent) {
         (true, _) => {
@@ -119,9 +152,31 @@ async fn main() -> ExitCode {
             }
             Err(error) => Err(format!("could not find this program: {error}")),
         },
-        (false, None) => {
-            Err("name an agent (`acp-adapter claude`) or `--wrap -- <command>`".into())
+        (
+            false,
+            Some(Agent::Codex {
+                model,
+                resume,
+                codex: program,
+                args,
+                ..
+            }),
+        ) => {
+            let mut config = CodexConfig::new();
+            config.program = program;
+            config.model = model;
+            config.resume = resume;
+            config.args = args;
+            config.login_methods = codex::auth::login_methods(&[]);
+            codex::adapter(config)
+                .connect_to(Stdio::new())
+                .await
+                .map_or_else(ended, Ok)
         }
+        (false, None) => Err(
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`) or `--wrap -- <command>`"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -150,9 +205,8 @@ fn ended(error: acp_adapter::acp::Error) -> Result<(), String> {
     }
 }
 
-/// Runs Claude Code's own login in this terminal and exits as it did.
-async fn login(program: &std::path::Path, console: bool) -> ExitCode {
-    let (program, args) = claude::auth::login_command(program, console);
+/// Runs an agent's own login in this terminal and exits as it did.
+async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
     match tokio::process::Command::new(&program)
         .args(&args)
         .status()
@@ -219,5 +273,41 @@ mod tests {
     #[test]
     fn wrap_and_an_agent_together_are_refused() {
         assert!(Cli::try_parse_from(["acp-adapter", "--wrap", "claude"]).is_err());
+    }
+
+    #[test]
+    fn codex_takes_a_model_a_thread_to_resume_and_its_own_arguments() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "codex",
+            "--model",
+            "gpt-5.5",
+            "--resume",
+            "thr-1",
+            "--",
+            "-c",
+            "model_reasoning_effort=high",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Codex { model: Some(model), resume: Some(resume), args, .. })
+                if model == "gpt-5.5" && resume == "thr-1" && args.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_codex_login_can_be_by_device_code_but_the_device_alone_is_refused() {
+        let cli =
+            Cli::try_parse_from(["acp-adapter", "codex", "--login", "--device-auth"]).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Codex {
+                login: true,
+                device_auth: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["acp-adapter", "codex", "--device-auth"]).is_err());
     }
 }

@@ -58,6 +58,33 @@ async fn acp_adapter_claude_serves_claude_code_as_an_acp_agent_on_stdio() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn acp_adapter_codex_serves_codex_as_an_acp_agent_on_stdio() {
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
+            "codex".to_string(),
+            "--codex".to_string(),
+            library_fixture("codex/fake-codex").display().to_string(),
+        ]),
+    );
+    let name = initialize_and_prompt(agent, std::env::temp_dir()).await;
+    assert_eq!(name.as_deref(), Some("acp-adapter"));
+}
+
+#[test]
+fn acp_adapter_codex_login_runs_codex_login_in_the_terminal_and_exits() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
+        .args(["codex", "--login", "--device-auth", "--codex"])
+        .arg(library_fixture("codex/fake-codex"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "login --device-auth"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn acp_adapter_wrap_passes_an_acp_agent_through_on_stdio() {
     let agent = AcpAgent::new(
         AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
