@@ -83,3 +83,42 @@ fn acp_adapter_claude_login_runs_claude_auth_login_in_the_terminal_and_exits() {
         "auth login: --console"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_adapter_claude_serves_a_v2_client_v2() {
+    use agent_client_protocol::v2::schema as v2;
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
+            "claude".to_string(),
+            "--claude".to_string(),
+            library_fixture("claude/fake-claude").display().to_string(),
+        ]),
+    );
+    let client = Client.v2().connect_with(agent, async |cx| {
+        let init = cx
+            .send_request(v2::InitializeRequest::new(
+                ProtocolVersion::V2,
+                v2::Implementation::new("test", "0"),
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(init.protocol_version, ProtocolVersion::V2);
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new(
+                std::env::temp_dir(),
+            )))
+            .block_task()
+            .await?;
+        cx.send_request(v2::PromptRequest::new(
+            session.session_id,
+            vec![v2::ContentBlock::from("hi".to_string())],
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    });
+    tokio::time::timeout(Duration::from_secs(30), client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}

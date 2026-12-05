@@ -11,12 +11,12 @@ name = "acp-adapter"
 path = "src/main.rs"
 
 [dependencies]
-acp-adapter.workspace = true
+acp-adapter = { workspace = true, features = ["v2"] }
 agent-client-protocol = { workspace = true, features = ["stdio"] }
 clap.workspace = true
 tokio = { workspace = true, features = ["io-std", "macros", "process", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-agent-client-protocol = { workspace = true, features = ["process", "stdio"] }
+agent-client-protocol = { workspace = true, features = ["process", "stdio", "unstable_protocol_v2"] }
 tokio = { workspace = true, features = ["io-std", "macros", "rt-multi-thread", "time"] }
