@@ -33,6 +33,9 @@ fn ask_id(id: &Value) -> AskId {
     })
 }
 
+/// How many items a page of a thread's history holds.
+const HISTORY_PAGE: u64 = 200;
+
 /// The name acp-adapter gives itself to the app server.
 pub const CLIENT_NAME: &str = "acp-adapter";
 
@@ -88,6 +91,11 @@ enum Call {
     Turn(PromptId),
     Interrupt,
     Skills,
+    /// A page of the thread's items, for its history.
+    Items,
+    /// The thread with its turns, for the history of a thread whose items
+    /// cannot be listed.
+    Read,
 }
 
 #[derive(Debug, PartialEq)]
@@ -136,6 +144,8 @@ pub struct Codex {
     asks: HashMap<AskId, Ask>,
     /// The skills Codex listed, offered as commands.
     skills: Vec<Skill>,
+    /// The history read back so far, while the thread opens.
+    history: Thread,
 }
 
 #[derive(Debug)]
@@ -212,6 +222,7 @@ impl Codex {
             clock,
             asks: HashMap::new(),
             skills: Vec::new(),
+            history: Thread::default(),
         }
     }
 
@@ -229,6 +240,76 @@ impl Codex {
     fn skills_request(&mut self, reload: bool) -> Value {
         let params = json!({ "cwds": [self.start.cwd], "forceReload": reload });
         self.request(Call::Skills, "skills/list", params)
+    }
+
+    fn items_request(&mut self, cursor: Option<String>) -> Value {
+        let params = json!({
+            "threadId": self.thread,
+            "cursor": cursor,
+            "limit": HISTORY_PAGE,
+            "sortDirection": "asc",
+        });
+        self.request(Call::Items, "thread/items/list", params)
+    }
+
+    /// The thread is open, with its history read when it was asked for.
+    fn ready(&mut self, step: &mut Step) {
+        let Some(id) = self.thread.clone() else {
+            return;
+        };
+        let history = std::mem::take(&mut self.history);
+        // What replaying left behind is not the live session's.
+        self.tools.clear();
+        self.streamed.clear();
+        self.thoughts.clear();
+        step.opened = Some(Ok(Thread { id, ..history }));
+        let skills = self.skills_request(false);
+        step.send.push(skills);
+    }
+
+    /// One item of the thread's history, told as it was live: started at
+    /// `started` and ended at `ended`.
+    fn replay(&mut self, item: &Value, started: Option<u64>, ended: Option<u64>) {
+        let session = self.session.clone();
+        let mut step = Step::default();
+        if item["type"] == "userMessage" {
+            let id = item["clientId"]
+                .as_str()
+                .or(item["id"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if let Some(client) = item["clientId"].as_str() {
+                self.history.prompts.push(PromptId(client.to_string()));
+            }
+            for part in item["content"].as_array().into_iter().flatten() {
+                let block = match part["type"].as_str() {
+                    Some("text") => part["text"]
+                        .as_str()
+                        .map(|text| ContentBlock::from(text.to_string())),
+                    Some("skill" | "mention") => part["name"]
+                        .as_str()
+                        .map(|name| ContentBlock::from(format!("${name}"))),
+                    _ => None,
+                };
+                if let Some(block) = block {
+                    let chunk = ContentChunk::new(block).message_id(MessageId::new(id.as_str()));
+                    self.history
+                        .history
+                        .push((session.clone(), SessionUpdate::UserMessageChunk(chunk)));
+                }
+            }
+            return;
+        }
+        let started = started.unwrap_or_else(self.clock);
+        self.item_started(session.clone(), item, started, &mut step);
+        if item["status"] != "inProgress" {
+            self.item_completed(session, item, ended.unwrap_or(started), &mut step);
+        }
+        for event in step.events {
+            if let AgentEvent::Update { session, update } = event {
+                self.history.history.push((session, update));
+            }
+        }
     }
 
     /// The first message: `initialize`.
@@ -410,12 +491,12 @@ impl Codex {
                     self.thread = Some(id.to_string());
                     self.session = SessionId::new(id);
                     self.phase = Phase::Open;
-                    step.opened = Some(Ok(Thread {
-                        id: id.to_string(),
-                        ..Thread::default()
-                    }));
-                    let skills = self.skills_request(false);
-                    step.send.push(skills);
+                    if self.start.replay {
+                        let request = self.items_request(None);
+                        step.send.push(request);
+                    } else {
+                        self.ready(step);
+                    }
                 }
                 (error, _) => {
                     let error = error.unwrap_or_else(|| "the app server named no thread".into());
@@ -443,6 +524,40 @@ impl Codex {
                     self.interrupt(step);
                 }
             },
+            Call::Items => match error {
+                None => {
+                    for entry in result["data"].as_array().into_iter().flatten() {
+                        let started = entry["startedAtMs"].as_u64();
+                        let ended = entry["completedAtMs"].as_u64().or(started);
+                        self.replay(&entry["item"], started, ended);
+                    }
+                    match result["nextCursor"].as_str() {
+                        Some(cursor) => {
+                            let request = self.items_request(Some(cursor.to_string()));
+                            step.send.push(request);
+                        }
+                        None => self.ready(step),
+                    }
+                }
+                Some(error) => {
+                    tracing::debug!(%error, "Codex did not list the thread's items; reading its turns");
+                    self.history = Thread::default();
+                    let params = json!({ "threadId": self.thread, "includeTurns": true });
+                    let request = self.request(Call::Read, "thread/read", params);
+                    step.send.push(request);
+                }
+            },
+            Call::Read => {
+                for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
+                    // Turns stamp themselves in seconds; their items are not.
+                    let started = turn["startedAt"].as_u64().map(|at| at * 1000);
+                    let ended = turn["completedAt"].as_u64().map(|at| at * 1000).or(started);
+                    for item in turn["items"].as_array().into_iter().flatten() {
+                        self.replay(item, started, ended);
+                    }
+                }
+                self.ready(step);
+            }
             Call::Skills => {
                 if error.is_none() {
                     self.skills = commands::skills(result);

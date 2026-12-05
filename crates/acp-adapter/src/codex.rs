@@ -8,6 +8,7 @@
 pub mod asks;
 pub mod commands;
 pub mod items;
+pub mod list;
 pub mod process;
 pub mod translate;
 pub mod version;
@@ -18,7 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::SessionId;
-use crate::adapter::{Adapter, AgentInfo, AgentLink, Backend, Open, Opened};
+use crate::adapter::{
+    Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
+};
 use tokio::sync::mpsc;
 
 /// How Codex is run.
@@ -112,8 +115,28 @@ impl Backend for CodexBackend {
             embedded_context: true,
             auth_methods: Vec::new(),
             logout: false,
-            list_sessions: false,
+            list_sessions: true,
         }
+    }
+
+    fn list_sessions(
+        &self,
+        query: ListQuery,
+    ) -> BoxFuture<'static, Result<SessionPage, crate::acp::Error>> {
+        let config = self.config.clone();
+        let checked = self.checked.clone();
+        Box::pin(async move {
+            if config.check_version {
+                check_version(&config.program, &checked).await?;
+            }
+            let launch = process::Launch {
+                program: config.program,
+                args: config.args,
+                cwd: query.cwd.clone().unwrap_or_else(std::env::temp_dir),
+            };
+            let result = process::call(&launch, "thread/list", list::params(&query)).await?;
+            Ok(list::page(&result))
+        })
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {

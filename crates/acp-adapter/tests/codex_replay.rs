@@ -121,3 +121,41 @@ fn every_tool_call_ends_with_the_time_it_started_and_ended() {
         }
     }
 }
+
+#[test]
+fn a_thread_s_history_replays_its_items_page_by_page_with_the_prompts_it_was_sent() {
+    let mut codex = Codex::new(Start {
+        cwd: PathBuf::from("/work"),
+        thread: Some("thr-1".into()),
+        replay: true,
+        ..Start::default()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let resumed = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    assert_eq!(resumed.send[0]["method"], "thread/items/list");
+    assert_eq!(resumed.send[0]["params"]["sortDirection"], "asc");
+    let pages = std::fs::read_to_string(fixture("history.jsonl")).unwrap();
+    let mut opened = None;
+    for line in pages.lines() {
+        let step = codex.message(&serde_json::from_str(line).unwrap());
+        if let Some(cursor) = step
+            .send
+            .first()
+            .and_then(|sent| sent["params"]["cursor"].as_str())
+        {
+            assert_eq!(cursor, "page-2");
+        }
+        opened = opened.or(step.opened);
+    }
+    let thread = opened.expect("opened").expect("the thread");
+    let mut records: Vec<Value> = thread
+        .history
+        .iter()
+        .map(|(session, update)| json!({ "session": session.0, "update": update }))
+        .collect();
+    records.push(
+        json!({ "prompts": thread.prompts.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),
+    );
+    compare("history", records);
+}

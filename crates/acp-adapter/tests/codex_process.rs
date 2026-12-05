@@ -246,3 +246,56 @@ async fn codex_s_approval_reaches_the_client_and_its_answer_codex() {
         .expect("the connection failed");
     assert_eq!(*said.lock().unwrap(), ["answered: acceptForSession"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_thread_replays_its_history_and_codex_s_threads_are_listed() {
+    use acp_adapter::acp::v1::schema::{ListSessionsRequest, LoadSessionRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                let kind = serde_json::to_value(&notification.update).unwrap()["sessionUpdate"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                seen.lock().unwrap().push(kind);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config(&log)), async move |cx| {
+            let init = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            assert!(init.agent_capabilities.load_session);
+            let listed = cx
+                .send_request(ListSessionsRequest::new())
+                .block_task()
+                .await?;
+            assert_eq!(listed.sessions[0].session_id.0.as_ref(), "thr-listed");
+            assert_eq!(listed.sessions[0].title.as_deref(), Some("Fix the test"));
+            cx.send_request(LoadSessionRequest::new("thr-listed", cwd))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let told = told.lock().unwrap().clone();
+    assert_eq!(
+        told[..2],
+        ["user_message_chunk", "agent_message_chunk"],
+        "{told:?}"
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.lines().any(|line| line == "thread/list"), "{log}");
+    assert!(log.lines().any(|line| line == "thread/items/list"), "{log}");
+}

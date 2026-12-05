@@ -199,6 +199,78 @@ pub async fn drive(
     server.stop().await;
 }
 
+/// How long a one-off request may take, the app server's start included.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Starts an app server for one request outside any session, such as
+/// listing threads, and gives its result.
+pub async fn call(
+    launch: &Launch,
+    method: &str,
+    params: Value,
+) -> Result<Value, crate::acp::Error> {
+    let mut server = Server::start(launch).map_err(|error| {
+        crate::acp::Error::internal_error().data(format!(
+            "could not start {}: {error}",
+            launch.program.display()
+        ))
+    })?;
+    let calling = async {
+        server
+            .write(&[
+                serde_json::json!({ "id": 1, "method": "initialize", "params": {
+                "clientInfo": {
+                    "name": crate::codex::translate::CLIENT_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            } }),
+            ])
+            .await;
+        loop {
+            let message = server.read().await?;
+            if message.get("method").is_some() {
+                continue;
+            }
+            match message["id"].as_u64() {
+                Some(1) => {
+                    server
+                        .write(&[
+                            serde_json::json!({ "method": "initialized" }),
+                            serde_json::json!({ "id": 2, "method": method, "params": params }),
+                        ])
+                        .await;
+                }
+                Some(2) => return Some(message),
+                _ => {}
+            }
+        }
+    };
+    let answered = tokio::time::timeout(CALL_TIMEOUT, calling).await;
+    server.stop().await;
+    let message = match answered {
+        Ok(Some(message)) => message,
+        Ok(None) => {
+            return Err(crate::acp::Error::internal_error().data(format!(
+                "Codex's app server ended before answering {method}"
+            )));
+        }
+        Err(_) => {
+            return Err(crate::acp::Error::internal_error().data(format!(
+                "Codex's app server did not answer {method} in time"
+            )));
+        }
+    };
+    match message.get("error") {
+        Some(error) => Err(crate::acp::Error::internal_error().data(
+            error["message"]
+                .as_str()
+                .unwrap_or("the app server refused")
+                .to_string(),
+        )),
+        None => Ok(message["result"].clone()),
+    }
+}
+
 /// What `program --version` prints.
 pub async fn version(program: &Path) -> Result<String, crate::acp::Error> {
     let output = Command::new(program)
