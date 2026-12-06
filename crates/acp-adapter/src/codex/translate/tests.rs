@@ -814,6 +814,46 @@ fn an_effort_the_client_picks_is_set_by_each_turn_from_then_on() {
 }
 
 #[test]
+fn a_model_that_takes_no_effort_drops_the_effort_picked_before() {
+    let mut codex = opened_on_a_model();
+    let mut plain = model("gpt-5.5-plain", &[], "medium");
+    plain["defaultReasoningEffort"] = Value::Null;
+    codex.message(&json!({ "id": 4, "result": {
+        "data": [model("gpt-5.5", &["low", "medium", "high", "xhigh"], "medium"), plain],
+        "nextCursor": null,
+    } }));
+    codex.command(AgentCommand::SetConfigOption {
+        change: ChangeId(1),
+        config: "thought_level".to_string().into(),
+        value: SessionConfigOptionValue::value_id("xhigh".to_string()),
+    });
+    let step = codex.command(AgentCommand::SetConfigOption {
+        change: ChangeId(2),
+        config: "model".to_string().into(),
+        value: SessionConfigOptionValue::value_id("gpt-5.5-plain".to_string()),
+    });
+    let [AgentEvent::ConfigOptions { options, .. }] = &step.events[..] else {
+        panic!("{:?}", step.events);
+    };
+    assert_eq!(
+        selects(options),
+        [(
+            "model".into(),
+            "gpt-5.5-plain".into(),
+            strings(&["gpt-5.5", "gpt-5.5-plain"])
+        )],
+        "no effort is offered for a model that takes none"
+    );
+    let turn = prompt(&mut codex, "p1", "hi");
+    assert_eq!(turn.send[0]["params"]["model"], "gpt-5.5-plain");
+    assert!(
+        turn.send[0]["params"].get("effort").is_none(),
+        "{}",
+        turn.send[0]["params"]
+    );
+}
+
+#[test]
 fn a_turn_before_any_choice_leaves_the_thread_s_model_to_codex() {
     let mut codex = opened_on_a_model();
     let turn = prompt(&mut codex, "p1", "hi");

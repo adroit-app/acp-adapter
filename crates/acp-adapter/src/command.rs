@@ -19,6 +19,18 @@ pub fn var(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
         .or_else(|| std::env::var_os(name))
 }
 
+/// The home directory of a program run with `env`: the one `env` names, so
+/// that an agent given a home of its own keeps its files there, or else
+/// acp-adapter's own.
+pub fn home(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| PathBuf::from(value))
+        .or_else(std::env::home_dir)
+}
+
 /// `env` with `name` set to `dir` after it, so that it wins, when `dir` is
 /// given: a configuration's own field over the same variable in its
 /// environment.
@@ -95,6 +107,16 @@ mod tests {
     fn a_name_the_environment_sets_wins_over_the_inherited_one() {
         let env = env([("PATH", "/only/here")]);
         assert_eq!(var(&env, "PATH"), Some("/only/here".into()));
+    }
+
+    #[test]
+    fn the_home_of_a_program_is_the_one_its_environment_gives() {
+        let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        assert_eq!(
+            home(&env([(name, "/home/work")])),
+            Some(PathBuf::from("/home/work"))
+        );
+        assert_eq!(home(&[]), std::env::home_dir());
     }
 
     #[test]

@@ -485,8 +485,12 @@ impl Codex {
                 let value = value.0.to_string();
                 match config.0.as_ref() {
                     options::MODEL => {
-                        if let Some(effort) = self.options.choose_model(&value) {
-                            self.chosen_effort = Some(effort);
+                        match self.options.choose_model(&value) {
+                            options::EffortAfter::Kept => {}
+                            options::EffortAfter::Moved(effort) => {
+                                self.chosen_effort = Some(effort);
+                            }
+                            options::EffortAfter::Dropped => self.chosen_effort = None,
                         }
                         self.chosen_model = Some(value);
                     }

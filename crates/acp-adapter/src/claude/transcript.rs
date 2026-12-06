@@ -17,12 +17,12 @@ pub const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 
 /// The configuration directory of a Claude Code run with `env`:
 /// `CLAUDE_CONFIG_DIR` as `env` or else the inherited environment sets it,
-/// or `.claude` in the home directory.
+/// or `.claude` in the home directory `env` gives.
 pub fn config_dir(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
     if let Some(dir) = crate::command::var(env, CONFIG_DIR_VAR) {
         return Some(PathBuf::from(dir));
     }
-    std::env::home_dir().map(|home| home.join(".claude"))
+    crate::command::home(env).map(|home| home.join(".claude"))
 }
 
 /// The name Claude Code gives the projects directory of `cwd`: the path with
@@ -325,6 +325,20 @@ pub fn title_entry(session: &str, title: &str) -> String {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn without_a_configuration_directory_it_is_under_the_home_the_environment_gives() {
+        if std::env::var_os(CONFIG_DIR_VAR).is_some() {
+            // The inherited directory wins over any home; nothing to tell apart.
+            return;
+        }
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let env = crate::command::env([(home, "/home/work")]);
+        assert_eq!(
+            config_dir(&env),
+            Some(PathBuf::from("/home/work").join(".claude"))
+        );
+    }
 
     #[test]
     fn the_user_s_latest_title_wins_over_the_generated_ones() {

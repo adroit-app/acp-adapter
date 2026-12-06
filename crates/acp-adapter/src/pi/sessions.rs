@@ -17,17 +17,17 @@ use serde_json::Value;
 
 /// The agent directory of a Pi run with `env`: `PI_CODING_AGENT_DIR` as
 /// `env` or else the inherited environment sets it, or `.pi/agent` in the
-/// home directory.
+/// home directory `env` gives.
 pub fn agent_dir(env: &[(OsString, OsString)]) -> Option<PathBuf> {
     match crate::command::var(env, "PI_CODING_AGENT_DIR") {
         Some(dir) => {
             let dir = PathBuf::from(dir);
             match dir.strip_prefix("~") {
-                Ok(rest) => std::env::home_dir().map(|home| home.join(rest)),
+                Ok(rest) => crate::command::home(env).map(|home| home.join(rest)),
                 Err(_) => Some(dir),
             }
         }
-        None => std::env::home_dir().map(|home| home.join(".pi").join("agent")),
+        None => crate::command::home(env).map(|home| home.join(".pi").join("agent")),
     }
 }
 
@@ -435,6 +435,18 @@ pub fn list(root: &Path, query: &ListQuery) -> Result<SessionPage, crate::acp::E
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn the_agent_directory_is_under_the_home_the_environment_gives() {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let work = PathBuf::from("/home/work");
+        let tilde = crate::command::env([(home, "/home/work"), ("PI_CODING_AGENT_DIR", "~/pi")]);
+        assert_eq!(agent_dir(&tilde), Some(work.join("pi")));
+        if std::env::var_os("PI_CODING_AGENT_DIR").is_none() {
+            let plain = crate::command::env([(home, "/home/work")]);
+            assert_eq!(agent_dir(&plain), Some(work.join(".pi").join("agent")));
+        }
+    }
 
     fn line(value: Value) -> String {
         format!("{value}\n")

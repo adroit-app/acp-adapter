@@ -65,6 +65,17 @@ fn text(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What became of the reasoning effort when the client chose a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortAfter {
+    /// The model takes the effort the thread has, or Codex did not say.
+    Kept,
+    /// The model does not take it: its default, which turns now set.
+    Moved(String),
+    /// The model takes no effort, so turns set none.
+    Dropped,
+}
+
 /// What a session knows of Codex's model and reasoning effort.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -93,18 +104,27 @@ impl Options {
         self.models.iter().find(|row| row.value == model)
     }
 
-    /// The client chose `model`. When the effort the thread has is not one
-    /// the model takes, it moves to the model's default, which is given.
-    pub fn choose_model(&mut self, model: &str) -> Option<String> {
+    /// The client chose `model`, and what became of the effort: kept when
+    /// the model takes it, moved to the model's default when it does not,
+    /// and dropped when the model takes no effort at all.
+    pub fn choose_model(&mut self, model: &str) -> EffortAfter {
         self.model = Some(model.to_string());
-        let row = self.row(model)?;
-        let takes = |effort: &String| row.efforts.iter().any(|(taken, _)| taken == effort);
-        if row.efforts.is_empty() || self.effort.as_ref().is_some_and(takes) {
-            return None;
+        let Some(row) = self.row(model) else {
+            return EffortAfter::Kept;
+        };
+        if row.efforts.is_empty() {
+            self.effort = None;
+            return EffortAfter::Dropped;
         }
-        let effort = row.default_effort.clone()?;
+        let takes = |effort: &String| row.efforts.iter().any(|(taken, _)| taken == effort);
+        if self.effort.as_ref().is_some_and(takes) {
+            return EffortAfter::Kept;
+        }
+        let Some(effort) = row.default_effort.clone() else {
+            return EffortAfter::Kept;
+        };
         self.effort = Some(effort.clone());
-        Some(effort)
+        EffortAfter::Moved(effort)
     }
 
     /// The client chose `effort`.
