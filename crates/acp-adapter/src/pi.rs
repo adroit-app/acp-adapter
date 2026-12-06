@@ -74,6 +74,8 @@ pub enum Opening {
     New(String),
     /// The session in this file.
     File(PathBuf),
+    /// A copy of the session in `file`, a new session with the id `id`.
+    Fork { file: PathBuf, id: String },
 }
 
 /// The arguments Pi is started with for a session, the permission gate at
@@ -83,6 +85,12 @@ pub fn arguments(config: &PiConfig, gate: &Path, opening: &Opening) -> Vec<OsStr
     match opening {
         Opening::New(id) => args.extend(["--session-id".into(), id.into()]),
         Opening::File(file) => args.extend(["--session".into(), file.into()]),
+        Opening::Fork { file, id } => args.extend([
+            "--fork".into(),
+            file.into(),
+            "--session-id".into(),
+            id.into(),
+        ]),
     }
     if let Some(dir) = &config.session_dir {
         args.extend(["--session-dir".into(), dir.into()]);
@@ -151,7 +159,7 @@ impl Backend for PiBackend {
             logout: false,
             list_sessions: true,
             set_title: false,
-            fork_session: false,
+            fork_session: true,
         }
     }
 
@@ -176,10 +184,11 @@ impl Backend for PiBackend {
         let config = self.config.clone();
         let prepared = (|| -> Result<_, crate::acp::Error> {
             let gate = gate()?;
-            if !open.load {
+            if !open.load && open.fork.is_none() {
                 return Ok((gate, Opening::New(open.session_id.0.to_string()), None));
             }
-            let id = open.session_id.0.to_string();
+            // A fork reads the session it copies; the copy has no file yet.
+            let id = open.fork.as_ref().unwrap_or(&open.session_id).0.to_string();
             let file = sessions::sessions_dir(config.session_dir.as_deref())
                 .and_then(|root| sessions::find(&root, &id))
                 .ok_or_else(|| {
@@ -190,7 +199,14 @@ impl Backend for PiBackend {
                     .data(format!("could not read {}: {error}", file.display()))
             })?;
             let history = sessions::read(&open.session_id, &open.cwd, &jsonl);
-            Ok((gate, Opening::File(file), Some(history)))
+            let opening = match open.fork {
+                Some(_) => Opening::Fork {
+                    file,
+                    id: open.session_id.0.to_string(),
+                },
+                None => Opening::File(file),
+            };
+            Ok((gate, opening, Some(history)))
         })();
         Box::pin(async move {
             let ((gate_dir, gate), opening, history) = prepared?;
@@ -278,6 +294,31 @@ mod tests {
                 "--thinking",
                 "high",
                 "--no-skills",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fork_copies_the_session_s_file_into_a_new_session_under_the_fork_s_id() {
+        let args = arguments(
+            &PiConfig::new(),
+            Path::new("/tmp/gate.ts"),
+            &Opening::Fork {
+                file: "/sessions/1_s1.jsonl".into(),
+                id: "s2".into(),
+            },
+        );
+        assert_eq!(
+            strings(&args),
+            [
+                "--mode",
+                "rpc",
+                "-e",
+                "/tmp/gate.ts",
+                "--fork",
+                "/sessions/1_s1.jsonl",
+                "--session-id",
+                "s2",
             ]
         );
     }

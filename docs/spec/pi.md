@@ -11,7 +11,10 @@ from the moment it opens until it ends.
 A session's id is its Pi session's id, so `pi --session <id>` opens the same
 conversation, and `session/load` or `session/resume` with the id of a
 session Pi has — started by acp-adapter or not — replays it and continues
-it. A session that Pi has not recorded cannot be loaded. `session/list`
+it. A session that Pi has not recorded cannot be loaded. `session/fork` of
+such a session, even one open in another Pi, replays it under a new id and
+continues a copy that Pi makes of it, under that id; the session forked is
+never written to. `session/list`
 lists Pi's sessions in which the user said something, most recently written
 first, titled by the name the user gave them or their first message.
 

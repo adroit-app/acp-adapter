@@ -301,3 +301,64 @@ async fn a_loaded_session_opens_its_file_replays_its_history_and_is_listed() {
         "{log}"
     );
 }
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_replays_the_session_and_runs_pi_on_a_copy_under_its_own_id() {
+    use acp_adapter::acp::v1::schema::ForkSessionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pi.log");
+    let sessions = dir.path().join("sessions");
+    let folder = sessions.join("--work--");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cwd = dir.path().to_path_buf();
+    let file = folder.join("2026-12-06T00-00-00-000Z_s-old.jsonl");
+    let recorded = [
+        serde_json::json!({ "type": "session", "version": 3, "id": "s-old",
+            "timestamp": "2026-12-06T00:00:00.000Z", "cwd": cwd }),
+        serde_json::json!({ "type": "message", "id": "a", "parentId": null,
+            "timestamp": "2026-12-06T00:00:01.000Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": "before" }] } }),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    std::fs::write(&file, &recorded).unwrap();
+    let told = Told::default();
+    let forked = Arc::new(Mutex::new(String::new()));
+    let named = forked.clone();
+    let client = client!(told).connect_with(adapter(config(&log, &sessions)), async move |cx| {
+        let init = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        assert!(init.agent_capabilities.session_capabilities.fork.is_some());
+        let fork = cx
+            .send_request(ForkSessionRequest::new("s-old", cwd.clone()))
+            .block_task()
+            .await?;
+        *named.lock().unwrap() = fork.session_id.0.to_string();
+        cx.send_request(PromptRequest::new(fork.session_id, vec!["after".into()]))
+            .block_task()
+            .await?;
+        let missing = cx
+            .send_request(ForkSessionRequest::new("s-none", cwd))
+            .block_task()
+            .await;
+        assert!(missing.is_err(), "Pi has no such session");
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let forked = forked.lock().unwrap().clone();
+    assert_ne!(forked, "s-old");
+    assert_eq!(*told.lock().unwrap(), ["before", "echo: after"]);
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.contains(&format!("--fork {} --session-id {forked}", file.display())),
+        "{log}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), recorded);
+}
