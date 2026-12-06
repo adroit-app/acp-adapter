@@ -39,9 +39,35 @@ pub fn update(update: &v1::SessionUpdate) -> Option<v2::SessionUpdate> {
                 }
             }
         }
+        "config_option_update" => {
+            let options = value["configOptions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            value["configOptions"] = options.into_iter().map(config_option_json).collect();
+        }
         _ => {}
     }
     serde_json::from_value(value).ok()
+}
+
+/// v1 config options as v2's; any v2 cannot read is left out.
+pub fn config_options(options: &[v1::SessionConfigOption]) -> Vec<v2::SessionConfigOption> {
+    options
+        .iter()
+        .filter_map(|option| from_json(config_option_json(serde_json::to_value(option).ok()?)))
+        .collect()
+}
+
+/// A config option's wire form in v2's shape, which names its id `configId`.
+fn config_option_json(mut option: Value) -> Value {
+    if let Some(id) = option
+        .as_object_mut()
+        .and_then(|option| option.remove("id"))
+    {
+        option["configId"] = id;
+    }
+    option
 }
 
 /// A v1 tool call update as v2's, for the subject of a permission request.
@@ -106,6 +132,30 @@ mod tests {
         assert_eq!(value["sessionUpdate"], "plan_update");
         assert_eq!(value["plan"]["planId"], PLAN_ID);
         assert_eq!(value["plan"]["entries"][0]["content"], "test");
+    }
+
+    fn model() -> Value {
+        json!({ "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": "small", "options": [{ "value": "small", "name": "Small" }] })
+    }
+
+    #[test]
+    fn a_config_option_is_named_by_v2_s_config_id() {
+        let option: v1::SessionConfigOption = serde_json::from_value(model()).unwrap();
+        let value = serde_json::to_value(config_options(&[option])).unwrap();
+        assert_eq!(value[0]["configId"], "model");
+        assert_eq!(value[0]["currentValue"], "small");
+        assert!(value[0].get("id").is_none());
+        let update: v1::SessionUpdate = serde_json::from_value(
+            json!({ "sessionUpdate": "config_option_update", "configOptions": [model()] }),
+        )
+        .unwrap();
+        let value = serde_json::to_value(update_v2(&update)).unwrap();
+        assert_eq!(value["configOptions"][0]["configId"], "model");
+    }
+
+    fn update_v2(update: &v1::SessionUpdate) -> v2::SessionUpdate {
+        super::update(update).expect("converted")
     }
 
     #[test]

@@ -159,6 +159,14 @@ impl Backend for Scripted {
         });
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
+                if let AgentCommand::SetConfigOption { change, value, .. } = &command {
+                    let model = serde_json::to_value(value).unwrap()["value"].clone();
+                    let _ = events.send(AgentEvent::ConfigOptions {
+                        options: vec![model_option(model.as_str().unwrap_or_default())],
+                        change: Some(*change),
+                    });
+                    continue;
+                }
                 if let AgentCommand::Prompt { id, prompt } = command {
                     let _ = events.send(AgentEvent::Taken { id: id.clone() });
                     let text = match &prompt[0] {
@@ -206,10 +214,20 @@ impl Backend for Scripted {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: named,
-                config_options: Vec::new(),
+                config_options: vec![model_option("small")],
             })
         })
     }
+}
+
+/// The scripted agent's one config option: its model, `small` or `large`.
+fn model_option(current: &str) -> acp_adapter::acp::v1::schema::SessionConfigOption {
+    serde_json::from_value(serde_json::json!({
+        "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": current,
+        "options": [{ "value": "small", "name": "Small" }, { "value": "large", "name": "Large" }],
+    }))
+    .unwrap()
 }
 
 fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
@@ -890,4 +908,63 @@ async fn an_open_session_retains_a_message_once_however_many_chunks_it_came_in()
         .map(|update| update["content"]["text"].clone())
         .collect();
     assert_eq!(replayed, ["echo: chunks more"], "{seen:#?}");
+}
+
+#[tokio::test]
+async fn a_v2_client_is_given_the_session_s_config_options_and_sets_them_through_the_agent() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let current = |options: &[v2::SessionConfigOption]| {
+            let option = serde_json::to_value(&options[0]).unwrap();
+            assert_eq!(
+                option["configId"], "model",
+                "v2 names an option's id configId"
+            );
+            option["currentValue"].clone()
+        };
+        assert_eq!(current(&session.config_options), "small");
+        let set = cx
+            .send_request(v2::SetSessionConfigOptionRequest::new(
+                session.session_id.clone(),
+                "model",
+                v2::SessionConfigOptionValue::id("large"),
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&set.config_options), "large");
+        let refused = cx
+            .send_request(v2::SetSessionConfigOptionRequest::new(
+                session.session_id.clone(),
+                "model",
+                v2::SessionConfigOptionValue::id("huge"),
+            ))
+            .block_task()
+            .await
+            .expect_err("a value the option does not list");
+        assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+        let resumed = cx
+            .send_request(v2::ResumeSessionRequest::new(
+                session.session_id,
+                v2::AbsolutePath::new("/tmp"),
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&resumed.config_options), "large");
+        let unknown = cx
+            .send_request(v2::SetSessionConfigOptionRequest::new(
+                "unknown",
+                "model",
+                v2::SessionConfigOptionValue::id("large"),
+            ))
+            .block_task()
+            .await;
+        assert!(unknown.is_err(), "no session is open under that id");
+        Ok(())
+    })
+    .await;
 }

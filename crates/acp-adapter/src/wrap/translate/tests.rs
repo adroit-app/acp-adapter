@@ -1,6 +1,6 @@
 use super::*;
 use crate::acp::v1::schema::ContentBlock;
-use crate::adapter::PromptId;
+use crate::adapter::{ChangeId, PromptId};
 
 fn client(read: bool, write: bool, terminal: bool) -> ClientSide {
     let (calls, _) = tokio::sync::mpsc::unbounded_channel();
@@ -109,6 +109,127 @@ fn what_the_agent_says_while_a_new_session_opens_reaches_the_client_once_it_is_o
     };
     assert_eq!(session, &SessionId::new("s1"));
     assert_eq!(serde_json::to_value(update).unwrap(), commands);
+}
+
+/// A model option, as an agent gives it, set to `current`.
+fn model(current: &str) -> Value {
+    json!({ "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": current,
+        "options": [{ "value": "small", "name": "Small" }, { "value": "large", "name": "Large" }] })
+}
+
+#[test]
+fn a_session_s_config_options_are_the_ones_the_agent_opened_it_with() {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "result": { "sessionId": "s1", "configOptions": [model("small")] } }));
+    let opened = step.opened.expect("opened").expect("open");
+    assert_eq!(
+        serde_json::to_value(&opened.config_options).unwrap(),
+        json!([model("small")])
+    );
+}
+
+/// The command that sets `model` to `value` as change `change`.
+fn set_model(change: u64, value: &str) -> AgentCommand {
+    AgentCommand::SetConfigOption {
+        change: ChangeId(change),
+        config: "model".into(),
+        value: value.into(),
+    }
+}
+
+#[test]
+fn a_config_option_is_set_on_the_agent_and_answered_with_its_options() {
+    let mut translation = open();
+    let step = translation.command(set_model(7, "large"));
+    assert_eq!(step.send[0]["method"], "session/set_config_option");
+    assert_eq!(
+        step.send[0]["params"],
+        json!({ "sessionId": "s1", "configId": "model", "value": "large" })
+    );
+    let id = step.send[0]["id"].clone();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": id, "result": { "configOptions": [model("large")] } }),
+    );
+    let [AgentEvent::ConfigOptions { options, change }] = &step.events[..] else {
+        panic!("configured: {:?}", step.events);
+    };
+    assert_eq!(*change, Some(ChangeId(7)));
+    assert_eq!(
+        serde_json::to_value(options).unwrap(),
+        json!([model("large")])
+    );
+    let step = translation.command(set_model(8, "huge"));
+    let id = step.send[0]["id"].clone();
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": id,
+        "error": { "code": -32602, "message": "Invalid params", "data": "no such model" } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(8),
+            error: "Invalid params: no such model".into()
+        }]
+    );
+}
+
+#[test]
+fn a_config_option_set_once_the_agent_ended_is_refused_without_asking_it() {
+    let mut translation = open();
+    translation.exited();
+    let step = translation.command(set_model(1, "large"));
+    assert!(step.send.is_empty());
+    assert!(matches!(
+        step.events[..],
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(1),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn a_config_change_the_agent_ended_before_answering_is_refused() {
+    let mut translation = open();
+    translation.command(set_model(7, "large"));
+    translation.command(set_model(8, "small"));
+    assert_eq!(
+        translation.exited().events,
+        [
+            AgentEvent::ConfigRefused {
+                change: ChangeId(7),
+                error: "the agent has ended".into()
+            },
+            AgentEvent::ConfigRefused {
+                change: ChangeId(8),
+                error: "the agent has ended".into()
+            },
+            AgentEvent::Exited,
+        ]
+    );
+}
+
+#[test]
+fn options_the_agent_changes_on_its_own_are_kept_by_the_session() {
+    let mut translation = open();
+    let step = translation.message(&update(
+        json!({ "sessionUpdate": "config_option_update", "configOptions": [model("large")] }),
+    ));
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: None,
+        },
+    ] = &step.events[..]
+    else {
+        panic!("options: {:?}", step.events);
+    };
+    assert_eq!(
+        serde_json::to_value(options).unwrap(),
+        json!([model("large")])
+    );
 }
 
 #[test]

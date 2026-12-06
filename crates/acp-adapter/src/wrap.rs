@@ -131,9 +131,7 @@ impl Backend for WrapBackend {
                 history: session.opened.history,
                 prompts: Vec::new(),
                 session_id: Some(session.opened.id),
-                // The agent offers its own config options; passing them through
-                // is not served yet, so none are offered.
-                config_options: Vec::new(),
+                config_options: session.opened.config_options,
             })
         })
     }

@@ -79,6 +79,5 @@ acp-adapter does not serve:
 
 - session titles a client sets;
 - session modes;
-- config options on ACP v2;
 - a sessions directory set only in Pi's settings: pass it with
   `--session-dir`.

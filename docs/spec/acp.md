@@ -27,7 +27,8 @@ the same conversation.
 
 When the agent's process ends while its session is open, the turn in flight
 fails. Every prompt held behind it or sent afterwards fails too, with the
-error "the agent has ended".
+error "the agent has ended". A config change the agent had not answered yet
+is refused with the same error.
 
 ## What the agent advertises
 
@@ -57,6 +58,14 @@ What is read from `initialize` decides; the agent's name never does.
   the first prompt.
 - A turn ending as the agent's `session/prompt` answer says.
 
+## Configuration
+
+A session's config options, such as its model and mode, are the agent's:
+the client is given them as the agent opened the session with them,
+`session/set_config_option` sets one on the agent and is answered with every
+option as the agent then has them, and the agent's updates about them reach
+the client.
+
 ## Asking the user
 
 Each permission the agent asks for reaches the client as
@@ -82,8 +91,8 @@ is refused as not found.
 ## Not supported
 
 - `authenticate`, and the agent's own sign-in methods.
-- Session modes, models and config options, including updates the agent
-  sends about them, which pass through untouched.
+- Session modes and models apart from config options, including updates
+  the agent sends about them, which pass through untouched.
 - `session/set_title`; the agent's title still reaches the client.
 - Audio in prompts, and MCP servers over HTTP or SSE.
 - An agent that speaks only ACP v2.

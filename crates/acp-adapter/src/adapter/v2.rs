@@ -57,6 +57,10 @@ enum Inbox {
         Responder<v2::ListSessionsResponse>,
     ),
     Prompt(v2::PromptRequest, Responder<v2::PromptResponse>),
+    SetConfig(
+        Box<v2::SetSessionConfigOptionRequest>,
+        Responder<v2::SetSessionConfigOptionResponse>,
+    ),
     Cancel(v2::CancelSessionNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
@@ -159,6 +163,12 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                forward!(v2::SetSessionConfigOptionRequest, |request, responder| {
+                    Inbox::SetConfig(Box::new(request), responder)
+                }),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 forward!(QueueListRequest, Inbox::QueueList),
                 agent_client_protocol::on_receive_request!(),
             )
@@ -213,6 +223,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     opening: HashMap::new(),
                     generation: 0,
                     prompts: HashMap::new(),
+                    configs: HashMap::new(),
                     next_request: 0,
                 };
                 loop {
@@ -251,6 +262,7 @@ struct State<B> {
     opening: HashMap<v1::SessionId, Opening>,
     generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
+    configs: HashMap<RequestId, Responder<v2::SetSessionConfigOptionResponse>>,
     next_request: u64,
 }
 
@@ -331,6 +343,7 @@ impl<B: Backend> State<B> {
             }
             Inbox::List(request, responder) => self.list(*request, responder),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
+            Inbox::SetConfig(request, responder) => self.set_config_option(*request, responder),
             Inbox::Cancel(notification) => {
                 self.with_session(&session_id(&notification.session_id), Session::cancel);
                 Ok(())
@@ -495,11 +508,13 @@ impl<B: Backend> State<B> {
         if let Some(live) = self.sessions.get(&id) {
             // Already open on this connection: what it retains, then its state.
             let activity = live.activity.clone();
+            let config_options = convert::config_options(&live.session.config_options());
             if replay {
                 self.replay(&id)?;
             }
             self.tell(&id, activity)?;
-            return responder.respond(v2::ResumeSessionResponse::new());
+            return responder
+                .respond(v2::ResumeSessionResponse::new().config_options(config_options));
         }
         let open = Open {
             session_id: id,
@@ -634,7 +649,9 @@ impl<B: Backend> State<B> {
         if self.sessions.contains_key(&id) {
             return then.fail(already_open(&id));
         }
+        let config_options = convert::config_options(&opened.config_options);
         let mut session = Session::new(id.clone(), VIEW);
+        session.offer(opened.config_options);
         session.remember(opened.prompts);
         let AgentLink {
             commands,
@@ -670,7 +687,9 @@ impl<B: Backend> State<B> {
         );
         match then {
             Then::New(responder) => {
-                responder.respond(v2::NewSessionResponse::new(v2_session(&id)))?;
+                responder.respond(
+                    v2::NewSessionResponse::new(v2_session(&id)).config_options(config_options),
+                )?;
                 self.tell(&id, idle())
             }
             Then::Resume { responder, replay } => {
@@ -678,7 +697,7 @@ impl<B: Backend> State<B> {
                     self.replay(&id)?;
                 }
                 self.tell(&id, idle())?;
-                responder.respond(v2::ResumeSessionResponse::new())
+                responder.respond(v2::ResumeSessionResponse::new().config_options(config_options))
             }
         }
     }
@@ -702,6 +721,35 @@ impl<B: Backend> State<B> {
             steer: meta.steer,
         };
         self.with_session(&id, |session| session.prompt(request_id, submit));
+        Ok(())
+    }
+
+    /// `session/set_config_option`: the option set through the session,
+    /// answered with every option as it then stands.
+    fn set_config_option(
+        &mut self,
+        request: v2::SetSessionConfigOptionRequest,
+        responder: Responder<v2::SetSessionConfigOptionResponse>,
+    ) -> crate::acp::Result<()> {
+        let id = session_id(&request.session_id);
+        if !self.sessions.contains_key(&id) {
+            return responder.respond_with_error(not_found(&id));
+        }
+        let Some(value) = serde_json::to_value(&request.value)
+            .ok()
+            .and_then(convert::from_json::<v1::SessionConfigOptionValue>)
+        else {
+            return responder.respond_with_error(
+                crate::acp::Error::invalid_params().data("a value acp-adapter does not take"),
+            );
+        };
+        let request_id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.configs.insert(request_id, responder);
+        let config = v1::SessionConfigId::new(request.config_id.0.to_string());
+        self.with_session(&id, |session| {
+            session.set_config_option(request_id, config, value)
+        });
         Ok(())
     }
 
@@ -794,9 +842,18 @@ impl<B: Backend> State<B> {
                     None => Ok(()),
                 }
             }
-            // v2 does not serve `session/set_config_option`, so no request
-            // waits on it.
-            Effect::Configured { .. } => Ok(()),
+            Effect::Configured { request, result } => {
+                let Some(responder) = self.configs.remove(&request) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(options) => responder.respond(v2::SetSessionConfigOptionResponse::new(
+                        convert::config_options(&options),
+                    )),
+                    Err(error) => responder
+                        .respond_with_error(crate::acp::Error::invalid_params().data(error)),
+                }
+            }
             Effect::State(activity) => {
                 if let Some(live) = self.sessions.get_mut(id) {
                     live.activity = activity.clone();

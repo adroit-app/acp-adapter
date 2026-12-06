@@ -15,10 +15,12 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::{
-    AuthMethodTerminal, ContentChunk, McpServer, MessageId, RequestPermissionRequest, SessionId,
-    SessionNotification, SessionUpdate, StopReason,
+    AuthMethodTerminal, ContentChunk, McpServer, MessageId, RequestPermissionRequest,
+    SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
 };
-use crate::adapter::{AgentCommand, AgentEvent, AgentInfo, Answer, AskId, ClientSide, Question};
+use crate::adapter::{
+    AgentCommand, AgentEvent, AgentInfo, Answer, AskId, ChangeId, ClientSide, Question,
+};
 
 /// The ACP version spoken to the agent. Every turn's end, message and
 /// permission is read the v1 way.
@@ -53,6 +55,8 @@ pub struct Opened {
     pub id: SessionId,
     /// What the agent replayed while it loaded the session.
     pub history: Vec<(SessionId, SessionUpdate)>,
+    /// The session's configuration options, as the agent opened it with.
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 /// What one message or command came to.
@@ -75,6 +79,8 @@ enum Sent {
     New,
     Load,
     Prompt,
+    /// A config option the client asked to change.
+    Configure(ChangeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,14 +173,20 @@ impl Translation {
     pub fn command(&mut self, command: AgentCommand) -> Step {
         let mut step = Step::default();
         let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Open) else {
-            // A prompt is answered, or the client would wait on it forever;
-            // a cancel or an answer has no turn or question left to reach.
+            // A prompt or a change is answered, or the client would wait on
+            // it forever; a cancel or an answer has no turn or question
+            // left to reach.
             match command {
                 AgentCommand::Prompt { .. } => step.events.push(AgentEvent::TurnFailed {
                     error: self.unreachable().into(),
                 }),
+                AgentCommand::SetConfigOption { change, .. } => {
+                    step.events.push(AgentEvent::ConfigRefused {
+                        change,
+                        error: "the session is not open".into(),
+                    });
+                }
                 AgentCommand::Interrupt | AgentCommand::Answer { .. } => {}
-                AgentCommand::SetConfigOption { .. } => {}
             }
             return step;
         };
@@ -203,8 +215,23 @@ impl Translation {
                     step.send.push(result(id, json!({ "outcome": outcome })));
                 }
             }
-            // No config options are offered, so none is set.
-            AgentCommand::SetConfigOption { .. } => {}
+            AgentCommand::SetConfigOption {
+                change,
+                config,
+                value,
+            } => {
+                let mut params = json!({ "sessionId": session.0, "configId": config.0 });
+                if let (Value::Object(params), Ok(Value::Object(value))) =
+                    (&mut params, serde_json::to_value(&value))
+                {
+                    params.extend(value);
+                }
+                step.send.push(self.request(
+                    Sent::Configure(change),
+                    "session/set_config_option",
+                    params,
+                ));
+            }
         }
         step
     }
@@ -233,6 +260,22 @@ impl Translation {
     /// The agent's process ended.
     pub fn exited(&mut self) -> Step {
         let mut step = Step::default();
+        let mut changes: Vec<(u64, ChangeId)> = self
+            .sent
+            .iter()
+            .filter_map(|(id, sent)| match sent {
+                Sent::Configure(change) => Some((*id, *change)),
+                _ => None,
+            })
+            .collect();
+        changes.sort_unstable_by_key(|(id, _)| *id);
+        for (_, change) in changes {
+            step.events.push(AgentEvent::ConfigRefused {
+                change,
+                error: "the agent has ended".into(),
+            });
+        }
+        self.sent.clear();
         match self.phase {
             Phase::Opening => {
                 step.opened = Some(Err(crate::acp::Error::internal_error()
@@ -293,6 +336,16 @@ impl Translation {
             step.events.push(AgentEvent::Titled {
                 title,
                 by_user: false,
+            });
+            return;
+        }
+        if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update
+            && !loading
+        {
+            // The session keeps the options and tells the client.
+            step.events.push(AgentEvent::ConfigOptions {
+                options: update.config_options.clone(),
+                change: None,
             });
             return;
         }
@@ -415,8 +468,23 @@ impl Translation {
                             .map(|(session, update)| AgentEvent::Update { session, update }),
                     );
                 }
-                step.opened = Some(Ok(Opened { id, history }));
+                let config_options = config_options(&result["configOptions"]);
+                step.opened = Some(Ok(Opened {
+                    id,
+                    history,
+                    config_options,
+                }));
             }
+            Sent::Configure(change) => step.events.push(match error {
+                Some(error) => AgentEvent::ConfigRefused {
+                    change,
+                    error: describe_error(&error),
+                },
+                None => AgentEvent::ConfigOptions {
+                    options: config_options(&result["configOptions"]),
+                    change: Some(change),
+                },
+            }),
             Sent::Prompt => {
                 self.message = None;
                 let event = match error {
@@ -442,6 +510,16 @@ impl Translation {
         self.phase = Phase::Ended;
         step.opened = Some(Err(error));
     }
+}
+
+/// The config options in `value`, leaving out any not read.
+fn config_options(value: &Value) -> Vec<SessionConfigOption> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| serde_json::from_value(option.clone()).ok())
+        .collect()
 }
 
 /// The title a `session_info_update` gives, if it gives one.

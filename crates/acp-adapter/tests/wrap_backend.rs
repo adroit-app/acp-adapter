@@ -45,6 +45,7 @@ impl Launch for InProcess {
 /// - anything else: says it back, then how much context it used.
 ///
 /// Loading `fake-1` replays a prompt, an answer and the title `Earlier`.
+/// Its one config option is its model, `small` or `large`.
 async fn scripted(pipe: DuplexStream) {
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut lines = BufReader::new(reader).lines();
@@ -69,9 +70,15 @@ async fn scripted(pipe: DuplexStream) {
                     "sessionCapabilities": { "list": {} },
                 },
             } })),
-            Some("session/new") => {
-                out.push(json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "fake-1" } }))
-            }
+            Some("session/new") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "sessionId": "fake-1", "configOptions": [model("small")],
+            } })),
+            Some("session/set_config_option") => match params["value"].as_str() {
+                Some(value @ ("small" | "large")) => out.push(json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "configOptions": [model(value)] } })),
+                _ => out.push(json!({ "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "Invalid params" } })),
+            },
             Some("session/load") => {
                 for (kind, text) in [
                     ("user_message_chunk", "Fix it"),
@@ -154,6 +161,13 @@ async fn scripted(pipe: DuplexStream) {
         }
         flush(&mut writer, &mut out).await;
     }
+}
+
+/// The scripted agent's model option, set to `current`.
+fn model(current: &str) -> Value {
+    json!({ "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": current,
+        "options": [{ "value": "small", "name": "Small" }, { "value": "large", "name": "Large" }] })
 }
 
 async fn flush(writer: &mut tokio::io::WriteHalf<DuplexStream>, out: &mut Vec<Value>) {
@@ -536,5 +550,46 @@ async fn a_v2_client_sees_the_agent_s_words_under_a_message_id() {
             }
             Ok(())
         }))
+    .await;
+}
+
+#[tokio::test]
+async fn the_agent_s_config_options_reach_the_client_and_its_choice_the_agent() {
+    use acp_adapter::acp::v1::schema::SetSessionConfigOptionRequest;
+    let agent = adapter().await;
+    run(Client.v1().connect_with(agent, async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/work"))
+            .block_task()
+            .await?;
+        let options = serde_json::to_value(session.config_options.expect("options")).unwrap();
+        assert_eq!(options, json!([model("small")]));
+        let set = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.session_id.clone(),
+                "model",
+                "large",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(
+            serde_json::to_value(set.config_options).unwrap(),
+            json!([model("large")])
+        );
+        let refused = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.session_id,
+                "model",
+                "huge",
+            ))
+            .block_task()
+            .await
+            .expect_err("the agent refuses a value it does not offer");
+        assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+        Ok(())
+    }))
     .await;
 }
