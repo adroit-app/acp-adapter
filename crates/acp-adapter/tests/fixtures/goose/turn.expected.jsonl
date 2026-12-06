@@ -1,0 +1,16 @@
+{"send":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false},"clientInfo":{"name":"acp-adapter","version":"0.0.0"}}}}
+{"send":{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}}
+{"opened":"20261206_1"}
+{"taken":"p1"}
+{"send":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"20261206_1","prompt":[{"type":"text","text":"Fix the failing test"}]}}}
+{"titled":"Fix the failing test","byUser":false}
+{"session":"20261206_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me run "},"messageId":"msg_a1","_meta":{"goose":{"created":1796544000}}}}
+{"session":"20261206_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the tests."},"messageId":"msg_a1","_meta":{"goose":{"created":1796544000}}}}
+{"session":"20261206_1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_01","title":"developer: shell · cargo test","rawInput":{"command":"cargo test"},"_meta":{"goose":{"toolCall":{"toolName":"developer__shell","extensionName":"developer"}}}}}
+{"asked":"0","session":"20261206_1"}
+{"send":{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}}
+{"session":"20261206_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01","status":"in_progress"}}
+{"session":"20261206_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01","status":"completed","content":[{"type":"content","content":{"type":"text","text":"test result: FAILED. 1 passed; 1 failed"}}]}}
+{"session":"20261206_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"One test fails: `last` is off by one."},"messageId":"msg_a2","_meta":{"goose":{"created":1796544003}}}}
+{"session":"20261206_1","update":{"sessionUpdate":"usage_update","used":5120,"size":200000}}
+{"turnEnded":"end_turn"}

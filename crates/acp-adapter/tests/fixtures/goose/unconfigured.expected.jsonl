@@ -1,0 +1,3 @@
+{"send":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false},"clientInfo":{"name":"acp-adapter","version":"0.0.0"}}}}
+{"send":{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}}
+{"refused":{"code":-32000,"message":"Authentication required","data":"Goose has no provider configured; run `goose configure` to choose one and sign in to it"}}
