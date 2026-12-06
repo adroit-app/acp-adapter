@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification,
-    CreateElicitationRequest, CreateElicitationResponse, Implementation, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, LogoutCapabilities, LogoutRequest, LogoutResponse, McpServer,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionCapabilities, SessionConfigOption, SessionId, SessionInfo,
-    SessionListCapabilities, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason,
+    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodId, AuthenticateRequest,
+    AuthenticateResponse, CancelNotification, CreateElicitationRequest, CreateElicitationResponse,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, LogoutCapabilities,
+    LogoutRequest, LogoutResponse, McpServer, Meta, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities, SessionConfigOption,
+    SessionId, SessionInfo, SessionListCapabilities, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
@@ -44,10 +44,10 @@ pub struct AgentInfo {
     pub load_session: bool,
     pub image: bool,
     pub embedded_context: bool,
-    /// How the user signs the agent in. Advertised to clients that can run
-    /// them; only terminal methods are offered, as the agent's own login
-    /// runs in a terminal.
-    pub auth_methods: Vec<AuthMethodTerminal>,
+    /// How the user signs the agent in. A terminal method is offered to
+    /// clients that run terminal logins; an agent method to every client,
+    /// which signs in with it through [`Backend::authenticate`].
+    pub auth_methods: Vec<AuthMethod>,
     /// Whether [`Backend::logout`] signs the agent out.
     pub logout: bool,
     /// Whether [`Backend::list_sessions`] lists the agent's sessions.
@@ -160,6 +160,18 @@ pub trait Backend: Send + Sync + 'static {
         Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
     }
 
+    /// Signs the agent in with `method` (`authenticate`, `auth/login`), one
+    /// of the agent methods [`AgentInfo::auth_methods`] offers, with the
+    /// `_meta` the client sent along. Sessions opened after it succeeds use
+    /// the sign-in.
+    fn authenticate(
+        &self,
+        _method: AuthMethodId,
+        _meta: Option<Meta>,
+    ) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
     /// Keeps `title`, which the user chose, as the session's title where the
     /// agent keeps titles (`session/set_title`), when [`AgentInfo::set_title`]
     /// says it can. Gives the title as kept. `cwd` is the session's
@@ -241,6 +253,40 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
             v1.connect_to(client).await
         }
     }
+}
+
+/// Signs the agent in with `method` when it is one of the agent methods the
+/// backend offers; a method it does not run itself is refused.
+pub(crate) fn sign_in<B: Backend>(
+    backend: &B,
+    method: AuthMethodId,
+    meta: Option<Meta>,
+) -> Result<
+    BoxFuture<'static, Result<(), agent_client_protocol::Error>>,
+    agent_client_protocol::Error,
+> {
+    let offered = backend
+        .info()
+        .auth_methods
+        .iter()
+        .any(|offered| matches!(offered, AuthMethod::Agent(agent) if agent.id == method));
+    if !offered {
+        return Err(agent_client_protocol::Error::invalid_params().data(format!(
+            "`{}` is not a method the agent signs in with itself",
+            method.0
+        )));
+    }
+    Ok(backend.authenticate(method, meta))
+}
+
+/// The methods offered to a client: the agent's own to every client, the
+/// terminal ones to a client that runs terminal logins.
+pub(crate) fn offered_auth_methods(methods: &[AuthMethod], terminal: bool) -> Vec<AuthMethod> {
+    methods
+        .iter()
+        .filter(|method| terminal || !matches!(method, AuthMethod::Terminal(_)))
+        .cloned()
+        .collect()
 }
 
 /// The `_meta` of an `initialize` response: which ACP acp-adapter speaks.
@@ -356,6 +402,29 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                         tokio::spawn(async move {
                             let _ = match logout.await {
                                 Ok(()) => responder.respond(LogoutResponse::new()),
+                                Err(error) => responder.respond_with_error(error),
+                            };
+                        });
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let backend = self.backend.clone();
+                    async move |request: AuthenticateRequest,
+                                responder: Responder<AuthenticateResponse>,
+                                _cx| {
+                        let signing_in = match sign_in(&*backend, request.method_id, request.meta) {
+                            Ok(signing_in) => signing_in,
+                            Err(error) => return responder.respond_with_error(error),
+                        };
+                        // Signing in may wait on the user; it must not hold
+                        // the other requests.
+                        tokio::spawn(async move {
+                            let _ = match signing_in.await {
+                                Ok(()) => responder.respond(AuthenticateResponse::new()),
                                 Err(error) => responder.respond_with_error(error),
                             };
                         });
@@ -646,14 +715,7 @@ impl<B: Backend> State<B> {
         if info.logout {
             auth = auth.logout(LogoutCapabilities::new());
         }
-        let auth_methods = if terminal {
-            info.auth_methods
-                .into_iter()
-                .map(AuthMethod::Terminal)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let auth_methods = offered_auth_methods(&info.auth_methods, terminal);
         let mut implementation = Implementation::new(info.name, info.version);
         if let Some(title) = info.title {
             implementation = implementation.title(title);

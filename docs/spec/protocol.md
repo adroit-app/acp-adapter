@@ -76,7 +76,14 @@ session does not offer, or a value the option does not list, is refused
 with `-32602`, as is a change the agent refuses. An option the agent
 changes on its own is told as a `config_option_update`.
 
+## Signing in
+
+On either version, `initialize` offers the agent's sign-in methods: a
+method the agent runs itself to every client, and a terminal method to a
+client that advertises terminal logins. `authenticate` on v1 and
+`auth/login` on v2 sign the agent in with a method it runs itself, and are
+answered as the agent answered; any other method is refused with `-32602`.
+
 ## Not served on v2
 
-`session/delete`, `auth/login` and the draft features beyond the v2
-baseline.
+`session/delete` and the draft features beyond the v2 baseline.

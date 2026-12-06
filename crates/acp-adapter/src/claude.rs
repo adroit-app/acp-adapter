@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::{
-    AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
+    AuthMethod, AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
 };
 use crate::adapter::{
     Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
@@ -115,7 +115,13 @@ impl Backend for ClaudeBackend {
             load_session: true,
             image: true,
             embedded_context: true,
-            auth_methods: self.config.login_methods.clone(),
+            auth_methods: self
+                .config
+                .login_methods
+                .iter()
+                .cloned()
+                .map(AuthMethod::Terminal)
+                .collect(),
             logout: true,
             list_sessions: true,
             set_title: true,

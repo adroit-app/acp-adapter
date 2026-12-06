@@ -25,8 +25,8 @@ use crate::adapter::ext::{
     QueueRemoveRequest, QueueRemoveResponse,
 };
 use crate::adapter::server::{
-    Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, revision_meta,
-    spawn_open,
+    Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
+    revision_meta, sign_in, spawn_open,
 };
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
@@ -190,6 +190,28 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                         tokio::spawn(async move {
                             let _ = match logout.await {
                                 Ok(()) => responder.respond(v2::LogoutAuthResponse::new()),
+                                Err(error) => responder.respond_with_error(error),
+                            };
+                        });
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let backend = backend.clone();
+                    async move |request: v2::LoginAuthRequest,
+                                responder: Responder<v2::LoginAuthResponse>,
+                                _cx| {
+                        let method = v1::AuthMethodId::new(request.method_id.0.to_string());
+                        let signing_in = match sign_in(&*backend, method, request.meta) {
+                            Ok(signing_in) => signing_in,
+                            Err(error) => return responder.respond_with_error(error),
+                        };
+                        tokio::spawn(async move {
+                            let _ = match signing_in.await {
+                                Ok(()) => responder.respond(v2::LoginAuthResponse::new()),
                                 Err(error) => responder.respond_with_error(error),
                             };
                         });
@@ -448,20 +470,21 @@ impl<B: Backend> State<B> {
         if info.embedded_context {
             prompt = prompt.embedded_context(v2::PromptEmbeddedContextCapabilities::new());
         }
-        let auth_methods = if terminal {
-            info.auth_methods
-                .into_iter()
-                .map(|method| {
-                    v2::AuthMethod::Terminal(
-                        v2::AuthMethodTerminal::new(method.id.0.to_string(), method.name)
-                            .description(method.description)
-                            .args(method.args),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let auth_methods = offered_auth_methods(&info.auth_methods, terminal)
+            .into_iter()
+            .filter_map(|method| match method {
+                v1::AuthMethod::Terminal(method) => Some(v2::AuthMethod::Terminal(
+                    v2::AuthMethodTerminal::new(method.id.0.to_string(), method.name)
+                        .description(method.description)
+                        .args(method.args),
+                )),
+                v1::AuthMethod::Agent(method) => Some(v2::AuthMethod::Agent(
+                    v2::AuthMethodAgent::new(method.id.0.to_string(), method.name)
+                        .description(method.description),
+                )),
+                _ => None,
+            })
+            .collect();
         responder.respond(
             v2::InitializeResponse::new(request.protocol_version, implementation)
                 .capabilities(

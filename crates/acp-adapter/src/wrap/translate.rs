@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::{
-    AuthMethodTerminal, ContentChunk, McpServer, MessageId, RequestPermissionRequest,
+    AuthMethod, AuthMethodTerminal, ContentChunk, McpServer, MessageId, RequestPermissionRequest,
     SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
 };
 use crate::adapter::{
@@ -639,7 +639,7 @@ pub fn describe(
         load_session: capabilities["loadSession"] == true,
         image: capabilities["promptCapabilities"]["image"] == true,
         embedded_context: capabilities["promptCapabilities"]["embeddedContext"] == true,
-        auth_methods: login,
+        auth_methods: login.into_iter().map(AuthMethod::Terminal).collect(),
         logout: capabilities["auth"]["logout"].is_object(),
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,

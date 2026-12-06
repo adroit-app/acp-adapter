@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::acp::BoxFuture;
-use crate::acp::v1::schema::{AuthMethodTerminal, SessionId};
+use crate::acp::v1::schema::{AuthMethod, AuthMethodTerminal, SessionId};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
@@ -161,7 +161,13 @@ impl Backend for CodexBackend {
             load_session: true,
             image: true,
             embedded_context: true,
-            auth_methods: self.config.login_methods.clone(),
+            auth_methods: self
+                .config
+                .login_methods
+                .iter()
+                .cloned()
+                .map(AuthMethod::Terminal)
+                .collect(),
             logout: true,
             list_sessions: true,
             set_title: true,

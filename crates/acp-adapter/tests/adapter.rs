@@ -73,9 +73,9 @@ impl Backend for Scripted {
             load_session: false,
             image: false,
             embedded_context: false,
-            auth_methods: vec![
+            auth_methods: vec![AuthMethod::Terminal(
                 AuthMethodTerminal::new("login", "Log in").args(vec!["--login".to_string()]),
-            ],
+            )],
             logout: true,
             list_sessions: true,
             set_title: false,
