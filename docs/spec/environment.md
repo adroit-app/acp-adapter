@@ -34,7 +34,8 @@ Pi's sessions — it looks where that environment says the agent keeps them.
 
 A setting the configuration has a field of its own for wins over the same
 variable in its `env`, such as `ClaudeConfig::config_dir` over
-`CLAUDE_CONFIG_DIR`, `usage::Account::home`, or `PiConfig::session_dir` for
+`CLAUDE_CONFIG_DIR`, `CodexConfig::home` over `CODEX_HOME`,
+`usage::Account::home`, or `PiConfig::session_dir` for
 where Pi keeps its sessions; the `env` wins over
 the environment acp-adapter inherited.
 

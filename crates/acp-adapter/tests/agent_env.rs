@@ -412,3 +412,149 @@ async fn the_sign_in_of_an_agent_that_speaks_acp_runs_with_the_configuration_s_e
         [("--auth-type=openai".to_string(), "ACCOUNT=work".to_string())]
     );
 }
+
+/// An `account/rateLimits/read` result of a ChatGPT plan's five-hour window.
+const CODEX_USAGE: &str = r#"{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":null},"secondary":null,"planType":"plus"},"rateLimitsByLimitId":null}"#;
+
+/// A Codex configuration whose home is `given` and whose environment names
+/// `named` as its home, recording each start in `log`.
+fn codex_with_a_home(given: &Path, named: &Path, log: &Path) -> CodexConfig {
+    let mut config = CodexConfig::new();
+    config.program = fixture("codex/fake-codex");
+    config.home = Some(given.to_path_buf());
+    config.env = recording(log, "work", "CODEX_HOME");
+    config
+        .env
+        .push(("CODEX_HOME".into(), named.as_os_str().to_owned()));
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_codex_a_configuration_starts_runs_in_its_home_over_the_one_its_environment_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (given, named) = (dir.path().join("given"), dir.path().join("named"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::write(given.join("usage.json"), CODEX_USAGE).unwrap();
+    let log = dir.path().join("starts");
+    let config = codex_with_a_home(&given, &named, &log);
+
+    use_every_way(
+        acp_adapter::codex::adapter(config.clone()),
+        dir.path().into(),
+    )
+    .await;
+    config.login_command(false).command().status().unwrap();
+    let read = usage::read(&config.account()).await.expect("read");
+
+    assert_eq!(read.account, Some(given.to_string_lossy().into_owned()));
+    assert_eq!(read.limits.len(), 1);
+    let starts = starts(&log);
+    assert_eq!(starts.len(), 6, "{starts:?}");
+    let expected = format!("ACCOUNT=work CODEX_HOME={}", given.display());
+    for (args, vars) in starts {
+        assert_eq!(vars, expected, "{args}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_session_tells_the_limits_of_the_account_in_its_home() {
+    use acp_adapter::adapter::ext::UsageLimitsChangedNotification;
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let (given, named) = (dir.path().join("given"), dir.path().join("named"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::write(given.join("usage.json"), CODEX_USAGE).unwrap();
+    let config = codex_with_a_home(&given, &named, &dir.path().join("starts"));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let cwd = dir.path().to_path_buf();
+
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: UsageLimitsChangedNotification, _cx| {
+                seen.lock().unwrap().push(notification.usage.account);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(acp_adapter::codex::adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(session.session_id, vec!["hi".into()]))
+                .block_task()
+                .await?;
+            while told.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, Error>(told.lock().unwrap().clone())
+        });
+    let told = tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+
+    assert_eq!(told[0], Some(given.to_string_lossy().into_owned()));
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_thread_is_forked_in_the_configuration_s_home() {
+    use acp_adapter::acp::v1::schema::ForkSessionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let (given, named) = (dir.path().join("given"), dir.path().join("named"));
+    let log = dir.path().join("starts");
+    let mut config = codex_with_a_home(&given, &named, &log);
+    config.check_version = false;
+    let cwd = dir.path().to_path_buf();
+
+    let client = Client
+        .v1()
+        .connect_with(acp_adapter::codex::adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(ForkSessionRequest::new("thr-listed", cwd))
+                .block_task()
+                .await?;
+            Ok::<_, Error>(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+
+    assert_eq!(
+        starts(&log),
+        [(
+            "app-server".to_string(),
+            format!("ACCOUNT=work CODEX_HOME={}", given.display())
+        )]
+    );
+}
+
+#[test]
+fn a_codex_without_a_home_of_its_own_runs_in_the_one_its_environment_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("starts");
+    let mut config = codex_with_a_home(dir.path(), &dir.path().join("named"), &log);
+    config.home = None;
+
+    config.login_command(false).command().status().unwrap();
+
+    assert_eq!(
+        starts(&log),
+        [(
+            "login".to_string(),
+            format!(
+                "ACCOUNT=work CODEX_HOME={}",
+                dir.path().join("named").display()
+            )
+        )]
+    );
+}

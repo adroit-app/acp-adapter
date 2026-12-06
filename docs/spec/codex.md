@@ -9,7 +9,11 @@ as the user signed it in, with the user's Codex configuration. Each session
 runs its own app server from the moment it opens until it ends. Every
 `codex` acp-adapter starts — for a session, listing threads, setting a
 title, the version check, signing in and out, and the usage read — runs with
-the environment its configuration sets ([environment.md](environment.md)).
+the environment its configuration sets ([environment.md](environment.md)),
+in the home given (`CodexConfig::home`, as `CODEX_HOME`, over the one that
+environment names). Threads are listed, forked and continued in that home,
+and its login is the account a session's and the usage read's limits are
+of.
 
 It needs Codex 0.163.0 or newer; an older Codex is refused when a session
 opens, with a message saying which release is needed.

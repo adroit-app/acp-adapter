@@ -61,6 +61,11 @@ pub struct CodexConfig {
     /// threads, signing out and in ([`Self::login_command`]) and the usage
     /// read ([`Self::account`]).
     pub env: Env,
+    /// The directory Codex keeps its login, configuration and threads in:
+    /// every `codex` the adapter starts is given it as `CODEX_HOME`, over
+    /// the one [`Self::env`] names. When unset, the one [`Self::env`] or
+    /// else the inherited environment names, or Codex's own default.
+    pub home: Option<PathBuf>,
 }
 
 impl Default for CodexConfig {
@@ -81,12 +86,14 @@ impl CodexConfig {
             login_methods: Vec::new(),
             check_sign_in: true,
             env: Env::new(),
+            home: None,
         }
     }
 
-    /// The environment Codex runs with.
+    /// The environment Codex runs with: [`Self::env`], and the home given
+    /// over the one it names.
     fn process_env(&self) -> Env {
-        self.env.clone()
+        crate::command::with_dir(&self.env, usage::HOME_VAR, self.home.as_deref())
     }
 
     /// How the app server is started in `cwd`.
@@ -114,7 +121,7 @@ impl CodexConfig {
     pub fn account(&self) -> crate::usage::Account {
         crate::usage::Account {
             agent: "codex".into(),
-            home: None,
+            home: self.home.clone(),
             program: Some(self.program.clone()),
             env: self.env.clone(),
         }
