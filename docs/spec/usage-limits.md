@@ -36,5 +36,10 @@ how often to read is the caller's to decide.
 
 ## Which agents
 
-Whether an agent's limits can be read, and when its sessions report them, is
-in the agent's spec.
+acp-adapter reads the limits only through what the agent itself tells: the
+limits of Claude Code ([claude.md](claude.md#usage-limits)) and Codex
+([codex.md](codex.md#usage-limits)), by the names `claude` and `codex`.
+
+Gemini CLI, Qwen Code, OpenCode, Goose, Pi and other agents that speak ACP
+tell none, so `usage::read` answers `Unsupported` for them and their
+sessions send no `_acp-adapter/usage-limits/changed`.

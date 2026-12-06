@@ -263,4 +263,21 @@ mod tests {
             Err(UsageError::Unsupported)
         );
     }
+
+    #[tokio::test]
+    async fn agents_that_tell_no_limits_themselves_are_unsupported_without_being_run() {
+        for agent in ["gemini", "qwen", "opencode", "goose", "pi", "acp"] {
+            assert!(!supported(agent), "{agent}");
+            // A program that does not exist: nothing is run to answer.
+            let account = Account {
+                program: Some("/nonexistent/agent".into()),
+                ..Account::new(agent)
+            };
+            assert_eq!(
+                read(&account).await,
+                Err(UsageError::Unsupported),
+                "{agent}"
+            );
+        }
+    }
 }

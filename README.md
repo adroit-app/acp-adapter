@@ -127,6 +127,19 @@ Claude Code asks for permissions through an MCP server it starts itself:
 the `helper` program, which calls `acp_adapter::claude::permission::serve`
 with the address it is given last.
 
+How much of an account's usage limits is used is read without a session,
+for Claude Code and Codex, in one shape whatever the agent; during a session
+it comes as the `_acp-adapter/usage-limits/changed` notification:
+
+```rust
+use acp_adapter::usage::{self, Account};
+
+let usage = usage::read(&Account::new("claude")).await?;
+for limit in usage.limits {
+    println!("{}: {}% used", limit.label, limit.percent);
+}
+```
+
 What a client can rely on is in [docs/spec/](docs/spec/), including the ACP
 extensions acp-adapter defines.
 
