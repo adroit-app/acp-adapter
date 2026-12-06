@@ -97,6 +97,31 @@ async fn acp_adapter_wrap_passes_an_acp_agent_through_on_stdio() {
     assert_eq!(name.as_deref(), Some("echo-agent"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_adapter_acp_serves_an_agent_that_speaks_acp_behind_the_adapter() {
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
+            "acp".to_string(),
+            "--".to_string(),
+            library_fixture("wrap/fake-acp-agent").display().to_string(),
+        ]),
+    );
+    let name = initialize_and_prompt(agent, std::env::temp_dir()).await;
+    assert_eq!(name.as_deref(), Some("acp-adapter"));
+}
+
+#[test]
+fn acp_adapter_acp_fails_with_a_message_when_the_agent_cannot_start() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
+        .args(["acp", "--", "/nonexistent/agent"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not start the agent"), "{stderr}");
+}
+
 #[test]
 fn acp_adapter_claude_login_runs_claude_auth_login_in_the_terminal_and_exits() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))

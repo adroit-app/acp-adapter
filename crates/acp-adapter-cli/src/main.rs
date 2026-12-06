@@ -82,6 +82,13 @@ enum Agent {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
+    /// An agent that speaks ACP itself, run behind the adapter:
+    /// `acp -- <command> <args>…`.
+    Acp {
+        /// The agent's command and the arguments that make it speak ACP.
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
     /// Serves Claude Code's permission prompt tool, relaying to the adapter
     /// at the address given. Claude Code starts this itself.
     #[command(name = PERMISSION_TOOL, hide = true)]
@@ -173,8 +180,15 @@ async fn main() -> ExitCode {
                 .await
                 .map_or_else(ended, Ok)
         }
+        (false, Some(Agent::Acp { command })) => {
+            let (program, args) = command.split_first().expect("required by clap");
+            match acp_adapter::wrap::adapter(acp_adapter::WrapConfig::new(program, args.iter().cloned())).await {
+                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -295,6 +309,22 @@ mod tests {
         let cli = Cli::try_parse_from(["acp-adapter", "--wrap", "--", "gemini", "--acp"]).unwrap();
         assert!(cli.wrap);
         assert_eq!(cli.command, ["gemini", "--acp"]);
+    }
+
+    #[test]
+    fn acp_takes_the_agent_s_command_after_a_double_dash() {
+        let cli = Cli::try_parse_from(["acp-adapter", "acp", "--", "gemini", "--experimental-acp"])
+            .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Acp { command }) if command == ["gemini", "--experimental-acp"]
+        ));
+    }
+
+    #[test]
+    fn acp_without_a_command_is_refused() {
+        assert!(Cli::try_parse_from(["acp-adapter", "acp"]).is_err());
+        assert!(Cli::try_parse_from(["acp-adapter", "acp", "--"]).is_err());
     }
 
     #[test]

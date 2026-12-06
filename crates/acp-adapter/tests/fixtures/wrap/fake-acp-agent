@@ -1,0 +1,21 @@
+#!/usr/bin/env perl
+# A small agent that speaks ACP v1 itself, for tests that run it as a
+# program behind `acp-adapter acp`: it opens a session, says a prompt back
+# and ends the turn.
+use strict;
+use warnings;
+
+$| = 1;
+while (my $line = <STDIN>) {
+    my ($id) = $line =~ /"id"\s*:\s*(\d+|"[^"]*")/;
+    if ($line =~ /"method"\s*:\s*"initialize"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"agentInfo":{"name":"fake-acp-agent","title":"Fake ACP Agent","version":"1"}}}\n);
+    } elsif ($line =~ /"method"\s*:\s*"session\/new"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"result":{"sessionId":"fake-1"}}\n);
+    } elsif ($line =~ /"method"\s*:\s*"session\/prompt"/) {
+        my ($text) = $line =~ /"text"\s*:\s*"([^"]*)"/;
+        $text //= '';
+        print qq({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"echo: $text"}}}}\n);
+        print qq({"jsonrpc":"2.0","id":$id,"result":{"stopReason":"end_turn"}}\n);
+    }
+}
