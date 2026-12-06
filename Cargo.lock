@@ -27,6 +27,7 @@ dependencies = [
  "agent-client-protocol",
  "clap",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
 ]

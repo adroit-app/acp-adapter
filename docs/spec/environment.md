@@ -41,3 +41,8 @@ the environment acp-adapter inherited.
 
 The terminal sign-in of an agent that speaks ACP also takes the variables
 the agent's own method names, over the configuration's `env`.
+
+## The program
+
+`acp-adapter` takes the same environment as `--env NAME=VALUE`, and Codex's
+home as `--codex-home`, as [cli.md](cli.md) describes.

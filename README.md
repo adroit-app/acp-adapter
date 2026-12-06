@@ -61,7 +61,7 @@ provider set up. `acp-adapter opencode` needs
 
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
-acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
+acp-adapter codex [--model <model>] [--resume <thread>] [--codex-home <dir>] [-- <codex args>…]
 acp-adapter gemini [--gemini <program>] [-- <gemini args>…]
 acp-adapter goose [-- <goose args>…]
 acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]
@@ -75,6 +75,10 @@ acp-adapter --wrap -- <agent that already speaks ACP>…
 OpenCode, Goose, Qwen Code — the same queue, steering and permission
 handling as Claude Code and Codex; `--wrap` passes its ACP through
 unchanged.
+
+Every agent command takes `--env NAME=VALUE`, repeated, for variables the
+agent runs with, its sign-in included, so that set-ups signed in to
+different accounts can run side by side.
 
 As a library (`cargo add acp-adapter`), the adapter is an ACP agent a
 client connects to in-process. The v2 front is behind the `v2` feature,

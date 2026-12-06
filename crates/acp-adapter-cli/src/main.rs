@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
 use acp_adapter::codex::{self, CodexConfig};
+use acp_adapter::command::LoginCommand;
 use acp_adapter::gemini::{self, GeminiConfig};
 use acp_adapter::goose::{self, GooseConfig};
 use acp_adapter::opencode::OpenCodeConfig;
@@ -59,6 +60,11 @@ enum Agent {
         /// than a Claude subscription.
         #[arg(long, requires = "login")]
         console: bool,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Claude Code.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -74,6 +80,10 @@ enum Agent {
         /// The `codex` program.
         #[arg(long, default_value = "codex")]
         codex: PathBuf,
+        /// The directory Codex keeps its login, configuration and threads in
+        /// (`CODEX_HOME`), over one `--env` names.
+        #[arg(long, value_name = "DIR")]
+        codex_home: Option<PathBuf>,
         /// Sign Codex in (`codex login`) in this terminal and exit, instead
         /// of serving ACP. ACP clients run this for the adapter's terminal
         /// login methods.
@@ -82,6 +92,11 @@ enum Agent {
         /// With `--login`, sign in by a code entered on another device.
         #[arg(long, requires = "login")]
         device_auth: bool,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Codex, before `app-server`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -91,6 +106,11 @@ enum Agent {
         /// The `gemini` program.
         #[arg(long, default_value = "gemini")]
         gemini: PathBuf,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Gemini CLI, after `--acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -101,6 +121,11 @@ enum Agent {
         /// The `opencode` program.
         #[arg(long, default_value = "opencode")]
         opencode: PathBuf,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for `opencode acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -113,6 +138,11 @@ enum Agent {
         /// for the agent's terminal login methods the adapter offers.
         #[arg(long, value_name = "METHOD")]
         login: Option<String>,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// The agent's command and the arguments that make it speak ACP.
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
@@ -127,6 +157,11 @@ enum Agent {
         /// terminal login method.
         #[arg(long)]
         login: bool,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Goose, after `acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -146,6 +181,11 @@ enum Agent {
         /// The `pi` program.
         #[arg(long, default_value = "pi")]
         pi: PathBuf,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Pi.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -160,6 +200,11 @@ enum Agent {
         /// for the login methods the adapter offers.
         #[arg(long, value_name = "METHOD")]
         login: Option<String>,
+        /// An environment variable the agent runs with, over the inherited
+        /// environment, its sign-in included; repeat it for more, a later
+        /// one of the same name winning.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
         /// More arguments for Qwen Code, after `--acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -181,45 +226,63 @@ async fn main() -> ExitCode {
         login: true,
         console,
         claude: program,
+        env,
         ..
     }) = &cli.agent
     {
-        return login(claude::auth::login_command(program, *console)).await;
+        let mut config = ClaudeConfig::new(Vec::new());
+        config.program = program.clone();
+        config.env = env.clone();
+        return login(config.login_command(*console)).await;
     }
     if let Some(Agent::Codex {
         login: true,
         device_auth,
         codex: program,
+        codex_home,
+        env,
         ..
     }) = &cli.agent
     {
-        return login(codex::auth::login_command(program, *device_auth)).await;
+        let mut config = CodexConfig::new();
+        config.program = program.clone();
+        config.home = codex_home.clone();
+        config.env = env.clone();
+        return login(config.login_command(*device_auth)).await;
     }
     if let Some(Agent::Goose {
         login: true,
         goose: program,
+        env,
         ..
     }) = &cli.agent
     {
-        return login(goose::auth::login_command(program)).await;
+        let mut config = GooseConfig::new();
+        config.program = program.clone();
+        config.env = env.clone();
+        return login(config.login_command()).await;
     }
     if let Some(Agent::Qwen {
         login: Some(method),
         qwen: program,
+        env,
         args,
     }) = &cli.agent
     {
         let mut config = acp_adapter::qwen::config(args.iter().cloned());
         config.program = program.clone();
+        config.env = env.clone();
         return agent_login(&config, method).await;
     }
     if let Some(Agent::Acp {
         login: Some(method),
+        env,
         command,
     }) = &cli.agent
     {
         let (program, args) = command.split_first().expect("required by clap");
-        let config = acp_adapter::WrapConfig::new(program, args.iter().cloned());
+        let mut config = acp_adapter::WrapConfig::new(program, args.iter().cloned());
+        config.env = env.clone();
         return agent_login(&config, method).await;
     }
     let result = match (cli.wrap, cli.agent) {
@@ -242,6 +305,7 @@ async fn main() -> ExitCode {
                 resume,
                 permission_mode,
                 claude: program,
+                env,
                 args,
                 ..
             }),
@@ -253,6 +317,7 @@ async fn main() -> ExitCode {
                 config.resume = resume;
                 config.permission_mode = permission_mode;
                 config.args = args;
+                config.env = env;
                 config.login_methods = claude::auth::login_methods(&[]);
                 claude::adapter(config)
                     .connect_to(Stdio::new())
@@ -267,6 +332,8 @@ async fn main() -> ExitCode {
                 model,
                 resume,
                 codex: program,
+                codex_home,
+                env,
                 args,
                 ..
             }),
@@ -276,6 +343,8 @@ async fn main() -> ExitCode {
             config.model = model;
             config.resume = resume;
             config.args = args;
+            config.home = codex_home;
+            config.env = env;
             config.login_methods = codex::auth::login_methods(&[]);
             codex::adapter(config)
                 .connect_to(Stdio::new())
@@ -286,38 +355,45 @@ async fn main() -> ExitCode {
             false,
             Some(Agent::Gemini {
                 gemini: program,
+                env,
                 args,
             }),
         ) => {
             let mut config = GeminiConfig::new();
             config.program = program;
             config.args = args;
+            config.env = env;
             match gemini::adapter(config).await {
                 Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
                 Err(error) => Err(error.to_string()),
             }
         }
-        (false, Some(Agent::OpenCode { opencode: program, args })) => {
-            let config = OpenCodeConfig {
-                program,
+        (
+            false,
+            Some(Agent::OpenCode {
+                opencode: program,
+                env,
                 args,
-                ..OpenCodeConfig::default()
-            };
+            }),
+        ) => {
+            let config = OpenCodeConfig { program, args, env };
             match acp_adapter::opencode::adapter(config).await {
                 Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
                 Err(error) => Err(error.to_string()),
             }
         }
-        (false, Some(Agent::Acp { command, .. })) => {
+        (false, Some(Agent::Acp { command, env, .. })) => {
             let (program, args) = command.split_first().expect("required by clap");
             let mut config = acp_adapter::WrapConfig::new(program, args.iter().cloned());
             config.login_prefix = Some(Vec::new());
+            config.env = env;
             serve_wrapped(config).await
         }
         (
             false,
             Some(Agent::Goose {
                 goose: program,
+                env,
                 args,
                 ..
             }),
@@ -325,6 +401,7 @@ async fn main() -> ExitCode {
             let mut config = GooseConfig::new();
             config.program = program;
             config.args = args;
+            config.env = env;
             config.login_methods = goose::auth::login_methods(&[]);
             match goose::adapter(config).await {
                 Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
@@ -338,6 +415,7 @@ async fn main() -> ExitCode {
                 thinking,
                 session_dir,
                 pi: program,
+                env,
                 args,
             }),
         ) => {
@@ -347,15 +425,17 @@ async fn main() -> ExitCode {
             config.thinking = thinking;
             config.session_dir = session_dir;
             config.args = args;
+            config.env = env;
             pi::adapter(config)
                 .connect_to(Stdio::new())
                 .await
                 .map_or_else(ended, Ok)
         }
-        (false, Some(Agent::Qwen { qwen, args, .. })) => {
+        (false, Some(Agent::Qwen { qwen, env, args, .. })) => {
             let mut config = acp_adapter::qwen::config(args);
             config.program = qwen;
             config.login_prefix = Some(Vec::new());
+            config.env = env;
             serve_wrapped(config).await
         }
         (false, None) => Err(
@@ -402,7 +482,7 @@ async fn serve_wrapped(config: acp_adapter::WrapConfig) -> Result<(), String> {
 /// in this terminal, and exits as it did.
 async fn agent_login(config: &acp_adapter::WrapConfig, method: &str) -> ExitCode {
     match acp_adapter::wrap::login_command(config, method).await {
-        Ok(command) => run_login(command.program, command.args, command.env).await,
+        Ok(command) => login(command).await,
         Err(error) => {
             eprintln!("acp-adapter: {error}");
             ExitCode::FAILURE
@@ -411,18 +491,9 @@ async fn agent_login(config: &acp_adapter::WrapConfig, method: &str) -> ExitCode
 }
 
 /// Runs an agent's own login in this terminal and exits as it did.
-async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
-    run_login(program, args, Vec::new()).await
-}
-
-async fn run_login(
-    program: PathBuf,
-    args: Vec<String>,
-    env: acp_adapter::command::Env,
-) -> ExitCode {
-    match tokio::process::Command::new(&program)
-        .args(&args)
-        .envs(env)
+async fn login(command: LoginCommand) -> ExitCode {
+    let LoginCommand { program, args, .. } = &command;
+    match tokio::process::Command::from(command.command())
         .status()
         .await
     {
@@ -439,6 +510,15 @@ async fn run_login(
             eprintln!("acp-adapter: could not run {}: {error}", program.display());
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A `NAME=VALUE` of `--env`: the name runs to the first `=`, so a value may
+/// hold more.
+fn env_pair(pair: &str) -> Result<(OsString, OsString), String> {
+    match pair.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.into(), value.into())),
+        _ => Err(format!("`{pair}` is not NAME=VALUE")),
     }
 }
 
@@ -508,6 +588,74 @@ mod tests {
     }
 
     #[test]
+    fn every_agent_takes_its_environment_as_name_value_pairs_in_the_order_given() {
+        for agent in [
+            &["claude"][..],
+            &["codex"],
+            &["gemini"],
+            &["opencode"],
+            &["goose"],
+            &["pi"],
+            &["qwen"],
+            &["acp", "--", "agent"],
+        ] {
+            let (name, rest) = agent.split_first().unwrap();
+            let cli = Cli::try_parse_from(
+                [
+                    "acp-adapter",
+                    name,
+                    "--env",
+                    "A=1",
+                    "--env",
+                    "B=x=y",
+                    "--env",
+                    "A=2",
+                ]
+                .into_iter()
+                .chain(rest.iter().copied()),
+            )
+            .unwrap();
+            let env = match cli.agent.unwrap() {
+                Agent::Claude { env, .. }
+                | Agent::Codex { env, .. }
+                | Agent::Gemini { env, .. }
+                | Agent::OpenCode { env, .. }
+                | Agent::Goose { env, .. }
+                | Agent::Pi { env, .. }
+                | Agent::Qwen { env, .. }
+                | Agent::Acp { env, .. } => env,
+                Agent::PermissionTool { .. } => unreachable!(),
+            };
+            let env: Vec<(&str, &str)> = env
+                .iter()
+                .map(|(name, value)| (name.to_str().unwrap(), value.to_str().unwrap()))
+                .collect();
+            assert_eq!(env, [("A", "1"), ("B", "x=y"), ("A", "2")], "{name}");
+        }
+    }
+
+    #[test]
+    fn an_environment_variable_without_a_name_is_refused() {
+        for pair in ["A", "=1", ""] {
+            assert!(
+                Cli::try_parse_from(["acp-adapter", "claude", "--env", pair]).is_err(),
+                "{pair}"
+            );
+        }
+        assert!(Cli::try_parse_from(["acp-adapter", "claude", "--env", "A="]).is_ok());
+    }
+
+    #[test]
+    fn codex_takes_a_home_of_its_own() {
+        let cli =
+            Cli::try_parse_from(["acp-adapter", "codex", "--codex-home", "/work/codex"]).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Codex { codex_home: Some(home), .. }) if home == std::path::Path::new("/work/codex")
+        ));
+    }
+
+    #[test]
     fn a_login_can_be_for_the_console_but_the_console_alone_is_refused() {
         let cli = Cli::try_parse_from(["acp-adapter", "claude", "--login", "--console"]).unwrap();
         assert!(matches!(
@@ -534,7 +682,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Acp { command, login: None }) if command == ["gemini", "--experimental-acp"]
+            Some(Agent::Acp { command, login: None, .. }) if command == ["gemini", "--experimental-acp"]
         ));
     }
 
@@ -552,7 +700,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Qwen { qwen, login: None, args })
+            Some(Agent::Qwen { qwen, login: None, args, .. })
                 if qwen.as_os_str() == "/opt/qwen" && args == ["--model", "qwen3-coder-plus"]
         ));
         let cli = Cli::try_parse_from(["acp-adapter", "qwen"]).unwrap();
@@ -590,7 +738,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Acp { login: Some(login), command })
+            Some(Agent::Acp { login: Some(login), command, .. })
                 if login == "openai" && command == ["qwen", "--acp"]
         ));
     }
@@ -609,7 +757,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Goose { goose, login: false, args })
+            Some(Agent::Goose { goose, login: false, args, .. })
                 if goose == std::path::Path::new("/opt/goose") && args == ["--with-builtin", "developer"]
         ));
     }
@@ -646,13 +794,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::OpenCode { opencode, args })
+            Some(Agent::OpenCode { opencode, args, .. })
                 if opencode == std::path::Path::new("/opt/opencode") && args == ["--print-logs"]
         ));
         let bare = Cli::try_parse_from(["acp-adapter", "opencode"]).unwrap();
         assert!(matches!(
             bare.agent,
-            Some(Agent::OpenCode { opencode, args })
+            Some(Agent::OpenCode { opencode, args, .. })
                 if opencode == std::path::Path::new("opencode") && args.is_empty()
         ));
     }
@@ -671,13 +819,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Gemini { gemini, args })
+            Some(Agent::Gemini { gemini, args, .. })
                 if gemini == std::path::Path::new("/opt/gemini") && args == ["--model", "gemini-2.5-pro"]
         ));
         let cli = Cli::try_parse_from(["acp-adapter", "gemini"]).unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Gemini { gemini, args }) if gemini == std::path::Path::new("gemini") && args.is_empty()
+            Some(Agent::Gemini { gemini, args, .. }) if gemini == std::path::Path::new("gemini") && args.is_empty()
         ));
     }
 

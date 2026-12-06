@@ -17,9 +17,12 @@ as it starts any ACP agent.
   client appends them to the command it starts the adapter with, and they
   sign in even when that command ends in `-- <claude args>…`.
 - `acp-adapter codex [--model <model>] [--resume <thread>] [--codex <program>]
-  [-- <codex args>…]` serves Codex through its app server. `--resume` makes
-  the first new session continue that Codex thread. Arguments after `--` go
-  to Codex before `app-server`, such as `-c key=value`.
+  [--codex-home <dir>] [-- <codex args>…]` serves Codex through its app
+  server. `--resume` makes the first new session continue that Codex thread.
+  `--codex-home` is the directory Codex keeps its login, configuration and
+  threads in (`CODEX_HOME`), over one `--env` names; its sign-in and its
+  sessions both use it. Arguments after `--` go to Codex before
+  `app-server`, such as `-c key=value`.
 - `acp-adapter codex --login [--device-auth]` signs Codex in (`codex
   login`) in the terminal it runs in and exits as the login did, with
   `--device-auth` to sign in by a code entered on another device. These are
@@ -58,6 +61,14 @@ as it starts any ACP agent.
   sign-in `<method>`, as `acp-adapter acp --login` does.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
+
+Every agent command but `--wrap` takes `--env NAME=VALUE`, repeated for
+more: a variable every process the adapter starts for the agent runs with,
+its sign-in included, over the environment the adapter inherited, a later
+one of the same name winning ([environment.md](environment.md)). The name
+runs to the first `=`. A client signing in appends the login arguments to
+the same command, so the sign-in runs with the same variables as the
+sessions.
 
 Diagnostics go to stderr; `RUST_LOG` sets how much.
 

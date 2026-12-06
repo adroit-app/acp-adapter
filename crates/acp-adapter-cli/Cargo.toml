@@ -22,5 +22,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
 agent-client-protocol = { workspace = true, features = ["process", "stdio", "unstable_protocol_v2"] }
 tokio = { workspace = true, features = ["io-std", "macros", "rt-multi-thread", "time"] }
