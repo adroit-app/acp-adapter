@@ -1,4 +1,4 @@
-{"id":4,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[],"startedAt":1796489629}}}
+{"id":5,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[],"startedAt":1796489629}}}
 {"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":"inProgress","items":[]}}}
 {"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-1","startedAtMs":1796489629010,"item":{"type":"userMessage","id":"u-1","clientId":"p1","content":[{"type":"text","text":"Fix the failing test","text_elements":[]}]}}}
 {"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","completedAtMs":1796489629010,"item":{"type":"userMessage","id":"u-1","clientId":"p1","content":[{"type":"text","text":"Fix the failing test","text_elements":[]}]}}}

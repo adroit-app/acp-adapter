@@ -10,6 +10,7 @@ pub mod auth;
 pub mod commands;
 pub mod items;
 pub mod list;
+mod options;
 pub mod process;
 pub mod translate;
 pub mod version;
@@ -261,6 +262,9 @@ impl Backend for CodexBackend {
             for event in opened.events {
                 let _ = events.send(event);
             }
+            // The thread's model and effort; the models Codex lists follow
+            // as an update.
+            let config_options = opened.codex.config_options();
             tokio::spawn(process::drive(
                 opened.server,
                 opened.codex,
@@ -275,7 +279,7 @@ impl Backend for CodexBackend {
                 history: opened.thread.history,
                 prompts: opened.thread.prompts,
                 session_id: Some(SessionId::new(opened.thread.id)),
-                config_options: Vec::new(),
+                config_options,
             })
         })
     }

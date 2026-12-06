@@ -1,4 +1,4 @@
-{"id":4,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[]}}}
+{"id":5,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[]}}}
 {"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-1","startedAtMs":1796489640000,"item":{"type":"collabAgentToolCall","id":"collab-1","tool":"spawnAgent","status":"inProgress","senderThreadId":"thr-1","receiverThreadIds":[],"prompt":"Find why the build is slow\nLook at build.rs first.","model":"gpt-5.5-mini","reasoningEffort":null,"agentsStates":{}}}}
 {"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","completedAtMs":1796489640200,"item":{"type":"collabAgentToolCall","id":"collab-1","tool":"spawnAgent","status":"completed","senderThreadId":"thr-1","receiverThreadIds":["thr-child"],"prompt":"Find why the build is slow\nLook at build.rs first.","model":"gpt-5.5-mini","reasoningEffort":null,"agentsStates":{"thr-child":{"status":"running","message":null}}}}}
 {"method":"turn/started","params":{"threadId":"thr-child","turn":{"id":"turn-c1","status":"inProgress","items":[]}}}

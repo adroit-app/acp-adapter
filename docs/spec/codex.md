@@ -63,6 +63,22 @@ is not used.
   `review-branch` and `review-commit`, which run Codex's operations of the
   same names, and Codex's skills, which reach Codex as its own skills.
 
+## Model and reasoning effort
+
+A session offers the thread's model as the config option `model` (category
+`model`) and its reasoning effort as `thought_level` (category
+`thought_level`), which the client may change.
+
+- As the session opens, they show what Codex opened the thread with. Once
+  Codex lists its models, a `config_option_update` offers those it shows in
+  its own picker, and the efforts the model takes; a model that takes no
+  choice of effort offers none.
+- A change is answered at once and reaches Codex with the next turn the
+  session starts, which runs on it, as do the turns after it. A model that
+  does not take the effort the session has moves to the model's default
+  effort. Once the app server has ended, a change is refused with `-32602`
+  and the reason as its `data`.
+
 ## Asking the user
 
 Each approval Codex asks — to run a command, change files or widen its
@@ -91,7 +107,7 @@ session; it is not asked again in another.
 
 ## Not supported
 
-- Session modes, models and config options.
+- Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
 - A question a tool asks without options.
 - `authenticate`: no login runs inside the ACP connection.

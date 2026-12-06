@@ -17,7 +17,9 @@ use crate::acp::v1::schema::{
     StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     UsageUpdate,
 };
+use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
+use crate::codex::options::{self, Options};
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::EmbeddedResourceResource;
@@ -106,6 +108,8 @@ enum Call {
     /// The thread with its turns, for the history of a thread whose items
     /// cannot be listed.
     Read,
+    /// A page of the models Codex offers.
+    Models,
 }
 
 #[derive(Debug, PartialEq)]
@@ -156,6 +160,14 @@ pub struct Codex {
     skills: Vec<Skill>,
     /// The history read back so far, while the thread opens.
     history: Thread,
+    /// The thread's model and reasoning effort.
+    options: Options,
+    /// The models listed so far, while Codex lists them page by page.
+    listing: Vec<options::Model>,
+    /// The model and the effort the client chose, which each turn started
+    /// from then on sets.
+    chosen_model: Option<String>,
+    chosen_effort: Option<String>,
 }
 
 #[derive(Debug)]
@@ -233,7 +245,33 @@ impl Codex {
             asks: HashMap::new(),
             skills: Vec::new(),
             history: Thread::default(),
+            options: Options::default(),
+            listing: Vec::new(),
+            chosen_model: None,
+            chosen_effort: None,
         }
+    }
+
+    /// The session's config options as they now stand: the thread's model
+    /// and reasoning effort.
+    pub fn config_options(&self) -> Vec<SessionConfigOption> {
+        self.options.offered()
+    }
+
+    fn models_request(&mut self, cursor: Option<String>) -> Value {
+        self.request(Call::Models, "model/list", json!({ "cursor": cursor }))
+    }
+
+    /// Sets the model and effort the client chose on a turn's parameters:
+    /// `turn/start` takes them for that turn and the turns after it.
+    fn chosen(&self, mut params: Value) -> Value {
+        if let Some(model) = &self.chosen_model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.chosen_effort {
+            params["effort"] = json!(effort);
+        }
+        params
     }
 
     /// The session's id: its thread's, once the thread is open.
@@ -275,6 +313,8 @@ impl Codex {
         step.opened = Some(Ok(Thread { id, ..history }));
         let skills = self.skills_request(false);
         step.send.push(skills);
+        let models = self.models_request(None);
+        step.send.push(models);
     }
 
     /// One item of the thread's history, told as it was live: started at
@@ -368,11 +408,11 @@ impl Codex {
                 let (method, params) = match commands::run(&prompt, &self.skills) {
                     Run::Turn => (
                         "turn/start",
-                        json!({
+                        self.chosen(json!({
                             "threadId": self.thread,
                             "input": input(&prompt),
                             "clientUserMessageId": id.0,
-                        }),
+                        })),
                     ),
                     Run::Skill { skill, rest } => {
                         // Codex's composer names a skill as `$name` in the
@@ -385,11 +425,11 @@ impl Codex {
                         given.extend(input(&prompt[1..]));
                         (
                             "turn/start",
-                            json!({
+                            self.chosen(json!({
                                 "threadId": self.thread,
                                 "input": given,
                                 "clientUserMessageId": id.0,
-                            }),
+                            })),
                         )
                     }
                     Run::Compact => ("thread/compact/start", json!({ "threadId": self.thread })),
@@ -409,9 +449,44 @@ impl Codex {
                 self.interrupting = true;
                 self.interrupt(&mut step);
             }
-            // Codex is offered no config options, so its session asks for no
-            // change.
-            AgentCommand::SetConfigOption { .. } => {}
+            AgentCommand::SetConfigOption {
+                change,
+                config,
+                value,
+            } => {
+                if self.phase == Phase::Gone {
+                    step.events.push(AgentEvent::ConfigRefused {
+                        change,
+                        error: "Codex's app server has ended".into(),
+                    });
+                    return step;
+                }
+                // The session refuses an option Codex's session does not
+                // offer, and a value its selects do not list, before asking.
+                let SessionConfigOptionValue::ValueId { value } = value else {
+                    return step;
+                };
+                let value = value.0.to_string();
+                match config.0.as_ref() {
+                    options::MODEL => {
+                        if let Some(effort) = self.options.choose_model(&value) {
+                            self.chosen_effort = Some(effort);
+                        }
+                        self.chosen_model = Some(value);
+                    }
+                    options::THOUGHT_LEVEL => {
+                        self.options.choose_effort(&value);
+                        self.chosen_effort = Some(value);
+                    }
+                    _ => return step,
+                }
+                // Nothing reaches Codex until the next turn starts, which
+                // sets them.
+                step.events.push(AgentEvent::ConfigOptions {
+                    options: self.options.offered(),
+                    change: Some(change),
+                });
+            }
             AgentCommand::Answer { ask, answer } => {
                 // A request Codex withdrew, or one of an ended server, has
                 // no one waiting on its answer.
@@ -524,6 +599,8 @@ impl Codex {
                 (None, Some(id)) => {
                     self.thread = Some(id.to_string());
                     self.session = SessionId::new(id);
+                    self.options
+                        .opened(result["model"].as_str(), result["reasoningEffort"].as_str());
                     if let Some(name) = result["thread"]["name"]
                         .as_str()
                         .filter(|name| !name.is_empty())
@@ -618,6 +695,29 @@ impl Codex {
             Call::Interrupt => {
                 if let Some(error) = error {
                     tracing::debug!(%error, "Codex refused an interrupt");
+                }
+            }
+            Call::Models => {
+                if let Some(error) = error {
+                    // The session keeps offering the model the thread has.
+                    tracing::debug!(%error, "Codex did not list its models");
+                    self.listing.clear();
+                    return;
+                }
+                self.listing.extend(options::page(result));
+                if let Some(cursor) = result["nextCursor"].as_str() {
+                    let request = self.models_request(Some(cursor.to_string()));
+                    step.send.push(request);
+                    return;
+                }
+                let before = self.options.offered();
+                self.options.listed(std::mem::take(&mut self.listing));
+                let options = self.options.offered();
+                if options != before {
+                    step.events.push(AgentEvent::ConfigOptions {
+                        options,
+                        change: None,
+                    });
                 }
             }
         }

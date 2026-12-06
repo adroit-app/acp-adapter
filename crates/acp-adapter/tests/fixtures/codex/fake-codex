@@ -5,8 +5,10 @@
 # with "echo: <text>", followed by "[localImage <path>]" for each local image
 # it was given; a prompt "wait" runs until interrupted, and a prompt
 # "ask" asks to run a command and echoes the decision; `thread/fork` names
-# the copy `thr-fork-<n>`, whose items are the thread's. `--log FILE` before
-# `app-server` appends the arguments and every method received to FILE.
+# the copy `thr-fork-<n>`, whose items are the thread's. A thread runs
+# gpt-5.5 at high effort; `model/list` lists gpt-5.5 and gpt-5.5-mini.
+# `--log FILE` before `app-server` appends the arguments and every method
+# received to FILE, and `chose <model> <effort>` for a turn that sets either.
 use strict;
 use warnings;
 use JSON::PP;
@@ -73,7 +75,18 @@ while (my $line = <STDIN>) {
         $threads++;
         $thread = $params->{threadId} // "thr-fake-$threads";
         send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
-            model => 'gpt-5.5', approvalPolicy => 'on-request' } });
+            model => 'gpt-5.5', reasoningEffort => 'high', approvalPolicy => 'on-request' } });
+    } elsif ($method eq 'model/list') {
+        my $model = sub {
+            my ($name, $default, @efforts) = @_;
+            return { id => $name, model => $name, displayName => uc $name, description => "$name for work",
+              hidden => JSON::PP::false, isDefault => JSON::PP::false, defaultReasoningEffort => $default,
+              supportedReasoningEfforts => [ map { +{ reasoningEffort => $_, description => "$_ effort" } } @efforts ] };
+        };
+        send_message({ id => $id, result => { data => [
+            $model->('gpt-5.5', 'medium', qw(low medium high xhigh)),
+            $model->('gpt-5.5-mini', 'medium', qw(low medium)),
+        ], nextCursor => undef } });
     } elsif ($method eq 'thread/fork') {
         $threads++;
         $thread = "thr-fork-$threads";
@@ -81,6 +94,8 @@ while (my $line = <STDIN>) {
         send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
             model => 'gpt-5.5', approvalPolicy => 'on-request' } });
     } elsif ($method eq 'turn/start') {
+        note('chose ' . ($params->{model} // '-') . ' ' . ($params->{effort} // '-'))
+            if defined $params->{model} || defined $params->{effort};
         $turns++;
         my $turn = "turn-$turns";
         my $text = join '', map { $_->{text} // '' } @{ $params->{input} // [] };

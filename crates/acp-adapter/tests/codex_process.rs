@@ -450,3 +450,110 @@ async fn a_forked_thread_replays_its_history_and_runs_turns_on_codex_s_copy() {
     );
     assert!(!log.lines().any(|line| line == "thread/resume"), "{log}");
 }
+
+/// Each select option of `options` as `(id, current value)`.
+fn currents(
+    options: &[acp_adapter::acp::v1::schema::SessionConfigOption],
+) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|option| {
+            let value = serde_json::to_value(option).unwrap();
+            (
+                value["id"].as_str().unwrap().to_string(),
+                value["currentValue"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_offers_the_thread_s_model_and_effort_and_the_next_turn_sets_the_client_s_choice()
+{
+    use acp_adapter::acp::v1::schema::SetSessionConfigOptionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    let waited = updates.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
+                    seen.lock().unwrap().push(update.config_options);
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config(&log)), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let opened = session.config_options.expect("config options");
+            let expected = |model: &str, effort: &str| {
+                vec![
+                    ("model".to_string(), model.to_string()),
+                    ("thought_level".to_string(), effort.to_string()),
+                ]
+            };
+            assert_eq!(currents(&opened), expected("gpt-5.5", "high"));
+            // Once Codex lists its models, they are offered.
+            while waited.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let listed = serde_json::to_value(&waited.lock().unwrap()[0]).unwrap();
+            assert_eq!(
+                listed[0]["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|choice| choice["value"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["gpt-5.5", "gpt-5.5-mini"]
+            );
+
+            let id = session.session_id.clone();
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "model",
+                    "gpt-5.5-mini",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                currents(&set.config_options),
+                expected("gpt-5.5-mini", "medium")
+            );
+            let refused = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "thought_level",
+                    "xhigh",
+                ))
+                .block_task()
+                .await
+                .expect_err("gpt-5.5-mini takes no xhigh effort");
+            assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+            cx.send_request(PromptRequest::new(id, vec!["hi".into()]))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.lines().any(|line| line == "chose gpt-5.5-mini medium"),
+        "{log}"
+    );
+}

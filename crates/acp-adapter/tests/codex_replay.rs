@@ -69,8 +69,8 @@ fn prompted() -> Codex {
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
     });
     assert_eq!(
-        step.send[0]["id"], 4,
-        "the transcripts answer turn/start as 4"
+        step.send[0]["id"], 5,
+        "the transcripts answer turn/start as 5"
     );
     codex
 }

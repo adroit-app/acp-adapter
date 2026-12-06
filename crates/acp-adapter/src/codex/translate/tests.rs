@@ -1,5 +1,6 @@
 use super::*;
 use crate::acp::v1::schema::{EnvVariable, McpServerHttp, McpServerStdio};
+use crate::adapter::ChangeId;
 use pretty_assertions::assert_eq;
 
 fn start() -> Start {
@@ -18,7 +19,7 @@ fn opened(start: Start) -> (Codex, Vec<Value>) {
     let step = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
     sent.extend(step.send);
     assert!(matches!(step.opened, Some(Ok(_))), "{:?}", step.opened);
-    // No skills.
+    // No skills; the models (4) are left unlisted.
     codex.message(&json!({ "id": 3, "result": { "data": [] } }));
     (codex, sent)
 }
@@ -146,7 +147,7 @@ fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
     assert_eq!(
         step.send,
         [json!({
-            "id": 4,
+            "id": 5,
             "method": "turn/start",
             "params": {
                 "threadId": "thr-1",
@@ -162,7 +163,7 @@ fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
 fn the_prompt_is_taken_when_its_turn_starts_and_once_only() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    let response = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
+    let response = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
     assert_eq!(response.events, [taken("p1")]);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
     assert!(started.events.is_empty());
@@ -184,7 +185,7 @@ fn a_late_response_to_an_ended_turn_does_not_take_the_next_prompt() {
     codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "completed" } } }));
     let next = prompt(&mut codex, "p2", "again");
     assert_eq!(next.send[0]["method"], "turn/start");
-    let late = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    let late = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     assert!(late.events.is_empty(), "{:?}", late.events);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t2" } } }));
     assert_eq!(started.events, [taken("p2")]);
@@ -195,7 +196,7 @@ fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
     let step =
-        codex.message(&json!({ "id": 4, "error": { "code": -32600, "message": "thread busy" } }));
+        codex.message(&json!({ "id": 5, "error": { "code": -32600, "message": "thread busy" } }));
     assert_eq!(
         step.events,
         [AgentEvent::TurnFailed {
@@ -208,7 +209,7 @@ fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
 fn the_agent_s_words_stream_as_chunks_of_their_item_and_are_not_repeated() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     let delta = codex.message(&json!({ "method": "item/agentMessage/delta", "params": { "threadId": "thr-1", "turnId": "t1", "itemId": "msg_1", "delta": "Hello" } }));
     assert_eq!(
         delta.events,
@@ -268,7 +269,7 @@ fn each_way_a_turn_completes_ends_the_session_s_turn() {
     ] {
         let (mut codex, _) = opened(start());
         prompt(&mut codex, "p1", "hi");
-        codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+        codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
         let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": status, "error": error, "items": [] } } }));
         assert_eq!(step.events, [expected], "{status}");
     }
@@ -285,12 +286,12 @@ fn a_turn_the_session_did_not_start_ends_nothing() {
 fn an_interrupt_stops_the_turn_in_flight_by_its_id() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     let step = codex.command(AgentCommand::Interrupt);
     assert_eq!(
         step.send,
         [
-            json!({ "id": 5, "method": "turn/interrupt", "params": { "threadId": "thr-1", "turnId": "t1" } })
+            json!({ "id": 6, "method": "turn/interrupt", "params": { "threadId": "thr-1", "turnId": "t1" } })
         ]
     );
 }
@@ -301,7 +302,7 @@ fn an_interrupt_before_the_turn_is_named_waits_for_its_name() {
     prompt(&mut codex, "p1", "hi");
     let early = codex.command(AgentCommand::Interrupt);
     assert!(early.send.is_empty());
-    let response = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    let response = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     assert_eq!(response.events, [taken("p1")]);
     assert_eq!(response.send[0]["method"], "turn/interrupt");
     assert_eq!(response.send[0]["params"]["turnId"], "t1");
@@ -317,7 +318,7 @@ fn an_interrupt_with_no_turn_sends_nothing() {
 fn an_app_server_that_ends_during_a_turn_ends_it_and_fails_later_prompts() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     assert_eq!(codex.exited().events, [AgentEvent::Exited]);
     let step = prompt(&mut codex, "p2", "again");
     assert!(step.send.is_empty());
@@ -568,7 +569,7 @@ fn a_signed_in_codex_goes_on_to_open_the_thread() {
 fn a_turn_codex_fails_as_unauthorized_needs_a_sign_in() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
-    codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "failed",
         "error": { "message": "401 Unauthorized", "codexErrorInfo": "unauthorized" } } } }));
     assert_eq!(
@@ -603,6 +604,208 @@ fn a_thread_s_name_titles_the_session_when_it_opens_and_when_codex_renames_it() 
         [AgentEvent::Titled {
             title: "Ship it".into(),
             by_user: false
+        }]
+    );
+}
+
+/// Each select option as `(id, current value, [values offered])`.
+fn selects(options: &[SessionConfigOption]) -> Vec<(String, String, Vec<String>)> {
+    options
+        .iter()
+        .map(|option| {
+            let value = serde_json::to_value(option).unwrap();
+            let offered = value["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| choice["value"].as_str().unwrap().to_string())
+                .collect();
+            (
+                value["id"].as_str().unwrap().to_string(),
+                value["currentValue"].as_str().unwrap().to_string(),
+                offered,
+            )
+        })
+        .collect()
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+/// A translation whose thread opened on `gpt-5.5` at `high` effort; the
+/// models are asked for as 4.
+fn opened_on_a_model() -> Codex {
+    let mut codex = Codex::new(start());
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let step = codex.message(&json!({ "id": 2, "result": {
+        "thread": { "id": "thr-1" }, "model": "gpt-5.5", "reasoningEffort": "high",
+    } }));
+    assert_eq!(step.send[1]["method"], "model/list");
+    assert_eq!(step.send[1]["id"], 4);
+    codex.message(&json!({ "id": 3, "result": { "data": [] } }));
+    codex
+}
+
+fn model(id: &str, efforts: &[&str], default: &str) -> Value {
+    json!({
+        "id": id, "model": id, "displayName": id.to_uppercase(), "description": format!("{id} for work"),
+        "hidden": false, "isDefault": false, "defaultReasoningEffort": default,
+        "supportedReasoningEfforts": efforts.iter()
+            .map(|effort| json!({ "reasoningEffort": effort, "description": format!("{effort} effort") }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Lists `gpt-5.5` and `gpt-5.5-mini` over two pages.
+fn list_models(codex: &mut Codex) -> Vec<AgentEvent> {
+    let first = codex.message(&json!({ "id": 4, "result": {
+        "data": [model("gpt-5.5", &["low", "medium", "high", "xhigh"], "medium")],
+        "nextCursor": "page-2",
+    } }));
+    assert!(first.events.is_empty(), "told once every page is in");
+    assert_eq!(first.send[0]["params"]["cursor"], "page-2");
+    let id = first.send[0]["id"].as_u64().unwrap();
+    let mut hidden = model("codex-internal", &["low"], "low");
+    hidden["hidden"] = json!(true);
+    codex
+        .message(&json!({ "id": id, "result": {
+            "data": [model("gpt-5.5-mini", &["low", "medium"], "medium"), hidden],
+            "nextCursor": null,
+        } }))
+        .events
+}
+
+#[test]
+fn a_session_offers_the_model_and_effort_codex_opened_the_thread_with() {
+    let codex = opened_on_a_model();
+    assert_eq!(
+        selects(&codex.config_options()),
+        [
+            ("model".into(), "gpt-5.5".into(), strings(&["gpt-5.5"])),
+            ("thought_level".into(), "high".into(), strings(&["high"])),
+        ]
+    );
+}
+
+#[test]
+fn the_models_codex_lists_and_the_efforts_the_model_takes_are_told_once_listed() {
+    let mut codex = opened_on_a_model();
+    let events = list_models(&mut codex);
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: None,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    // A model Codex hides from its picker is not offered.
+    assert_eq!(
+        selects(options),
+        [
+            (
+                "model".into(),
+                "gpt-5.5".into(),
+                strings(&["gpt-5.5", "gpt-5.5-mini"])
+            ),
+            (
+                "thought_level".into(),
+                "high".into(),
+                strings(&["low", "medium", "high", "xhigh"])
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_codex_that_does_not_list_its_models_keeps_offering_the_thread_s() {
+    let mut codex = opened_on_a_model();
+    let before = codex.config_options();
+    let step = codex
+        .message(&json!({ "id": 4, "error": { "code": -32601, "message": "unknown method" } }));
+    assert!(step.events.is_empty());
+    assert_eq!(codex.config_options(), before);
+}
+
+#[test]
+fn a_model_the_client_picks_is_answered_at_once_and_set_by_the_next_turn() {
+    let mut codex = opened_on_a_model();
+    list_models(&mut codex);
+
+    let step = codex.command(AgentCommand::SetConfigOption {
+        change: ChangeId(1),
+        config: "model".to_string().into(),
+        value: SessionConfigOptionValue::value_id("gpt-5.5-mini".to_string()),
+    });
+    assert!(step.send.is_empty(), "nothing reaches Codex until a turn");
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: Some(ChangeId(1)),
+        },
+    ] = &step.events[..]
+    else {
+        panic!("{:?}", step.events);
+    };
+    // `high` is not an effort the model takes: its default is.
+    assert_eq!(
+        selects(options)[1],
+        (
+            "thought_level".into(),
+            "medium".into(),
+            strings(&["low", "medium"])
+        )
+    );
+
+    let turn = prompt(&mut codex, "p1", "hi");
+    assert_eq!(turn.send[0]["method"], "turn/start");
+    assert_eq!(turn.send[0]["params"]["model"], "gpt-5.5-mini");
+    assert_eq!(turn.send[0]["params"]["effort"], "medium");
+}
+
+#[test]
+fn an_effort_the_client_picks_is_set_by_each_turn_from_then_on() {
+    let mut codex = opened_on_a_model();
+    list_models(&mut codex);
+    let step = codex.command(AgentCommand::SetConfigOption {
+        change: ChangeId(2),
+        config: "thought_level".to_string().into(),
+        value: SessionConfigOptionValue::value_id("xhigh".to_string()),
+    });
+    let [AgentEvent::ConfigOptions { options, .. }] = &step.events[..] else {
+        panic!("{:?}", step.events);
+    };
+    assert_eq!(selects(options)[1].1, "xhigh");
+    let turn = prompt(&mut codex, "p1", "hi");
+    assert_eq!(turn.send[0]["params"]["effort"], "xhigh");
+    assert!(turn.send[0]["params"].get("model").is_none());
+}
+
+#[test]
+fn a_turn_before_any_choice_leaves_the_thread_s_model_to_codex() {
+    let mut codex = opened_on_a_model();
+    let turn = prompt(&mut codex, "p1", "hi");
+    assert!(turn.send[0]["params"].get("model").is_none());
+    assert!(turn.send[0]["params"].get("effort").is_none());
+}
+
+#[test]
+fn a_change_once_the_app_server_ended_is_refused_with_why() {
+    let mut codex = opened_on_a_model();
+    codex.exited();
+    let step = codex.command(AgentCommand::SetConfigOption {
+        change: ChangeId(3),
+        config: "model".to_string().into(),
+        value: SessionConfigOptionValue::value_id("gpt-5.5".to_string()),
+    });
+    assert_eq!(
+        step.events,
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(3),
+            error: "Codex's app server has ended".into(),
         }]
     );
 }
