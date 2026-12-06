@@ -1,0 +1,10 @@
+{"send":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false},"clientInfo":{"name":"acp-adapter","version":"0.0.0"}}}}
+{"send":{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"cwd":"/work","mcpServers":[],"sessionId":"s1"}}}
+{"titled":"Fix the off-by-one in last","byUser":false}
+{"opened":"s1"}
+{"history":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix the failing test"},"messageId":"m-1"}}
+{"history":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"It is probably off by one."},"messageId":"m-2"}}
+{"history":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"read_file-1","title":"src/lib.rs","kind":"read","status":"completed"}}
+{"history":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed "},"messageId":"m-3"}}
+{"history":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"it."},"messageId":"m-3"}}
+{"history":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Thanks"},"messageId":"m-4"}}

@@ -1,0 +1,540 @@
+//! An agent that speaks ACP itself, behind the adapter, as an ACP client
+//! sees it: a scripted agent runs in-process over a pipe, and the client
+//! talks to the adapter in front of it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use acp_adapter::acp::schema::ProtocolVersion;
+use acp_adapter::acp::v1::schema::{
+    ContentBlock, InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
+    PromptRequest, ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionNotification, SessionUpdate, StopReason,
+};
+use acp_adapter::acp::{Client, ConnectTo};
+use acp_adapter::wrap::process::{Launch, Pipe};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Starts [`scripted`] in-process for each launch.
+struct InProcess;
+
+impl Launch for InProcess {
+    fn launch(&self, _cwd: &Path) -> std::io::Result<Pipe> {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(scripted(theirs));
+        let (reader, writer) = tokio::io::split(ours);
+        Ok(Pipe {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            child: None,
+        })
+    }
+}
+
+/// An ACP agent that answers a prompt by what it says:
+///
+/// - `read`: reads `/work/a.rs` through the client and says what it read;
+/// - `ask`: asks permission to run `ls` and says the option picked;
+/// - `wait`: runs until cancelled;
+/// - `exit`: ends the agent without answering;
+/// - anything else: says it back, then how much context it used.
+///
+/// Loading `fake-1` replays a prompt, an answer and the title `Earlier`.
+async fn scripted(pipe: DuplexStream) {
+    let (reader, mut writer) = tokio::io::split(pipe);
+    let mut lines = BufReader::new(reader).lines();
+    let mut turn: Option<Value> = None;
+    let mut out = Vec::<Value>::new();
+    let say = |text: &str| {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "fake-1",
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } } })
+    };
+    let end = |id: &Value, stop: &str| json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": stop } });
+    while let Ok(Some(line)) = lines.next_line().await {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let id = message["id"].clone();
+        let params = &message["params"];
+        match message["method"].as_str() {
+            Some("initialize") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": 1,
+                "agentInfo": { "name": "fake-agent", "title": "Fake Agent", "version": "1" },
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "promptCapabilities": { "image": true },
+                    "sessionCapabilities": { "list": {} },
+                },
+            } })),
+            Some("session/new") => {
+                out.push(json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "fake-1" } }))
+            }
+            Some("session/load") => {
+                for (kind, text) in [
+                    ("user_message_chunk", "Fix it"),
+                    ("agent_message_chunk", "Fixed."),
+                ] {
+                    out.push(json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "fake-1",
+                        "update": { "sessionUpdate": kind, "content": { "type": "text", "text": text } },
+                    } }));
+                }
+                out.push(
+                    json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "fake-1",
+                    "update": { "sessionUpdate": "session_info_update", "title": "Earlier" },
+                } }),
+                );
+                out.push(json!({ "jsonrpc": "2.0", "id": id, "result": null }));
+            }
+            Some("session/list") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "sessions": [{ "sessionId": "fake-0", "cwd": "/work", "title": "Earlier" }],
+            } })),
+            Some("session/prompt") => {
+                let text = params["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                match text.as_str() {
+                    "read" => out.push(json!({ "jsonrpc": "2.0", "id": "read", "method": "fs/read_text_file",
+                        "params": { "sessionId": "fake-1", "path": "/work/a.rs" } })),
+                    "ask" => out.push(json!({ "jsonrpc": "2.0", "id": "ask", "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "fake-1",
+                            "toolCall": { "toolCallId": "t1", "title": "Run ls", "kind": "execute" },
+                            "options": [
+                                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+                            ],
+                        } })),
+                    "wait" => {}
+                    "exit" => return,
+                    _ => {
+                        out.push(say(&format!("echo: {text}")));
+                        out.push(json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": "fake-1",
+                            "update": { "sessionUpdate": "usage_update", "used": 1200, "size": 200000 },
+                        } }));
+                        out.push(end(&id, "end_turn"));
+                        turn = None;
+                        flush(&mut writer, &mut out).await;
+                        continue;
+                    }
+                }
+                turn = Some(id);
+            }
+            Some("session/cancel") => {
+                if let Some(id) = turn.take() {
+                    out.push(end(&id, "cancelled"));
+                }
+            }
+            Some(_) => {}
+            None if id == "read" => {
+                out.push(say(&format!(
+                    "read: {}",
+                    message["result"]["content"].as_str().unwrap_or("?")
+                )));
+                if let Some(id) = turn.take() {
+                    out.push(end(&id, "end_turn"));
+                }
+            }
+            None if id == "ask" => {
+                let picked = message["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .unwrap_or("cancelled");
+                out.push(say(&format!("answered: {picked}")));
+                if let Some(id) = turn.take() {
+                    out.push(end(&id, "end_turn"));
+                }
+            }
+            None => {}
+        }
+        flush(&mut writer, &mut out).await;
+    }
+}
+
+async fn flush(writer: &mut tokio::io::WriteHalf<DuplexStream>, out: &mut Vec<Value>) {
+    for message in out.drain(..) {
+        let _ = writer.write_all(format!("{message}\n").as_bytes()).await;
+    }
+    let _ = writer.flush().await;
+}
+
+async fn adapter() -> impl ConnectTo<Client> {
+    acp_adapter::wrap::adapter_with(InProcess, Vec::new())
+        .await
+        .expect("the agent described itself")
+}
+
+fn initialize(capabilities: Value) -> InitializeRequest {
+    serde_json::from_value(json!({ "protocolVersion": 1, "clientCapabilities": capabilities }))
+        .unwrap()
+}
+
+fn text(update: &SessionUpdate) -> Option<String> {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::UserMessageChunk(chunk) => {
+            match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+type Seen = Arc<Mutex<Vec<SessionNotification>>>;
+
+fn texts(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| text(&notification.update))
+        .collect()
+}
+
+fn titles(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::SessionInfoUpdate(info) => serde_json::to_value(info).unwrap()["title"]
+                .as_str()
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn run(connection: impl Future<Output = Result<(), acp_adapter::acp::Error>>) {
+    tokio::time::timeout(TIMEOUT, connection)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn the_client_is_told_what_the_agent_advertises() {
+    let agent = adapter().await;
+    run(Client.v1().connect_with(agent, async |cx| {
+        let init = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let info = init.agent_info.expect("described");
+        assert_eq!(info.title.as_deref(), Some("Fake Agent (acp-adapter)"));
+        let capabilities = serde_json::to_value(&init.agent_capabilities).unwrap();
+        assert_eq!(capabilities["loadSession"], true);
+        assert_eq!(capabilities["promptCapabilities"]["image"], true);
+        assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], false);
+        assert!(capabilities["sessionCapabilities"]["list"].is_object());
+        Ok(())
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_prompt_runs_on_the_agent_and_its_words_reach_the_client_with_message_ids() {
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            assert_eq!(session.session_id.0.as_ref(), "fake-1");
+            let response = cx
+                .send_request(PromptRequest::new(session.session_id, vec!["hello".into()]))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["echo: hello"]);
+    assert_eq!(titles(&seen), ["hello"], "titled by its first prompt");
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|notification| matches!(
+        &notification.update,
+        SessionUpdate::AgentMessageChunk(chunk) if chunk.message_id.is_some()
+    )));
+    assert!(
+        seen.iter()
+            .any(|notification| matches!(notification.update, SessionUpdate::UsageUpdate(_)))
+    );
+}
+
+#[tokio::test]
+async fn the_agent_reads_a_file_through_the_client_that_offered_to() {
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: ReadTextFileRequest, responder, _cx| {
+                assert_eq!(request.path, Path::new("/work/a.rs"));
+                responder.respond(ReadTextFileResponse::new("fn a() {}"))
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(initialize(json!({ "fs": { "readTextFile": true } })))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            let response = cx
+                .send_request(PromptRequest::new(session.session_id, vec!["read".into()]))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["read: fn a() {}"]);
+}
+
+#[tokio::test]
+async fn the_agent_s_permission_request_reaches_the_client_and_its_answer_the_agent() {
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: RequestPermissionRequest, responder, _cx| {
+                assert_eq!(request.tool_call.fields.title.as_deref(), Some("Run ls"));
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow")),
+                ))
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(session.session_id, vec!["ask".into()]))
+                .block_task()
+                .await?;
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["answered: allow"]);
+}
+
+#[tokio::test]
+async fn a_steering_prompt_cancels_the_agent_s_turn_and_runs_next() {
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            let waiting = cx
+                .send_request(PromptRequest::new(
+                    session.session_id.clone(),
+                    vec!["wait".into()],
+                ))
+                .block_task();
+            let steer: PromptRequest = serde_json::from_value(json!({
+                "sessionId": session.session_id.0,
+                "prompt": [{ "type": "text", "text": "instead" }],
+                "_meta": { "acpAdapter": { "steer": true } },
+            }))
+            .unwrap();
+            let steering = cx.send_request(steer).block_task();
+            let (waited, steered) = futures::join!(waiting, steering);
+            assert_eq!(waited?.stop_reason, StopReason::Cancelled);
+            assert_eq!(steered?.stop_reason, StopReason::EndTurn);
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["echo: instead"]);
+}
+
+#[tokio::test]
+async fn prompts_held_or_sent_after_the_agent_ended_fail_instead_of_waiting() {
+    let agent = adapter().await;
+    run(Client.v1().connect_with(agent, async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/work"))
+            .block_task()
+            .await?;
+        let exiting = cx
+            .send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["exit".into()],
+            ))
+            .block_task();
+        let held = cx
+            .send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["held".into()],
+            ))
+            .block_task();
+        let (exited, held) = futures::join!(exiting, held);
+        assert!(exited.is_err(), "the agent ended during the turn");
+        let error = held.expect_err("the held prompt has no agent to run on");
+        assert_eq!(error.data, Some(json!("the agent has ended")));
+        let later = cx
+            .send_request(PromptRequest::new(session.session_id, vec!["later".into()]))
+            .block_task()
+            .await;
+        let error = later.expect_err("a later prompt has no agent to run on");
+        assert_eq!(error.data, Some(json!("the agent has ended")));
+        Ok(())
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_loaded_session_replays_the_agent_s_history_and_title() {
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(LoadSessionRequest::new("fake-1", "/work"))
+                .block_task()
+                .await?;
+            // The title comes after the history, on the session's link.
+            let prompt = cx
+                .send_request(PromptRequest::new("fake-1", vec!["again".into()]))
+                .block_task()
+                .await?;
+            assert_eq!(prompt.stop_reason, StopReason::EndTurn);
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["Fix it", "Fixed.", "echo: again"]);
+    assert_eq!(titles(&seen), ["Earlier"], "the agent's title stands");
+}
+
+#[tokio::test]
+async fn the_agent_s_sessions_are_listed() {
+    let agent = adapter().await;
+    run(Client.v1().connect_with(agent, async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let listed = cx
+            .send_request(ListSessionsRequest::new())
+            .block_task()
+            .await?;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id.0.as_ref(), "fake-0");
+        Ok(())
+    }))
+    .await;
+}
+
+#[cfg(feature = "v2")]
+#[tokio::test]
+async fn a_v2_client_sees_the_agent_s_words_under_a_message_id() {
+    use acp_adapter::acp::v2::schema as v2;
+    let agent = adapter().await;
+    let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    run(Client
+        .v2()
+        .on_receive_notification(
+            async move |notification: v2::UpdateSessionNotification, _cx| {
+                let _ = said.send(serde_json::to_value(&notification.update).unwrap());
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async move |cx| {
+            cx.send_request(v2::InitializeRequest::new(
+                ProtocolVersion::V2,
+                v2::Implementation::new("test", "0"),
+            ))
+            .block_task()
+            .await?;
+            let session = cx
+                .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/work")))
+                .block_task()
+                .await?;
+            cx.send_request(v2::PromptRequest::new(
+                session.session_id,
+                vec![v2::ContentBlock::from("hello".to_string())],
+            ))
+            .block_task()
+            .await?;
+            // A v2 prompt is answered when taken; its words follow.
+            while let Some(update) = heard.recv().await {
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    assert_eq!(update["content"]["text"], "echo: hello");
+                    assert!(update["messageId"].is_string(), "{update}");
+                    break;
+                }
+            }
+            Ok(())
+        }))
+    .await;
+}

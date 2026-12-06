@@ -1,0 +1,443 @@
+use super::*;
+use crate::acp::v1::schema::ContentBlock;
+use crate::adapter::PromptId;
+
+fn client(read: bool, write: bool, terminal: bool) -> ClientSide {
+    let (calls, _) = tokio::sync::mpsc::unbounded_channel();
+    crate::adapter::client::ClientSide::new(read, write, terminal, calls)
+}
+
+fn initialized(capabilities: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 0, "result": {
+        "protocolVersion": 1, "agentCapabilities": capabilities,
+        "agentInfo": { "name": "fake", "version": "1" },
+    } })
+}
+
+/// A translation with session `s1` open, made new.
+fn open() -> Translation {
+    let mut translation = Translation::with_ids(
+        Start {
+            cwd: "/work".into(),
+            client: client(true, true, false),
+            ..Start::default()
+        },
+        "m",
+    );
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step =
+        translation.message(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }));
+    assert!(matches!(step.opened, Some(Ok(_))));
+    translation
+}
+
+fn prompted() -> Translation {
+    let mut translation = open();
+    translation.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("hi".to_string())],
+    });
+    translation
+}
+
+fn update(update: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s1", "update": update } })
+}
+
+fn chunk(kind: &str, text: &str) -> Value {
+    update(json!({ "sessionUpdate": kind, "content": { "type": "text", "text": text } }))
+}
+
+fn message_id(event: &AgentEvent) -> Option<String> {
+    let AgentEvent::Update { update, .. } = event else {
+        return None;
+    };
+    serde_json::to_value(update).unwrap()["messageId"]
+        .as_str()
+        .map(str::to_string)
+}
+
+#[test]
+fn initialize_tells_the_agent_what_the_client_does_for_it() {
+    let mut translation = Translation::new(Start {
+        client: client(true, false, true),
+        ..Start::default()
+    });
+    let step = translation.begin();
+    let params = &step.send[0]["params"];
+    assert_eq!(step.send[0]["method"], "initialize");
+    assert_eq!(params["protocolVersion"], 1);
+    assert_eq!(
+        params["clientCapabilities"],
+        json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": true })
+    );
+}
+
+#[test]
+fn a_new_session_is_known_by_the_id_the_agent_gives_it() {
+    let mut translation = Translation::new(Start {
+        cwd: "/work".into(),
+        ..Start::default()
+    });
+    translation.begin();
+    let step = translation.message(&initialized(json!({})));
+    assert_eq!(step.send[0]["method"], "session/new");
+    assert_eq!(step.send[0]["params"]["cwd"], "/work");
+    let step =
+        translation.message(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }));
+    let opened = step.opened.expect("opened").expect("open");
+    assert_eq!(opened.id, SessionId::new("s1"));
+}
+
+#[test]
+fn an_agent_that_answers_another_protocol_version_is_refused() {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    let step = translation
+        .message(&json!({ "jsonrpc": "2.0", "id": 0, "result": { "protocolVersion": 2 } }));
+    assert!(matches!(step.opened, Some(Err(_))));
+    assert!(step.send.is_empty());
+}
+
+#[test]
+fn an_agent_that_refuses_the_session_refuses_it_with_its_own_error() {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "error": { "code": -32000, "message": "Authentication required" } }));
+    let error = step.opened.expect("answered").expect_err("refused");
+    assert_eq!(error.code, crate::acp::Error::auth_required().code);
+}
+
+#[test]
+fn a_loaded_session_keeps_what_the_agent_replayed_as_its_history_with_message_ids() {
+    let mut translation = Translation::with_ids(
+        Start {
+            load: Some(SessionId::new("s1")),
+            ..Start::default()
+        },
+        "m",
+    );
+    translation.begin();
+    let step = translation.message(&initialized(json!({ "loadSession": true })));
+    assert_eq!(step.send[0]["method"], "session/load");
+    assert_eq!(step.send[0]["params"]["sessionId"], "s1");
+    translation.message(&chunk("user_message_chunk", "Fix it"));
+    translation.message(&chunk("agent_message_chunk", "Done"));
+    let titled = translation.message(&update(
+        json!({ "sessionUpdate": "session_info_update", "title": "Fixing" }),
+    ));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1, "result": null }));
+    let opened = step.opened.expect("opened").expect("open");
+    let ids: Vec<Value> = opened
+        .history
+        .iter()
+        .map(|(_, update)| serde_json::to_value(update).unwrap()["messageId"].clone())
+        .collect();
+    assert_eq!(ids, [json!("m-1"), json!("m-2")]);
+    assert_eq!(
+        titled.events,
+        [AgentEvent::Titled {
+            title: "Fixing".into(),
+            by_user: false
+        }]
+    );
+}
+
+#[test]
+fn a_load_the_agent_does_not_advertise_is_refused_without_asking_it() {
+    let mut translation = Translation::new(Start {
+        load: Some(SessionId::new("s1")),
+        ..Start::default()
+    });
+    translation.begin();
+    let step = translation.message(&initialized(json!({})));
+    assert!(step.send.is_empty());
+    let error = step.opened.expect("answered").expect_err("refused");
+    assert_eq!(error.code, crate::acp::Error::method_not_found().code);
+}
+
+#[test]
+fn a_prompt_is_taken_as_it_is_sent_and_its_turn_ends_as_the_agent_answers() {
+    let mut translation = open();
+    let step = translation.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("hi".to_string())],
+    });
+    assert_eq!(step.send[0]["method"], "session/prompt");
+    assert_eq!(step.send[0]["params"]["sessionId"], "s1");
+    assert_eq!(step.send[0]["params"]["prompt"][0]["text"], "hi");
+    assert_eq!(
+        step.events,
+        [AgentEvent::Taken {
+            id: PromptId("p1".into())
+        }]
+    );
+    let id = step.send[0]["id"].clone();
+    let step = translation
+        .message(&json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "max_tokens" } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::TurnEnded {
+            stop: StopReason::MaxTokens
+        }]
+    );
+}
+
+#[test]
+fn a_turn_refused_for_a_sign_in_needs_one_and_any_other_error_fails_it() {
+    let mut translation = prompted();
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 2,
+        "error": { "code": -32000, "message": "Authentication required" } }));
+    assert!(matches!(
+        step.events[..],
+        [AgentEvent::SignInRequired { .. }]
+    ));
+    translation.command(AgentCommand::Prompt {
+        id: PromptId("p2".into()),
+        prompt: Vec::new(),
+    });
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 3,
+        "error": { "code": -32603, "message": "Internal error", "data": "overloaded" } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::TurnFailed {
+            error: "Internal error: overloaded".into()
+        }]
+    );
+}
+
+#[test]
+fn a_prompt_sent_once_the_agent_ended_fails_its_turn_without_asking_it() {
+    let mut translation = open();
+    translation.exited();
+    let step = translation.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("hi".to_string())],
+    });
+    assert!(step.send.is_empty());
+    assert_eq!(
+        step.events,
+        [AgentEvent::TurnFailed {
+            error: "the agent has ended".into()
+        }]
+    );
+}
+
+#[test]
+fn a_cancel_or_an_answer_once_the_agent_ended_is_dropped_as_nothing_waits_on_it() {
+    let mut translation = prompted();
+    translation.exited();
+    for command in [
+        AgentCommand::Interrupt,
+        AgentCommand::Answer {
+            ask: crate::adapter::AskId("a1".into()),
+            answer: Answer::Cancelled,
+        },
+    ] {
+        let step = translation.command(command);
+        assert!(step.send.is_empty());
+        assert!(step.events.is_empty());
+    }
+}
+
+#[test]
+fn chunks_without_an_id_share_one_per_message_and_a_tool_call_starts_the_next() {
+    let mut translation = prompted();
+    let mut events = Vec::new();
+    for message in [
+        chunk("agent_thought_chunk", "Thinking"),
+        chunk("agent_message_chunk", "Let me "),
+        chunk("agent_message_chunk", "look."),
+        update(
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a.rs", "kind": "read" }),
+        ),
+        chunk("agent_message_chunk", "Found it."),
+    ] {
+        events.extend(translation.message(&message).events);
+    }
+    let ids: Vec<Option<String>> = events.iter().map(message_id).collect();
+    assert_eq!(
+        ids,
+        [
+            Some("m-1".into()),
+            Some("m-2".into()),
+            Some("m-2".into()),
+            None,
+            Some("m-3".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_chunk_with_its_own_message_id_keeps_it() {
+    let mut translation = prompted();
+    let step = translation.message(&update(json!({ "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "hi" }, "messageId": "own" })));
+    assert_eq!(message_id(&step.events[0]).as_deref(), Some("own"));
+}
+
+#[test]
+fn the_agent_s_echo_of_a_prompt_during_a_turn_is_left_out() {
+    let mut translation = prompted();
+    let step = translation.message(&chunk("user_message_chunk", "hi"));
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn other_updates_pass_through_as_the_agent_said_them() {
+    let mut translation = prompted();
+    let usage = json!({ "sessionUpdate": "usage_update", "used": 1200, "size": 200000 });
+    let step = translation.message(&update(usage.clone()));
+    let AgentEvent::Update { session, update } = &step.events[0] else {
+        panic!("an update: {:?}", step.events);
+    };
+    assert_eq!(session, &SessionId::new("s1"));
+    assert_eq!(serde_json::to_value(update).unwrap(), usage);
+}
+
+#[test]
+fn a_cancel_reaches_the_agent_as_session_cancel() {
+    let mut translation = prompted();
+    let step = translation.command(AgentCommand::Interrupt);
+    assert_eq!(
+        step.send,
+        [json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "s1" } })]
+    );
+}
+
+#[test]
+fn a_permission_the_agent_asks_is_asked_and_answered_under_its_request() {
+    let mut translation = prompted();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "t1", "title": "Run ls" },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" },
+            ],
+        } }),
+    );
+    let [AgentEvent::Asked { ask, question }] = &step.events[..] else {
+        panic!("asked: {:?}", step.events);
+    };
+    let Question::Permission { options, rule, .. } = question else {
+        panic!("a permission");
+    };
+    assert_eq!(options.len(), 2);
+    assert_eq!(*rule, None, "the agent keeps its own always-allow");
+    let step = translation.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: Answer::Selected {
+            option: "always".into(),
+        },
+    });
+    assert_eq!(
+        step.send,
+        [json!({ "jsonrpc": "2.0", "id": 7,
+            "result": { "outcome": { "outcome": "selected", "optionId": "always" } } })]
+    );
+}
+
+#[test]
+fn a_permission_withdrawn_is_answered_cancelled() {
+    let mut translation = prompted();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": "q", "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": { "toolCallId": "t1" }, "options": [] } }),
+    );
+    let [AgentEvent::Asked { ask, .. }] = &step.events[..] else {
+        panic!("asked");
+    };
+    let step = translation.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: Answer::Cancelled,
+    });
+    assert_eq!(step.send[0]["id"], "q");
+    assert_eq!(step.send[0]["result"]["outcome"]["outcome"], "cancelled");
+}
+
+#[test]
+fn a_file_request_the_client_offered_is_forwarded_and_its_answer_returned() {
+    let mut translation = prompted();
+    let params = json!({ "sessionId": "s1", "path": "/work/a.rs" });
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "fs/read_text_file", "params": params }),
+    );
+    assert_eq!(
+        step.calls,
+        [Call {
+            id: json!(9),
+            method: "fs/read_text_file".into(),
+            params
+        }]
+    );
+    assert!(step.send.is_empty());
+    let step = translation.replied(json!(9), Ok(json!({ "content": "x" })));
+    assert_eq!(
+        step.send,
+        [json!({ "jsonrpc": "2.0", "id": 9, "result": { "content": "x" } })]
+    );
+}
+
+#[test]
+fn a_request_the_client_did_not_offer_is_refused_as_not_found() {
+    let mut translation = prompted();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "terminal/create",
+        "params": { "sessionId": "s1", "command": "ls" } }),
+    );
+    assert!(step.calls.is_empty());
+    assert_eq!(step.send[0]["id"], 9);
+    assert_eq!(
+        step.send[0]["error"]["code"],
+        json!(crate::acp::Error::method_not_found().code)
+    );
+}
+
+#[test]
+fn an_agent_that_ends_ends_its_session_or_fails_its_opening() {
+    let mut translation = prompted();
+    assert_eq!(translation.exited().events, [AgentEvent::Exited]);
+    let mut opening = Translation::new(Start::default());
+    opening.begin();
+    assert!(matches!(opening.exited().opened, Some(Err(_))));
+}
+
+#[test]
+fn the_agent_is_described_from_what_it_advertises() {
+    // Gemini CLI 0.47's answer, as it gave it.
+    let gemini = json!({
+        "protocolVersion": 1,
+        "authMethods": [{ "id": "oauth-personal", "name": "Log in with Google" }],
+        "agentInfo": { "name": "gemini-cli", "title": "Gemini CLI", "version": "0.47.0" },
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+            "mcpCapabilities": { "http": true, "sse": true },
+        },
+    });
+    let info = describe(&gemini, Vec::new()).expect("described");
+    assert_eq!(info.title.as_deref(), Some("Gemini CLI (acp-adapter)"));
+    assert!(info.load_session && info.image && info.embedded_context);
+    assert!(!info.list_sessions && !info.logout && !info.set_title);
+    // Goose 1.60's capabilities: sessions listed, no logout.
+    let goose = json!({
+        "protocolVersion": 1,
+        "agentInfo": { "name": "goose", "version": "1.60.2" },
+        "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "list": {} }, "auth": {} },
+    });
+    let info = describe(&goose, Vec::new()).expect("described");
+    assert_eq!(info.title.as_deref(), Some("goose (acp-adapter)"));
+    assert!(info.list_sessions && !info.logout && !info.image);
+}
+
+#[test]
+fn an_agent_that_speaks_another_version_is_not_described() {
+    assert!(describe(&json!({ "protocolVersion": 2 }), Vec::new()).is_err());
+}

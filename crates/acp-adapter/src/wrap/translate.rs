@@ -1,0 +1,514 @@
+//! The translation for an agent that speaks ACP itself: its JSON-RPC
+//! messages in, the adapter's events and the messages to send it out, with
+//! no IO.
+//!
+//! Most of what the agent says passes through as it is. What the adapter
+//! fills in is what the shared session needs and the agent's ACP does not
+//! carry: the message ids v2 clients need on every chunk, the agent's title
+//! as a title the session keeps, the end of a turn as an event. The prompt
+//! the agent is given is told by the adapter itself, so the agent's echo of
+//! it during a turn is left out.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use crate::acp::v1::schema::{
+    AuthMethodTerminal, ContentChunk, McpServer, MessageId, RequestPermissionRequest, SessionId,
+    SessionNotification, SessionUpdate, StopReason,
+};
+use crate::adapter::{AgentCommand, AgentEvent, AgentInfo, Answer, AskId, ClientSide, Question};
+
+/// The ACP version spoken to the agent. Every turn's end, message and
+/// permission is read the v1 way.
+pub const PROTOCOL: u16 = 1;
+
+/// How the adapter names itself to the agent.
+pub const CLIENT_NAME: &str = "acp-adapter";
+
+/// What the session opens.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    pub cwd: PathBuf,
+    pub mcp_servers: Vec<McpServer>,
+    /// The session to load, with its history; a new session without one.
+    pub load: Option<SessionId>,
+    /// What the client does for the agent on its side.
+    pub client: ClientSide,
+}
+
+/// A request of the agent's for the client, to be forwarded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    /// The agent's id for the request, to answer it under.
+    pub id: Value,
+    pub method: String,
+    pub params: Value,
+}
+
+/// The session, once open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub id: SessionId,
+    /// What the agent replayed while it loaded the session.
+    pub history: Vec<(SessionId, SessionUpdate)>,
+}
+
+/// What one message or command came to.
+#[derive(Debug, Default)]
+pub struct Step {
+    /// Messages to write to the agent, in order.
+    pub send: Vec<Value>,
+    /// What the agent did.
+    pub events: Vec<AgentEvent>,
+    /// The agent's requests for the client.
+    pub calls: Vec<Call>,
+    /// Set once the session is open, or could not be opened.
+    pub opened: Option<Result<Opened, crate::acp::Error>>,
+}
+
+/// What a request the adapter sent the agent was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    Initialize,
+    New,
+    Load,
+    Prompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Opening,
+    Open,
+    Ended,
+}
+
+/// The kind of message chunk a message id was filled in for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    User,
+    Agent,
+    Thought,
+}
+
+/// One session of an agent that speaks ACP. See the module documentation.
+#[derive(Debug)]
+pub struct Translation {
+    start: Start,
+    phase: Phase,
+    session: Option<SessionId>,
+    next_id: u64,
+    sent: HashMap<u64, Sent>,
+    /// The agent's requests waiting on the user, by the ask they went as.
+    asks: HashMap<AskId, Value>,
+    history: Vec<(SessionId, SessionUpdate)>,
+    /// The message chunks without an id go on, and the id they were given.
+    message: Option<(Said, MessageId)>,
+    /// Prefixes the message ids filled in, so they are unique beyond this
+    /// translation.
+    ids: String,
+    filled: u64,
+}
+
+impl Translation {
+    pub fn new(start: Start) -> Self {
+        Self::with_ids(start, uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    /// A translation whose filled-in message ids start with `prefix`, for
+    /// tests that compare them.
+    pub fn with_ids(start: Start, prefix: impl Into<String>) -> Self {
+        Self {
+            start,
+            phase: Phase::Opening,
+            session: None,
+            next_id: 0,
+            sent: HashMap::new(),
+            asks: HashMap::new(),
+            history: Vec::new(),
+            message: None,
+            ids: prefix.into(),
+            filled: 0,
+        }
+    }
+
+    fn request(&mut self, sent: Sent, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sent.insert(id, sent);
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    /// Starts the session: `initialize`, telling the agent what the client
+    /// does for it.
+    pub fn begin(&mut self) -> Step {
+        let params = initialize_params(&self.start.client);
+        Step {
+            send: vec![self.request(Sent::Initialize, "initialize", params)],
+            ..Step::default()
+        }
+    }
+
+    /// A message the agent wrote.
+    pub fn message(&mut self, message: &Value) -> Step {
+        let mut step = Step::default();
+        match (message["method"].as_str(), message.get("id")) {
+            (Some(method), Some(id)) => self.agent_request(method, id.clone(), message, &mut step),
+            (Some("session/update"), None) => self.notified(&message["params"], &mut step),
+            (Some(_), None) => {}
+            (None, Some(id)) => self.response(id, message, &mut step),
+            (None, None) => {}
+        }
+        step
+    }
+
+    /// The adapter tells the agent `command`.
+    pub fn command(&mut self, command: AgentCommand) -> Step {
+        let mut step = Step::default();
+        let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Open) else {
+            // A prompt is answered, or the client would wait on it forever;
+            // a cancel or an answer has no turn or question left to reach.
+            match command {
+                AgentCommand::Prompt { .. } => step.events.push(AgentEvent::TurnFailed {
+                    error: self.unreachable().into(),
+                }),
+                AgentCommand::Interrupt | AgentCommand::Answer { .. } => {}
+            }
+            return step;
+        };
+        match command {
+            AgentCommand::Prompt { id, prompt } => {
+                self.message = None;
+                let params = json!({ "sessionId": session.0, "prompt": prompt });
+                step.send
+                    .push(self.request(Sent::Prompt, "session/prompt", params));
+                step.events.push(AgentEvent::Taken { id });
+            }
+            AgentCommand::Interrupt => step.send.push(json!({
+                "jsonrpc": "2.0", "method": "session/cancel",
+                "params": { "sessionId": session.0 },
+            })),
+            AgentCommand::Answer { ask, answer } => {
+                if let Some(id) = self.asks.remove(&ask) {
+                    let outcome = match answer {
+                        Answer::Selected { option } => {
+                            json!({ "outcome": "selected", "optionId": option })
+                        }
+                        Answer::Chosen { .. } | Answer::Cancelled => {
+                            json!({ "outcome": "cancelled" })
+                        }
+                    };
+                    step.send.push(result(id, json!({ "outcome": outcome })));
+                }
+            }
+        }
+        step
+    }
+
+    /// The client answered a request of the agent's that was forwarded to
+    /// it.
+    pub fn replied(&mut self, id: Value, answer: Result<Value, crate::acp::Error>) -> Step {
+        let reply = match answer {
+            Ok(value) => result(id, value),
+            Err(error) => failure(id, &error),
+        };
+        Step {
+            send: vec![reply],
+            ..Step::default()
+        }
+    }
+
+    /// Why a command cannot reach the agent outside an open session.
+    fn unreachable(&self) -> &'static str {
+        match self.phase {
+            Phase::Ended => "the agent has ended",
+            Phase::Opening | Phase::Open => "the session is not open",
+        }
+    }
+
+    /// The agent's process ended.
+    pub fn exited(&mut self) -> Step {
+        let mut step = Step::default();
+        match self.phase {
+            Phase::Opening => {
+                step.opened = Some(Err(crate::acp::Error::internal_error()
+                    .data("the agent ended before the session opened")));
+            }
+            Phase::Open => step.events.push(AgentEvent::Exited),
+            Phase::Ended => {}
+        }
+        self.phase = Phase::Ended;
+        step
+    }
+
+    fn agent_request(&mut self, method: &str, id: Value, message: &Value, step: &mut Step) {
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if method == "session/request_permission" {
+            match serde_json::from_value::<RequestPermissionRequest>(params) {
+                Ok(request) => {
+                    let ask = AskId(id.to_string());
+                    self.asks.insert(ask.clone(), id);
+                    step.events.push(AgentEvent::Asked {
+                        ask,
+                        question: Question::Permission {
+                            session: request.session_id,
+                            tool_call: request.tool_call,
+                            options: request.options,
+                            // The agent keeps what "always" allows itself.
+                            rule: None,
+                        },
+                    });
+                }
+                Err(error) => step.send.push(failure(
+                    id,
+                    &crate::acp::Error::invalid_params().data(error.to_string()),
+                )),
+            }
+        } else if self.start.client.offers(method) {
+            step.calls.push(Call {
+                id,
+                method: method.to_string(),
+                params,
+            });
+        } else {
+            step.send.push(failure(
+                id,
+                &crate::acp::Error::method_not_found().data(method.to_string()),
+            ));
+        }
+    }
+
+    fn notified(&mut self, params: &Value, step: &mut Step) {
+        let Ok(notification) = serde_json::from_value::<SessionNotification>(params.clone()) else {
+            tracing::debug!(target: "acp_adapter::wrap", %params, "an update not read");
+            return;
+        };
+        let session = notification.session_id;
+        let loading = self.phase == Phase::Opening;
+        if let Some(title) = title(&notification.update) {
+            step.events.push(AgentEvent::Titled {
+                title,
+                by_user: false,
+            });
+            return;
+        }
+        let update = match notification.update {
+            // The adapter tells the prompt it gave the agent itself.
+            SessionUpdate::UserMessageChunk(_) if !loading => return,
+            SessionUpdate::UserMessageChunk(chunk) => {
+                SessionUpdate::UserMessageChunk(self.fill(Said::User, chunk))
+            }
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                SessionUpdate::AgentMessageChunk(self.fill(Said::Agent, chunk))
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                SessionUpdate::AgentThoughtChunk(self.fill(Said::Thought, chunk))
+            }
+            update => {
+                self.message = None;
+                update
+            }
+        };
+        if loading {
+            self.history.push((session, update));
+        } else {
+            step.events.push(AgentEvent::Update { session, update });
+        }
+    }
+
+    /// The chunk with a message id: its own, or the one the chunks before it
+    /// of the same kind went under.
+    fn fill(&mut self, said: Said, chunk: ContentChunk) -> ContentChunk {
+        if chunk.message_id.is_some() {
+            self.message = None;
+            return chunk;
+        }
+        let id = match &self.message {
+            Some((last, id)) if *last == said => id.clone(),
+            _ => {
+                self.filled += 1;
+                let id = MessageId::new(format!("{}-{}", self.ids, self.filled));
+                self.message = Some((said, id.clone()));
+                id
+            }
+        };
+        chunk.message_id(id)
+    }
+
+    fn response(&mut self, id: &Value, message: &Value, step: &mut Step) {
+        let Some(sent) = id.as_u64().and_then(|id| self.sent.remove(&id)) else {
+            return;
+        };
+        let error = message
+            .get("error")
+            .map(|error| serde_json::from_value::<crate::acp::Error>(error.clone()));
+        let error = match error {
+            Some(Ok(error)) => Some(error),
+            Some(Err(_)) => {
+                Some(crate::acp::Error::internal_error().data(message["error"].clone()))
+            }
+            None => None,
+        };
+        let result = &message["result"];
+        match sent {
+            Sent::Initialize => {
+                if let Some(error) = error {
+                    return self.refuse(error, step);
+                }
+                if result["protocolVersion"] != PROTOCOL {
+                    return self.refuse(
+                        crate::acp::Error::internal_error().data(format!(
+                            "the agent speaks ACP {}; acp-adapter speaks v{PROTOCOL} to it",
+                            result["protocolVersion"]
+                        )),
+                        step,
+                    );
+                }
+                let params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
+                let request = match self.start.load.clone() {
+                    Some(id) if result["agentCapabilities"]["loadSession"] == true => {
+                        let mut params = params;
+                        params["sessionId"] = json!(id.0);
+                        self.request(Sent::Load, "session/load", params)
+                    }
+                    Some(_) => {
+                        return self.refuse(
+                            crate::acp::Error::method_not_found()
+                                .data("the agent does not load sessions"),
+                            step,
+                        );
+                    }
+                    None => self.request(Sent::New, "session/new", params),
+                };
+                step.send.push(request);
+            }
+            Sent::New | Sent::Load => {
+                if let Some(error) = error {
+                    return self.refuse(error, step);
+                }
+                let id = if sent == Sent::Load {
+                    self.start.load.clone()
+                } else {
+                    result["sessionId"].as_str().map(SessionId::new)
+                };
+                let Some(id) = id else {
+                    return self.refuse(
+                        crate::acp::Error::internal_error().data("the agent named no session"),
+                        step,
+                    );
+                };
+                self.session = Some(id.clone());
+                self.phase = Phase::Open;
+                self.message = None;
+                step.opened = Some(Ok(Opened {
+                    id,
+                    history: std::mem::take(&mut self.history),
+                }));
+            }
+            Sent::Prompt => {
+                self.message = None;
+                let event = match error {
+                    Some(error) if error.code == crate::acp::Error::auth_required().code => {
+                        AgentEvent::SignInRequired {
+                            error: describe_error(&error),
+                        }
+                    }
+                    Some(error) => AgentEvent::TurnFailed {
+                        error: describe_error(&error),
+                    },
+                    None => AgentEvent::TurnEnded {
+                        stop: serde_json::from_value::<StopReason>(result["stopReason"].clone())
+                            .unwrap_or(StopReason::EndTurn),
+                    },
+                };
+                step.events.push(event);
+            }
+        }
+    }
+
+    fn refuse(&mut self, error: crate::acp::Error, step: &mut Step) {
+        self.phase = Phase::Ended;
+        step.opened = Some(Err(error));
+    }
+}
+
+/// The title a `session_info_update` gives, if it gives one.
+fn title(update: &SessionUpdate) -> Option<String> {
+    let SessionUpdate::SessionInfoUpdate(info) = update else {
+        return None;
+    };
+    serde_json::to_value(info).ok()?["title"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// An error as the text a failed turn carries.
+fn describe_error(error: &crate::acp::Error) -> String {
+    match &error.data {
+        Some(Value::String(data)) => format!("{}: {data}", error.message),
+        Some(data) => format!("{}: {data}", error.message),
+        None => error.message.clone(),
+    }
+}
+
+fn result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn failure(id: Value, error: &crate::acp::Error) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+/// The `initialize` parameters: the ACP version, and the client's files
+/// and terminals as the client offered them.
+pub fn initialize_params(client: &ClientSide) -> Value {
+    json!({
+        "protocolVersion": PROTOCOL,
+        "clientCapabilities": {
+            "fs": {
+                "readTextFile": client.read_text_file,
+                "writeTextFile": client.write_text_file,
+            },
+            "terminal": client.terminal,
+        },
+        "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// What the adapter tells clients about the agent, from the agent's
+/// `initialize` result: what it can do, as it advertised it. `login` are
+/// the terminal methods that sign it in, which the agent's own methods do
+/// not give.
+pub fn describe(
+    result: &Value,
+    login: Vec<AuthMethodTerminal>,
+) -> Result<AgentInfo, crate::acp::Error> {
+    if result["protocolVersion"] != PROTOCOL {
+        return Err(crate::acp::Error::internal_error().data(format!(
+            "the agent speaks ACP {}; acp-adapter speaks v{PROTOCOL} to it",
+            result["protocolVersion"]
+        )));
+    }
+    let capabilities = &result["agentCapabilities"];
+    let agent = &result["agentInfo"];
+    let named = agent["title"]
+        .as_str()
+        .or_else(|| agent["name"].as_str())
+        .unwrap_or("ACP agent");
+    Ok(AgentInfo {
+        name: CLIENT_NAME.into(),
+        title: Some(format!("{named} (acp-adapter)")),
+        version: env!("CARGO_PKG_VERSION").into(),
+        load_session: capabilities["loadSession"] == true,
+        image: capabilities["promptCapabilities"]["image"] == true,
+        embedded_context: capabilities["promptCapabilities"]["embeddedContext"] == true,
+        auth_methods: login,
+        logout: capabilities["auth"]["logout"].is_object(),
+        list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
+        set_title: false,
+    })
+}
+
+#[cfg(test)]
+mod tests;

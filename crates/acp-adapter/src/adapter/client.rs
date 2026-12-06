@@ -57,6 +57,18 @@ impl ClientSide {
         }
     }
 
+    /// A client side that offers what it is given but reaches no client:
+    /// its calls are refused. For deciding what to forward, as replays of a
+    /// translation do, without a connection.
+    pub fn offered(read_text_file: bool, write_text_file: bool, terminal: bool) -> Self {
+        Self {
+            read_text_file,
+            write_text_file,
+            terminal,
+            calls: None,
+        }
+    }
+
     /// Whether the client offered `method`.
     pub fn offers(&self, method: &str) -> bool {
         match method {

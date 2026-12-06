@@ -6,7 +6,8 @@
 //!   deduplication of resent prompts and steering.
 //! - [`claude`] puts Claude Code behind it.
 //! - [`codex`] puts Codex behind it.
-//! - [`wrap`] passes an agent that already speaks ACP through.
+//! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
+//!   its ACP through.
 //!
 //! ```no_run
 //! use acp_adapter::acp::{Agent, Client, ConnectTo};
@@ -41,3 +42,4 @@ pub use adapter::{Adapter, Backend};
 pub use claude::ClaudeConfig;
 pub use codex::CodexConfig;
 pub use revision::{AcpRevision, acp_revision};
+pub use wrap::WrapConfig;
