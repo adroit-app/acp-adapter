@@ -1,0 +1,90 @@
+# Agents that speak ACP
+
+What an ACP client gets from an agent that speaks ACP itself — Gemini CLI,
+OpenCode, Goose, Qwen Code and the like — run behind acp-adapter with
+`acp-adapter acp -- <command> <args>…` or `acp_adapter::wrap::adapter`.
+
+acp-adapter is the agent's ACP client and serves the agent to its own client
+as it serves Claude Code and Codex: the same queue, steering, permission
+handling and titles, on ACP v2 and v1. What the agent does well passes
+through as it says it; acp-adapter fills in only what the shared session
+needs and the agent's messages lack.
+
+## Running
+
+The agent is started once when acp-adapter starts, to read what it
+advertises in `initialize`, and then once for each session, from the moment
+the session opens until it ends, in the session's working directory. An
+agent that cannot start, or that answers `initialize` with another ACP
+version than v1, stops acp-adapter before it serves anything, with a message
+saying why.
+
+acp-adapter speaks ACP v1 to the agent and tells it the client's name as
+`acp-adapter`.
+
+A session's id is the id the agent gives it, so the agent's own tools find
+the same conversation.
+
+When the agent's process ends while its session is open, the turn in flight
+fails. Every prompt held behind it or sent afterwards fails too, with the
+error "the agent has ended".
+
+## What the agent advertises
+
+The client is told what the agent advertised, and nothing it did not:
+
+- `session/load`, when the agent loads sessions: the agent replays the
+  session's history, which reaches the client as the history of any agent.
+- Images and embedded context in prompts.
+- `session/list`, when the agent lists sessions: its sessions, as it lists
+  them.
+- `logout`, when the agent signs out.
+
+The agent is named by its own title or name, followed by `(acp-adapter)`.
+What is read from `initialize` decides; the agent's name never does.
+
+## What the client sees
+
+- The agent's updates as it sends them: its text and thoughts, tool calls
+  with their kinds and titles, plans, available commands, usage.
+- Every message chunk under a message id: the agent's own, or, where it
+  gives none, one acp-adapter assigns, shared by the chunks of one message.
+- The prompt as acp-adapter tells it, not as the agent repeats it during the
+  turn; a loaded session's history keeps the user's messages as the agent
+  replays them.
+- The title the agent gives the session, which replaces the title taken from
+  the first prompt.
+- A turn ending as the agent's `session/prompt` answer says.
+
+## Asking the user
+
+Each permission the agent asks for reaches the client as
+`session/request_permission` with the agent's own options, and the client's
+answer reaches the agent. "Always allow" is the agent's own. A cancelled
+turn answers every request still open as cancelled, so the agent never
+waits on one.
+
+The agent's requests to read and write the client's files and to run its
+terminals reach a v1 client that advertised them, and their answers reach
+the agent; the agent is told the client offers exactly those. A v2 client
+offers neither, and the agent is told so. A request the client did not offer
+is refused as not found.
+
+## Signing in
+
+- An agent that refuses to open a session, or to run a turn, because it is
+  not signed in is answered with its own error: `auth_required` (`-32000`)
+  for an agent that says so.
+- The agent's own sign-in methods are not offered to the client. A program
+  embedding the adapter may offer terminal login methods of its own.
+
+## Not supported
+
+- `authenticate`, and the agent's own sign-in methods.
+- Session modes, models and config options, including updates the agent
+  sends about them, which pass through untouched.
+- `session/set_title`; the agent's title still reaches the client.
+- Audio in prompts, and MCP servers over HTTP or SSE.
+- An agent that speaks only ACP v2.
+- Requests the agent makes of the client other than permissions, files and
+  terminals, such as elicitations.

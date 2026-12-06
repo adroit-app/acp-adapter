@@ -58,8 +58,14 @@ signed in.
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
 acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
+acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --experimental-acp
 acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
+
+`acp-adapter acp` gives an agent that speaks ACP itself — Gemini CLI,
+OpenCode, Goose, Qwen Code — the same queue, steering and permission
+handling as Claude Code and Codex; `--wrap` passes its ACP through
+unchanged.
 
 As a library (`cargo add acp-adapter`), the adapter is an ACP agent a
 client connects to in-process. The v2 front is behind the `v2` feature,
@@ -85,6 +91,15 @@ Codex is embedded the same way, and needs no helper program:
 use acp_adapter::codex::{self, CodexConfig};
 
 let agent = codex::adapter(CodexConfig::new());
+```
+
+An agent that speaks ACP is started once to read what it advertises, so its
+adapter is awaited:
+
+```rust
+use acp_adapter::wrap::{self, WrapConfig};
+
+let agent = wrap::adapter(WrapConfig::new("gemini", ["--experimental-acp"])).await?;
 ```
 
 Claude Code asks for permissions through an MCP server it starts itself:

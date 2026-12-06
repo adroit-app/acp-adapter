@@ -25,6 +25,9 @@ as it starts any ACP agent.
   `--device-auth` to sign in by a code entered on another device. These are
   the arguments of the login methods `acp-adapter codex` offers clients,
   and sign in even when appended after `-- <codex args>…`.
+- `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
+  itself behind the adapter, as [acp.md](acp.md) describes, such as
+  `acp-adapter acp -- gemini --experimental-acp`.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 
