@@ -2,7 +2,10 @@
 
 Status: Accepted. Its consequence that the agent's own sign-in is not
 offered is superseded by
-20261206-sign-agents-that-speak-acp-in-with-their-own-methods-on-a-connection-of-their-own.md.
+20261206-sign-agents-that-speak-acp-in-with-their-own-methods-on-a-connection-of-their-own.md,
+for the methods the agent runs itself, and by
+20261206-offer-the-terminal-sign-ins-an-agent-that-speaks-acp-advertises-as-the-adapter-s-own.md,
+for its terminal methods.
 
 ## Context
 

@@ -270,11 +270,15 @@ pub async fn call_within(
     timeout: Duration,
 ) -> Result<Value, crate::acp::Error> {
     let mut agent = Agent::new(launch.launch(cwd).map_err(not_started)?);
+    let mut initialize = translate::initialize_params(&ClientSide::default());
+    // The adapter offers the agent's terminal sign-ins as its own, and an
+    // agent advertises them only to a client that says it runs them.
+    initialize["clientCapabilities"]["auth"] = json!({ "terminal": true });
     let calling = async {
         agent
             .write(&[json!({
                 "jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": translate::initialize_params(&ClientSide::default()),
+                "params": initialize,
             })])
             .await;
         loop {

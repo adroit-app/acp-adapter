@@ -41,6 +41,11 @@ as it starts any ACP agent.
 - `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
   itself behind the adapter, as [acp.md](acp.md) describes, such as
   `acp-adapter acp -- gemini --acp`.
+- `acp-adapter acp --login=<method> -- <command> <args>…` runs the
+  agent's own terminal sign-in `<method>` in the terminal it runs in and
+  exits as the sign-in did. These are the arguments of the agent's login
+  methods `acp-adapter acp` offers clients, and sign in even when
+  appended after the agent's command.
 - `acp-adapter pi [--model <model>] [--thinking <level>]
   [--session-dir <dir>] [--pi <program>] [-- <pi args>…]` serves Pi through
   its RPC mode. `--model` and `--thinking` are the model and thinking level

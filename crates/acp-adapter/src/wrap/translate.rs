@@ -660,8 +660,9 @@ pub fn initialize_params(client: &ClientSide) -> Value {
 /// What the adapter tells clients about the agent, from the agent's
 /// `initialize` result: what it can do, as it advertised it, and the
 /// sign-in methods it runs itself. `login` are terminal methods that sign it
-/// in besides; the agent's own terminal methods are left out, as a client
-/// would run them with acp-adapter's program rather than the agent's.
+/// in besides, [`carried_logins`] among them; the agent's own terminal
+/// methods are left out as it gives them, as a client would run them with
+/// acp-adapter's program rather than the agent's.
 pub fn describe(
     result: &Value,
     login: Vec<AuthMethodTerminal>,
@@ -682,6 +683,9 @@ pub fn describe(
         .as_array()
         .into_iter()
         .flatten()
+        // A terminal method with its type under `_meta` reads as one the
+        // agent runs itself; the agent says it is to be run in a terminal.
+        .filter(|method| method["_meta"]["type"] != "terminal")
         .filter_map(|method| serde_json::from_value::<AuthMethod>(method.clone()).ok())
         .filter(|method| matches!(method, AuthMethod::Agent(_)));
     Ok(AgentInfo {
@@ -698,6 +702,63 @@ pub fn describe(
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,
     })
+}
+
+/// The argument that runs the sign-in method it names, in a program that
+/// offers an agent's sign-ins as its own: `--login=<id>`.
+pub const LOGIN_FLAG: &str = "--login";
+
+/// The terminal sign-in methods the agent advertises in its `initialize`
+/// result: in ACP's shape (`type: "terminal"`), or with the type, arguments
+/// and environment under `_meta`, as some agents give them. The agent's
+/// other methods run inside its ACP connection and are left out.
+pub fn terminal_logins(result: &Value) -> Vec<AuthMethodTerminal> {
+    let Some(methods) = result["authMethods"].as_array() else {
+        return Vec::new();
+    };
+    methods
+        .iter()
+        .filter_map(|method| {
+            let terms = if method["type"] == "terminal" {
+                method
+            } else if method["_meta"]["type"] == "terminal" {
+                &method["_meta"]
+            } else {
+                return None;
+            };
+            let mut login = AuthMethodTerminal::new(
+                method["id"].as_str()?.to_string(),
+                method["name"].as_str()?.to_string(),
+            )
+            .description(method["description"].as_str().map(str::to_string));
+            if let Ok(args) = serde_json::from_value::<Vec<String>>(terms["args"].clone()) {
+                login = login.args(args);
+            }
+            if let Ok(env) = serde_json::from_value(terms["env"].clone()) {
+                login = login.env(env);
+            }
+            Some(login)
+        })
+        .collect()
+}
+
+/// The agent's terminal sign-ins as methods of the program that runs the
+/// adapter: a client appends `prefix` and `--login=<id>` to the command it
+/// starts the program with, and the program runs the agent's own method.
+pub fn carried_logins(result: &Value, prefix: &[String]) -> Vec<AuthMethodTerminal> {
+    terminal_logins(result)
+        .into_iter()
+        .map(|login| {
+            let args = prefix
+                .iter()
+                .cloned()
+                .chain([format!("{LOGIN_FLAG}={}", login.id.0)])
+                .collect::<Vec<_>>();
+            AuthMethodTerminal::new(login.id, login.name)
+                .description(login.description)
+                .args(args)
+        })
+        .collect()
 }
 
 #[cfg(test)]

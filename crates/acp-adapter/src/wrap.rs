@@ -12,6 +12,7 @@
 pub mod process;
 pub mod translate;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,12 @@ pub struct WrapConfig {
     /// Terminal methods that sign the agent in, offered to clients that run
     /// them beside the methods the agent runs itself. None by default.
     pub login_methods: Vec<AuthMethodTerminal>,
+    /// Offers the terminal sign-in methods the agent advertises as the
+    /// program's own, after [`Self::login_methods`]: a client appends these
+    /// arguments and `--login=<id>` to the command it starts the program
+    /// with, and the program runs [`login_command`]. None by default: only
+    /// the program embedding the adapter knows how its command takes them.
+    pub login_prefix: Option<Vec<String>>,
 }
 
 impl WrapConfig {
@@ -58,6 +65,7 @@ impl WrapConfig {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
             login_methods: Vec::new(),
+            login_prefix: None,
         }
     }
 }
@@ -78,7 +86,13 @@ pub async fn adapter(config: WrapConfig) -> Result<Adapter<WrapBackend>, crate::
         program: config.program,
         args: config.args,
     };
-    adapter_with(launch, config.login_methods).await
+    let backend = WrapBackend::with_login_prefix(
+        launch,
+        config.login_methods,
+        config.login_prefix.as_deref(),
+    )
+    .await?;
+    Ok(Adapter::new(backend))
 }
 
 /// The ACP Agent for the agent `launch` reaches, such as one in-process.
@@ -89,16 +103,70 @@ pub async fn adapter_with(
     Ok(Adapter::new(WrapBackend::new(launch, login_methods).await?))
 }
 
+/// The command that signs the agent in with its terminal method `method`,
+/// to run in a terminal: the agent's program with the method's arguments
+/// and environment. The agent is started once to read its methods.
+pub async fn login_command(
+    config: &WrapConfig,
+    method: &str,
+) -> Result<LoginCommand, crate::acp::Error> {
+    let launch = process::Command {
+        program: config.program.clone(),
+        args: config.args.clone(),
+    };
+    let described = process::call(&launch, &std::env::temp_dir(), None, json!(null)).await?;
+    let login = translate::terminal_logins(&described)
+        .into_iter()
+        .find(|login| *login.id.0 == *method)
+        .ok_or_else(|| {
+            crate::acp::Error::invalid_params()
+                .data(format!("the agent offers no terminal sign-in `{method}`"))
+        })?;
+    // The arguments that make the agent speak ACP are left out: run with
+    // them, the agent serves ACP on the terminal instead of signing in.
+    Ok(LoginCommand {
+        program: config.program.clone(),
+        args: login.args,
+        env: login.env,
+    })
+}
+
+/// A command that signs an agent in, run in a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoginCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Set on top of the program's own environment.
+    pub env: HashMap<String, String>,
+}
+
 impl WrapBackend {
     /// The backend for the agent `launch` reaches, started once to learn
-    /// what it advertises. A backend of an agent's own builds on it.
+    /// what it advertises. A backend of an agent's own builds on it. The
+    /// agent's own terminal sign-ins are left out; see
+    /// [`Self::with_login_prefix`].
     pub async fn new(
         launch: impl Launch,
         login_methods: Vec<AuthMethodTerminal>,
     ) -> Result<Self, crate::acp::Error> {
+        Self::with_login_prefix(launch, login_methods, None).await
+    }
+
+    /// [`Self::new`], offering the agent's own terminal sign-ins after
+    /// `login_methods` as the program's, as [`WrapConfig::login_prefix`]
+    /// says, when `login_prefix` is given.
+    pub async fn with_login_prefix(
+        launch: impl Launch,
+        login_methods: Vec<AuthMethodTerminal>,
+        login_prefix: Option<&[String]>,
+    ) -> Result<Self, crate::acp::Error> {
         let launch: Arc<dyn Launch> = Arc::new(launch);
         let described =
             process::call(launch.as_ref(), &std::env::temp_dir(), None, json!(null)).await?;
+        let mut login_methods = login_methods;
+        if let Some(prefix) = login_prefix {
+            login_methods.extend(translate::carried_logins(&described, prefix));
+        }
         let info = translate::describe(&described, login_methods)?;
         Ok(Self {
             launch,

@@ -96,12 +96,23 @@ is refused as not found.
 - The sign-in methods the agent runs itself are offered to every client.
   `authenticate` (`auth/login` on v2) with one of them runs it on the agent,
   with the `_meta` the client sent, and is answered as the agent answered.
-  The agent's own terminal methods are not offered; a program embedding the
-  adapter may offer terminal login methods of its own.
 - A session opened after a sign-in uses it as the agent kept it. When the
   agent still refuses to open the session as not signed in, the client's
   last sign-in is run again for that session once, so what the client sent
   with it, such as an API key, reaches it. Signing out forgets the sign-in.
+- The terminal sign-in methods the agent advertises — in ACP's shape, or
+  with their type and arguments under `_meta` — are never run with
+  `authenticate`. `acp-adapter acp` and the programs built on it offer them,
+  to a client that advertises `clientCapabilities.auth.terminal`, as the
+  adapter's own, with the agent's id, name and description. The client
+  reruns the adapter's program with the method's arguments in a terminal,
+  which runs the agent's program with the arguments and environment the
+  agent gave for the method, without the arguments that make it speak ACP.
+  A program embedding the adapter offers them only when it can run them,
+  and may offer terminal login methods of its own.
+- The `auth_required` error the agent answers with reaches the client as
+  the agent gave it, sign-in methods it lists included: those are the
+  agent's, not the ones acp-adapter offers.
 
 ## Not supported
 

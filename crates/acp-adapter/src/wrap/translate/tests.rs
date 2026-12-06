@@ -685,6 +685,75 @@ fn the_agent_s_own_sign_in_methods_are_described_before_the_given_logins_and_its
 }
 
 #[test]
+fn a_terminal_sign_in_described_under_meta_is_not_run_as_the_agent_s_own() {
+    // Qwen Code 0.28's, which parses as a method the agent runs itself.
+    let qwen = json!({
+        "protocolVersion": 1,
+        "authMethods": [
+            { "id": "openai", "name": "Use OpenAI API key",
+              "_meta": { "type": "terminal", "args": ["--auth-type=openai"] } },
+        ],
+        "agentCapabilities": {},
+    });
+    let info = describe(&qwen, Vec::new()).expect("described");
+    assert!(info.auth_methods.is_empty());
+}
+
+#[test]
+fn the_terminal_sign_ins_an_agent_advertises_are_read_in_either_shape() {
+    let result = json!({
+        "protocolVersion": 1,
+        "authMethods": [
+            // Qwen Code 0.28's, with its type and arguments under `_meta`.
+            { "id": "openai", "name": "Use OpenAI API key",
+              "description": "Requires setting the `OPENAI_API_KEY` environment variable",
+              "_meta": { "type": "terminal", "args": ["--auth-type=openai"] } },
+            { "id": "setup", "name": "Set up", "type": "terminal",
+              "args": ["setup"], "env": { "MODE": "login" } },
+            { "id": "oauth-personal", "name": "Log in with Google" },
+        ],
+    });
+    let logins = terminal_logins(&result);
+    assert_eq!(
+        logins,
+        [
+            AuthMethodTerminal::new("openai", "Use OpenAI API key")
+                .description(
+                    "Requires setting the `OPENAI_API_KEY` environment variable".to_string()
+                )
+                .args(vec!["--auth-type=openai".to_string()]),
+            AuthMethodTerminal::new("setup", "Set up")
+                .args(vec!["setup".to_string()])
+                .env(HashMap::from([("MODE".to_string(), "login".to_string())])),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_s_terminal_sign_ins_are_offered_as_the_program_s_own_login() {
+    let result = json!({
+        "authMethods": [
+            { "id": "openai", "name": "Use OpenAI API key", "description": "Needs a key",
+              "_meta": { "type": "terminal", "args": ["--auth-type=openai"] } },
+            { "id": "agent-side", "name": "Inside ACP" },
+        ],
+    });
+    let offered = carried_logins(&result, &["serve".to_string()]);
+    assert_eq!(
+        offered,
+        [AuthMethodTerminal::new("openai", "Use OpenAI API key")
+            .description("Needs a key".to_string())
+            .args(vec!["serve".to_string(), "--login=openai".to_string()])]
+    );
+}
+
+#[test]
+fn an_agent_without_terminal_sign_ins_offers_none() {
+    assert!(terminal_logins(&json!({ "protocolVersion": 1 })).is_empty());
+    assert!(terminal_logins(&json!({ "authMethods": [{ "id": "x", "name": "X" }] })).is_empty());
+}
+
+#[test]
 fn an_agent_that_speaks_another_version_is_not_described() {
     assert!(describe(&json!({ "protocolVersion": 2 }), Vec::new()).is_err());
 }

@@ -108,6 +108,11 @@ enum Agent {
     /// An agent that speaks ACP itself, run behind the adapter:
     /// `acp -- <command> <args>…`.
     Acp {
+        /// Sign the agent in with its terminal method of this id, in this
+        /// terminal, and exit, instead of serving ACP. ACP clients run this
+        /// for the agent's terminal login methods the adapter offers.
+        #[arg(long, value_name = "METHOD")]
+        login: Option<String>,
         /// The agent's command and the arguments that make it speak ACP.
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
@@ -183,6 +188,15 @@ async fn main() -> ExitCode {
     }) = &cli.agent
     {
         return login(goose::auth::login_command(program)).await;
+    }
+    if let Some(Agent::Acp {
+        login: Some(method),
+        command,
+    }) = &cli.agent
+    {
+        let (program, args) = command.split_first().expect("required by clap");
+        let config = acp_adapter::WrapConfig::new(program, args.iter().cloned());
+        return agent_login(&config, method).await;
     }
     let result = match (cli.wrap, cli.agent) {
         (true, _) => {
@@ -266,12 +280,11 @@ async fn main() -> ExitCode {
                 Err(error) => Err(error.to_string()),
             }
         }
-        (false, Some(Agent::Acp { command })) => {
+        (false, Some(Agent::Acp { command, .. })) => {
             let (program, args) = command.split_first().expect("required by clap");
-            match acp_adapter::wrap::adapter(acp_adapter::WrapConfig::new(program, args.iter().cloned())).await {
-                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
-                Err(error) => Err(error.to_string()),
-            }
+            let mut config = acp_adapter::WrapConfig::new(program, args.iter().cloned());
+            config.login_prefix = Some(Vec::new());
+            serve_wrapped(config).await
         }
         (
             false,
@@ -343,10 +356,39 @@ fn ended(error: acp_adapter::acp::Error) -> Result<(), String> {
     }
 }
 
+/// Serves an agent that speaks ACP behind the adapter.
+async fn serve_wrapped(config: acp_adapter::WrapConfig) -> Result<(), String> {
+    match acp_adapter::wrap::adapter(config).await {
+        Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Runs the terminal sign-in `method` an agent that speaks ACP advertises,
+/// in this terminal, and exits as it did.
+async fn agent_login(config: &acp_adapter::WrapConfig, method: &str) -> ExitCode {
+    match acp_adapter::wrap::login_command(config, method).await {
+        Ok(command) => run_login(command.program, command.args, command.env).await,
+        Err(error) => {
+            eprintln!("acp-adapter: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Runs an agent's own login in this terminal and exits as it did.
 async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
+    run_login(program, args, std::collections::HashMap::new()).await
+}
+
+async fn run_login(
+    program: PathBuf,
+    args: Vec<String>,
+    env: std::collections::HashMap<String, String>,
+) -> ExitCode {
     match tokio::process::Command::new(&program)
         .args(&args)
+        .envs(&env)
         .status()
         .await
     {
@@ -371,7 +413,21 @@ async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
 /// it starts the adapter with; when that command ends in `-- <agent args>…`,
 /// they land after the `--`, where they would go to the agent. An agent run
 /// with `--wrap` offers its own login methods, so its arguments stay as they are.
+/// An agent that speaks ACP behind the adapter signs in with `--login=<id>`.
 fn login_first(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args.get(1).is_some_and(|agent| agent == "acp") {
+        if let Some(dash) = args.iter().position(|arg| arg == "--")
+            && args
+                .last()
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|arg| arg.starts_with("--login="))
+            && dash + 1 < args.len()
+        {
+            let login = args.pop().expect("just looked at");
+            args.insert(dash, login);
+        }
+        return args;
+    }
     if !args
         .get(1)
         .is_some_and(|agent| agent == "claude" || agent == "codex" || agent == "goose")
@@ -441,7 +497,26 @@ mod tests {
             .unwrap();
         assert!(matches!(
             cli.agent,
-            Some(Agent::Acp { command }) if command == ["gemini", "--experimental-acp"]
+            Some(Agent::Acp { command, login: None }) if command == ["gemini", "--experimental-acp"]
+        ));
+    }
+
+    #[test]
+    fn an_agent_s_own_sign_in_appended_after_its_arguments_still_signs_in() {
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let cli = Cli::try_parse_from(login_first(args(&[
+            "acp-adapter",
+            "acp",
+            "--",
+            "qwen",
+            "--acp",
+            "--login=openai",
+        ])))
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Acp { login: Some(login), command })
+                if login == "openai" && command == ["qwen", "--acp"]
         ));
     }
 
