@@ -23,7 +23,7 @@ use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Q
 use crate::adapter::convert;
 use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
-    QueueRemoveRequest, QueueRemoveResponse,
+    QueueRemoveRequest, QueueRemoveResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
@@ -976,6 +976,12 @@ impl<B: Backend> State<B> {
                 self.cx.send_notification(QueueChangedNotification {
                     session_id: id.clone(),
                     prompts,
+                })
+            }
+            Effect::UsageLimits(usage) => {
+                self.cx.send_notification(UsageLimitsChangedNotification {
+                    session_id: id.clone(),
+                    usage,
                 })
             }
             Effect::Ask { ask, question } => {

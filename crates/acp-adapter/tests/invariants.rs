@@ -86,6 +86,7 @@ impl Ledger {
                 | Effect::Configured { .. }
                 | Effect::Update { .. }
                 | Effect::QueueChanged
+                | Effect::UsageLimits(_)
                 | Effect::Inserted { .. } => {}
                 Effect::State(Activity::Idle(_)) => {
                     assert!(self.foreground, "idle without running");

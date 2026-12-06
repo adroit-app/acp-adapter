@@ -13,6 +13,8 @@
 //! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
 //!   its ACP through.
 //! - [`qwen`] puts Qwen Code behind it, through [`wrap`].
+//! - [`usage`] reads how much of an account's usage limits is used, with no
+//!   session running.
 //!
 //! ```no_run
 //! use acp_adapter::acp::{Agent, Client, ConnectTo};
@@ -43,6 +45,7 @@ pub mod opencode;
 pub mod pi;
 pub mod qwen;
 pub mod revision;
+pub mod usage;
 pub mod wrap;
 
 /// The ACP SDK this crate speaks through, so that users name the same

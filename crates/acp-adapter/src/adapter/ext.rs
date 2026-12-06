@@ -7,12 +7,15 @@
 //! - `_acp-adapter/queue/list` and `_acp-adapter/queue/remove`: the prompts
 //!   held while a turn runs, and withdrawing one.
 //! - `_acp-adapter/queue/changed`: sent whenever the held prompts change.
+//! - `_acp-adapter/usage-limits/changed`: how much of the account's usage
+//!   limits is used, as the agent reports it during a session.
 
 use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::session::Held;
+use crate::usage::AccountUsage;
 
 /// The `_meta` key of the idempotency key.
 pub const IDEMPOTENCY_KEY: &str = "idempotencyKey";
@@ -104,6 +107,18 @@ pub struct QueueRemoveResponse {
 pub struct QueueChangedNotification {
     pub session_id: SessionId,
     pub prompts: Vec<HeldPrompt>,
+}
+
+/// How much of the account's usage limits is used, as the agent of a
+/// session reported it. Each tells every limit the agent reported, so it
+/// replaces the one before.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_acp-adapter/usage-limits/changed")]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitsChangedNotification {
+    pub session_id: SessionId,
+    #[serde(flatten)]
+    pub usage: AccountUsage,
 }
 
 #[cfg(test)]

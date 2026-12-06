@@ -16,6 +16,7 @@ use agent_client_protocol::v1::schema::{
 use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChangeId, PromptId, Question,
 };
+use crate::usage::AccountUsage;
 
 /// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
 const KEY_LIMIT: usize = 255;
@@ -133,6 +134,8 @@ pub enum Effect {
         request: RequestId,
         result: Result<Vec<SessionConfigOption>, String>,
     },
+    /// Tell the client how much of the account's usage limits is used.
+    UsageLimits(AccountUsage),
 }
 
 /// A prompt held until the turn in flight ends.
@@ -623,6 +626,7 @@ impl Session {
                 request: RequestId(change.0),
                 result: Err(error),
             }),
+            AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::Exited => {
                 // The questions went with the process.
                 self.withdraw_asks(&mut effects);

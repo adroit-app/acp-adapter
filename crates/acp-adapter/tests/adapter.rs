@@ -14,11 +14,14 @@ use acp_adapter::acp::v1::schema::{
     SetSessionConfigOptionRequest, StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
 use acp_adapter::acp::{BoxFuture, Client};
-use acp_adapter::adapter::ext::{QueueListRequest, QueueRemoveRequest};
+use acp_adapter::adapter::ext::{
+    QueueListRequest, QueueRemoveRequest, UsageLimitsChangedNotification,
+};
 use acp_adapter::adapter::{
     Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Answer, AskId, Backend, Open, Opened,
     Question,
 };
+use acp_adapter::usage::{AccountUsage, Severity, UsageLimit, Window};
 use tokio::sync::mpsc;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -167,6 +170,9 @@ impl Backend for Scripted {
                                 format!("echo: {text}").into(),
                             )),
                         });
+                        if text == "usage" {
+                            let _ = events.send(AgentEvent::UsageLimits(five_hours_used(42.0)));
+                        }
                         if text == "signed out" {
                             let _ = events.send(AgentEvent::SignInRequired {
                                 error: "Not logged in".into(),
@@ -280,6 +286,23 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
         },
         finish,
     )
+}
+
+/// The usage limits the scripted agent reports: one five-hour window,
+/// `percent` used.
+fn five_hours_used(percent: f64) -> AccountUsage {
+    AccountUsage {
+        agent: "scripted".into(),
+        account: Some("/home/me/.scripted".into()),
+        limits: vec![UsageLimit {
+            label: "5h".into(),
+            window: Window::Rolling { minutes: 300 },
+            percent,
+            amount: None,
+            resets_at: Some(1_796_000_000_000),
+            severity: Severity::Normal,
+        }],
+    }
 }
 
 fn texts(updates: &[SessionNotification]) -> Vec<String> {
@@ -484,6 +507,61 @@ async fn a_permission_open_when_the_turn_is_cancelled_is_withdrawn_from_the_clie
         .await
         .expect("timed out")
         .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn the_usage_limits_the_agent_reports_reach_the_client_beside_the_conversation() {
+    let (backend, _) = scripted(false);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    let limits = Arc::new(Mutex::new(Vec::new()));
+    let limits_seen = limits.clone();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                seen.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: UsageLimitsChangedNotification, _cx| {
+                limits_seen.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session.session_id.clone(),
+                    vec!["usage".into()],
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(
+                *limits.lock().unwrap(),
+                [UsageLimitsChangedNotification {
+                    session_id: session.session_id,
+                    usage: five_hours_used(42.0),
+                }]
+            );
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert_eq!(texts(&updates.lock().unwrap()), ["echo: usage"]);
 }
 
 #[tokio::test]

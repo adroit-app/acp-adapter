@@ -13,6 +13,7 @@ use.
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
+| `_acp-adapter/usage-limits/changed` | served | served |
 
 These are a format acp-adapter defines for others, so they are described in
 full.
@@ -108,3 +109,66 @@ them, so a replayed session shows the same durations as the live one.
 ```
 
 The final update repeats `startedAt`, as v2 replaces `_meta` keys whole.
+
+## Usage limits
+
+How much of an account's usage limits is used: the plan's allowance over a
+window and when the window starts again, not what a session cost. The shape
+is the same whatever the agent, and the library's
+[usage limits](usage-limits.md) read gives it too.
+
+```json
+{
+  "agent": "claude",
+  "account": "/home/me/.claude",
+  "limits": [
+    {
+      "label": "5h",
+      "window": { "type": "rolling", "minutes": 300 },
+      "percent": 42.5,
+      "resetsAt": 1796500000000,
+      "severity": "normal"
+    },
+    {
+      "label": "Daily requests",
+      "window": { "type": "calendar", "period": "day" },
+      "percent": 12,
+      "amount": { "used": 120, "limit": 1000, "unit": "requests" },
+      "severity": "normal"
+    }
+  ]
+}
+```
+
+- `agent`: the agent, by the name acp-adapter runs it under (`claude`,
+  `codex`, …).
+- `account`: which of the agent's logins on this machine the limits are of:
+  the directory the agent keeps it in. Absent when it is not known.
+- `limits`: in the order the agent gives them. Empty for an account the agent
+  puts no limits on, such as one signed in with an API key.
+- `label`: what to call the limit, for display.
+- `window`: what the limit counts usage over: `rolling` with its length in
+  `minutes`, `calendar` with a `period` of `day`, `week` or `month`, or
+  `unknown`.
+- `percent`: how much of the limit is used, from 0 to 100; above 100 once it
+  is passed.
+- `amount`: the amount used and allowed, with what is counted, for a limit
+  counted in a unit. Absent for a limit the agent gives only as a share.
+- `resetsAt`: when the window starts again, in milliseconds since the epoch.
+  Absent when the agent does not say.
+- `severity`: `normal`, `warning` or `critical`: the agent's own reading
+  where it gives one, otherwise graded from `percent`.
+
+## `_acp-adapter/usage-limits/changed`
+
+A notification a session sends whenever its agent reports the account's
+usage limits, with every limit the agent reported, which replaces what the
+session told before. Which agents report them, and when, is in each agent's
+spec; a session whose agent reports none sends none.
+
+```json
+{
+  "method": "_acp-adapter/usage-limits/changed",
+  "params": { "sessionId": "…", "agent": "claude", "account": "/home/me/.claude", "limits": [] }
+}
+```

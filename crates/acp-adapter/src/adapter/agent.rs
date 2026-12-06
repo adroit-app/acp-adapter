@@ -9,6 +9,8 @@ use agent_client_protocol::v1::schema::{
     SessionId, SessionUpdate, StopReason, ToolCallUpdate,
 };
 
+use crate::usage::AccountUsage;
+
 /// The id of one prompt, unique in its session. Agents that record the ids
 /// of user messages are given this one, so a reloaded history names the
 /// same prompts.
@@ -96,6 +98,10 @@ pub enum AgentEvent {
     },
     /// The agent did not make a change the client asked for.
     ConfigRefused { change: ChangeId, error: String },
+    /// How much of the account's usage limits is used, as the agent
+    /// reported it: every limit it reported, replacing what it reported
+    /// before.
+    UsageLimits(AccountUsage),
 }
 
 /// A question the agent waits on.

@@ -31,7 +31,7 @@ use crate::adapter::agent::{
 use crate::adapter::client::{ClientCall, ClientSide};
 use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
-    QueueRemoveRequest, QueueRemoveResponse,
+    QueueRemoveRequest, QueueRemoveResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::session::{ClientView, Effect, Outcome, Protocol, RequestId, Session, Submit};
 
@@ -1068,6 +1068,12 @@ impl<B: Backend> State<B> {
                 self.cx.send_notification(QueueChangedNotification {
                     session_id: id.clone(),
                     prompts,
+                })
+            }
+            Effect::UsageLimits(usage) => {
+                self.cx.send_notification(UsageLimitsChangedNotification {
+                    session_id: id.clone(),
+                    usage,
                 })
             }
             Effect::Ask { ask, question } => {

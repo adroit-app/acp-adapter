@@ -39,6 +39,7 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::ConfigRefused { change, error } => {
             json!({ "configRefused": error, "change": change.0 })
         }
+        AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }
 
