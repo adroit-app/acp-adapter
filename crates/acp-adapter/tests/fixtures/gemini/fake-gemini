@@ -1,0 +1,13 @@
+#!/usr/bin/env perl
+# Stands in for `gemini` in tests that run `acp-adapter gemini`: it speaks
+# ACP only when started in Gemini CLI's ACP mode, as the scripted agent next
+# door in ../wrap.
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+
+if (!@ARGV || $ARGV[0] ne '--acp') {
+    print STDERR "fake-gemini: not started with --acp: @ARGV\n";
+    exit 2;
+}
+exec dirname(__FILE__) . '/../wrap/fake-acp-agent';

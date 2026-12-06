@@ -62,9 +62,10 @@ provider set up. `acp-adapter opencode` needs
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
 acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
+acp-adapter gemini [--gemini <program>] [-- <gemini args>…]
 acp-adapter goose [-- <goose args>…]
 acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]
-acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --experimental-acp
+acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --acp
 acp-adapter pi [--model <model>] [--thinking <level>] [--session-dir <dir>] [-- <pi args>…]
 acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
@@ -108,7 +109,15 @@ adapter is awaited:
 ```rust
 use acp_adapter::wrap::{self, WrapConfig};
 
-let agent = wrap::adapter(WrapConfig::new("gemini", ["--experimental-acp"])).await?;
+let agent = wrap::adapter(WrapConfig::new("gemini", ["--acp"])).await?;
+```
+
+Gemini CLI has an entry of its own, which runs it in its ACP mode:
+
+```rust
+use acp_adapter::gemini::{self, GeminiConfig};
+
+let agent = gemini::adapter(GeminiConfig::new()).await?;
 ```
 
 Claude Code asks for permissions through an MCP server it starts itself:

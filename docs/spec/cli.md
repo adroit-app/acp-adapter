@@ -25,6 +25,9 @@ as it starts any ACP agent.
   `--device-auth` to sign in by a code entered on another device. These are
   the arguments of the login methods `acp-adapter codex` offers clients,
   and sign in even when appended after `-- <codex args>…`.
+- `acp-adapter gemini [--gemini <program>] [-- <gemini args>…]` serves
+  Gemini CLI, run in its ACP mode, as [gemini.md](gemini.md) describes.
+  Arguments after `--` go to Gemini CLI, such as `--model <model>`.
 - `acp-adapter goose [--goose <program>] [-- <goose args>…]` serves Goose
   through `goose acp`, as [goose.md](goose.md) describes. Arguments after
   `--` go to Goose after `acp`.
@@ -37,7 +40,7 @@ as it starts any ACP agent.
   describes. Arguments after `--` go to `opencode acp`.
 - `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
   itself behind the adapter, as [acp.md](acp.md) describes, such as
-  `acp-adapter acp -- gemini --experimental-acp`.
+  `acp-adapter acp -- gemini --acp`.
 - `acp-adapter pi [--model <model>] [--thinking <level>]
   [--session-dir <dir>] [--pi <program>] [-- <pi args>…]` serves Pi through
   its RPC mode. `--model` and `--thinking` are the model and thinking level

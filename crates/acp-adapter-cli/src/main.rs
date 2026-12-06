@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
 use acp_adapter::codex::{self, CodexConfig};
+use acp_adapter::gemini::{self, GeminiConfig};
 use acp_adapter::goose::{self, GooseConfig};
 use acp_adapter::opencode::OpenCodeConfig;
 use acp_adapter::pi::{self, PiConfig};
@@ -82,6 +83,15 @@ enum Agent {
         #[arg(long, requires = "login")]
         device_auth: bool,
         /// More arguments for Codex, before `app-server`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Gemini CLI, run in its ACP mode.
+    Gemini {
+        /// The `gemini` program.
+        #[arg(long, default_value = "gemini")]
+        gemini: PathBuf,
+        /// More arguments for Gemini CLI, after `--acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
     },
@@ -234,6 +244,21 @@ async fn main() -> ExitCode {
                 .await
                 .map_or_else(ended, Ok)
         }
+        (
+            false,
+            Some(Agent::Gemini {
+                gemini: program,
+                args,
+            }),
+        ) => {
+            let mut config = GeminiConfig::new();
+            config.program = program;
+            config.args = args;
+            match gemini::adapter(config).await {
+                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         (false, Some(Agent::OpenCode { opencode: program, args })) => {
             let config = OpenCodeConfig { program, args };
             match acp_adapter::opencode::adapter(config).await {
@@ -287,7 +312,7 @@ async fn main() -> ExitCode {
                 .map_or_else(ended, Ok)
         }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter gemini`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -479,6 +504,30 @@ mod tests {
             bare.agent,
             Some(Agent::OpenCode { opencode, args })
                 if opencode == std::path::Path::new("opencode") && args.is_empty()
+        ));
+    }
+
+    #[test]
+    fn gemini_takes_its_program_and_its_own_arguments_after_a_double_dash() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "gemini",
+            "--gemini",
+            "/opt/gemini",
+            "--",
+            "--model",
+            "gemini-2.5-pro",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Gemini { gemini, args })
+                if gemini == std::path::Path::new("/opt/gemini") && args == ["--model", "gemini-2.5-pro"]
+        ));
+        let cli = Cli::try_parse_from(["acp-adapter", "gemini"]).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Gemini { gemini, args }) if gemini == std::path::Path::new("gemini") && args.is_empty()
         ));
     }
 

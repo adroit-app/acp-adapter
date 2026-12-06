@@ -123,6 +123,19 @@ async fn acp_adapter_acp_serves_an_agent_that_speaks_acp_behind_the_adapter() {
     assert_eq!(name.as_deref(), Some("acp-adapter"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_adapter_gemini_runs_gemini_in_its_acp_mode_behind_the_adapter() {
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
+            "gemini".to_string(),
+            "--gemini".to_string(),
+            library_fixture("gemini/fake-gemini").display().to_string(),
+        ]),
+    );
+    let name = initialize_and_prompt(agent, std::env::temp_dir()).await;
+    assert_eq!(name.as_deref(), Some("acp-adapter"));
+}
+
 #[test]
 fn acp_adapter_acp_fails_with_a_message_when_the_agent_cannot_start() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
