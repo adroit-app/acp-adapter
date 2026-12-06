@@ -106,6 +106,11 @@ just archive    # the release archive of the program for this host, into dist/
 just workflows  # lint and audit the workflow files, as CI does
 ```
 
+`nix develop .#agents` adds the agents acp-adapter runs (Claude Code, Codex,
+Gemini CLI, OpenCode, Goose, Qwen Code and Pi), at the versions nixpkgs
+carries, to record a replay fixture or try a backend by hand. Each still
+needs your own sign-in; CI never runs them.
+
 ### Releasing
 
 Write the notes and publish a GitHub release with a new tag `vX.Y.Z` on

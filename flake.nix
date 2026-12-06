@@ -90,18 +90,37 @@
         let
           pkgs = pkgsFor system;
           rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          # Say why each package beyond these is here.
+          packages = [
+            rust
+            pkgs.just
+            # `just workflows`: the workflow files' lint and audit.
+            pkgs.actionlint
+            pkgs.zizmor
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
+          # Claude Code is unfree; nothing else in the shells is.
+          agentPkgs = import nixpkgs {
+            inherit system;
+            config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "claude-code";
+          };
         in
         {
-          default = pkgs.mkShell {
-            # Say why each package beyond these is here.
-            packages = [
-              rust
-              pkgs.just
-              # `just workflows`: the workflow files' lint and audit.
-              pkgs.actionlint
-              pkgs.zizmor
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
+          default = pkgs.mkShell { inherit packages; };
+          # The agents acp-adapter runs, at the versions nixpkgs carries, to
+          # record a replay fixture or try a backend by hand. Kept out of the
+          # default shell: CI replays recordings and never runs an agent, and
+          # these are large. Each agent still needs the user's own sign-in.
+          agents = pkgs.mkShell {
+            packages = packages ++ [
+              agentPkgs.claude-code
+              agentPkgs.codex
+              agentPkgs.gemini-cli
+              agentPkgs.opencode
+              agentPkgs.goose-cli
+              agentPkgs.qwen-code
+              agentPkgs.pi-coding-agent
+            ];
           };
         }
       );
