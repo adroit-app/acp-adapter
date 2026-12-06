@@ -102,10 +102,12 @@ impl CodexBackend {
 }
 
 impl CodexBackend {
-    /// The Codex thread a session opens: the one it loads, or for a new
-    /// session the thread the adapter was told to resume.
+    /// The Codex thread a session opens: the one it loads or forks, or for a
+    /// new session the thread the adapter was told to resume.
     fn thread(&self, open: &Open) -> Option<String> {
-        if open.load {
+        if let Some(original) = &open.fork {
+            Some(original.0.to_string())
+        } else if open.load {
             Some(open.session_id.0.to_string())
         } else {
             let mut resuming = self.resuming.lock().ok()?;
@@ -176,7 +178,7 @@ impl Backend for CodexBackend {
             logout: true,
             list_sessions: true,
             set_title: true,
-            fork_session: false,
+            fork_session: true,
         }
     }
 
@@ -248,7 +250,8 @@ impl Backend for CodexBackend {
                 cwd: open.cwd,
                 model: config.model,
                 thread,
-                replay: open.load,
+                fork: open.fork.is_some(),
+                replay: open.load || open.fork.is_some(),
                 mcp_servers: open.mcp_servers,
                 check_sign_in: config.check_sign_in,
             };

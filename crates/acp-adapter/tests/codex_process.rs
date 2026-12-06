@@ -384,3 +384,69 @@ async fn a_title_the_client_sets_becomes_the_codex_thread_s_name() {
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(log.lines().any(|line| line == "thread/name/set"), "{log}");
 }
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forked_thread_replays_its_history_and_runs_turns_on_codex_s_copy() {
+    use acp_adapter::acp::v1::schema::ForkSessionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                let text = match notification.update {
+                    SessionUpdate::UserMessageChunk(chunk)
+                    | SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                        ContentBlock::Text(text) => text.text,
+                        _ => return Ok(()),
+                    },
+                    _ => return Ok(()),
+                };
+                seen.lock()
+                    .unwrap()
+                    .push((notification.session_id.0.to_string(), text));
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config(&log)), async move |cx| {
+            let init = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            assert!(init.agent_capabilities.session_capabilities.fork.is_some());
+            let fork = cx
+                .send_request(ForkSessionRequest::new("thr-listed", cwd))
+                .block_task()
+                .await?;
+            assert_eq!(fork.session_id.0.as_ref(), "thr-fork-1");
+            cx.send_request(PromptRequest::new(fork.session_id, vec!["more".into()]))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let fork = "thr-fork-1".to_string();
+    assert_eq!(
+        *told.lock().unwrap(),
+        [
+            (fork.clone(), "earlier".to_string()),
+            (fork.clone(), "echo: earlier".to_string()),
+            (fork.clone(), "echo: more".to_string()),
+        ]
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line == "forked thr-listed into thr-fork-1"),
+        "{log}"
+    );
+    assert!(!log.lines().any(|line| line == "thread/resume"), "{log}");
+}

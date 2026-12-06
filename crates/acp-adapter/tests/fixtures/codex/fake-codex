@@ -4,7 +4,8 @@
 # `app-server` speaks the app-server protocol on stdio: it answers each turn
 # with "echo: <text>", followed by "[localImage <path>]" for each local image
 # it was given; a prompt "wait" runs until interrupted, and a prompt
-# "ask" asks to run a command and echoes the decision. `--log FILE` before
+# "ask" asks to run a command and echoes the decision; `thread/fork` names
+# the copy `thr-fork-<n>`, whose items are the thread's. `--log FILE` before
 # `app-server` appends the arguments and every method received to FILE.
 use strict;
 use warnings;
@@ -71,6 +72,12 @@ while (my $line = <STDIN>) {
     } elsif ($method eq 'thread/start' || $method eq 'thread/resume') {
         $threads++;
         $thread = $params->{threadId} // "thr-fake-$threads";
+        send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
+            model => 'gpt-5.5', approvalPolicy => 'on-request' } });
+    } elsif ($method eq 'thread/fork') {
+        $threads++;
+        $thread = "thr-fork-$threads";
+        note("forked $params->{threadId} into $thread");
         send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
             model => 'gpt-5.5', approvalPolicy => 'on-request' } });
     } elsif ($method eq 'turn/start') {

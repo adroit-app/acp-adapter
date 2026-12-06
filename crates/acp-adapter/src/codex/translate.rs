@@ -3,7 +3,7 @@
 //!
 //! The app server speaks JSON-RPC over stdio, one message a line, without
 //! the `jsonrpc` member. A session is one thread: the translation
-//! initializes the server, starts or resumes the thread, and then runs each
+//! initializes the server, starts, resumes or forks the thread, and then runs each
 //! prompt as a turn (`turn/start`). The prompt is taken once the server
 //! answers `turn/start`, or says the turn started, whichever comes first;
 //! `turn/completed` ends it.
@@ -47,6 +47,9 @@ pub struct Start {
     pub model: Option<String>,
     /// The thread the session goes on with; a new thread starts without one.
     pub thread: Option<String>,
+    /// Whether the session runs on a copy of `thread` (`thread/fork`)
+    /// rather than on the thread itself, which is then left as it is.
+    pub fork: bool,
     /// Whether the thread's history is read back, for the session to replay.
     pub replay: bool,
     /// MCP servers the client gave the session, added to Codex's own.
@@ -471,7 +474,12 @@ impl Codex {
                 params["threadId"] = json!(thread);
                 // The history is read in pages, with the times of its items.
                 params["excludeTurns"] = json!(true);
-                self.request(Call::Thread, "thread/resume", params)
+                let method = if self.start.fork {
+                    "thread/fork"
+                } else {
+                    "thread/resume"
+                };
+                self.request(Call::Thread, method, params)
             }
             None => self.request(Call::Thread, "thread/start", params),
         }

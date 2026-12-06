@@ -71,6 +71,49 @@ fn a_session_that_goes_on_with_a_thread_resumes_it() {
 }
 
 #[test]
+fn a_forked_session_runs_on_a_copy_of_the_thread_and_replays_the_copy() {
+    let mut codex = Codex::new(Start {
+        thread: Some("thr-1".into()),
+        fork: true,
+        replay: true,
+        ..start()
+    });
+    codex.begin();
+    let step = codex.message(&json!({ "id": 1, "result": {} }));
+    assert_eq!(step.send[1]["method"], "thread/fork");
+    assert_eq!(step.send[1]["params"]["threadId"], "thr-1");
+    assert_eq!(step.send[1]["params"]["cwd"], "/work");
+    let step = codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-2" } } }));
+    assert_eq!(step.send[0]["method"], "thread/items/list");
+    assert_eq!(step.send[0]["params"]["threadId"], "thr-2");
+    let step = codex.message(&json!({ "id": 3, "result": { "data": [], "nextCursor": null } }));
+    assert!(
+        matches!(&step.opened, Some(Ok(thread)) if thread.id == "thr-2"),
+        "{:?}",
+        step.opened
+    );
+    assert_eq!(codex.session(), &SessionId::new("thr-2"));
+}
+
+#[test]
+fn forking_a_thread_codex_does_not_have_is_refused_as_missing() {
+    let mut codex = Codex::new(Start {
+        thread: Some("gone".into()),
+        fork: true,
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    let step = codex
+        .message(&json!({ "id": 2, "error": { "code": -32600, "message": "no rollout found" } }));
+    assert!(
+        matches!(&step.opened, Some(Err(Refused::NoThread(_)))),
+        "{:?}",
+        step.opened
+    );
+}
+
+#[test]
 fn a_thread_codex_does_not_have_is_refused_as_missing() {
     let mut codex = Codex::new(Start {
         thread: Some("gone".into()),

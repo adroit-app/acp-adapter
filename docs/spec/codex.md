@@ -14,7 +14,10 @@ opens, with a message saying which release is needed.
 A session's id is its Codex thread's id, so `codex resume <id>` opens the
 same conversation, and `session/load` or `session/resume` with the id of a
 thread Codex has — started by acp-adapter or not — replays it with the
-times Codex recorded and continues it. `session/list` lists Codex's
+times Codex recorded and continues it. `session/fork` of such a thread,
+even one still open elsewhere, has Codex copy it into a new thread, whose
+id is the new session's, then replays the copy and continues it; the thread
+forked is left as it is. `session/list` lists Codex's
 threads, most recently updated first, titled by their name or their first
 message.
 
