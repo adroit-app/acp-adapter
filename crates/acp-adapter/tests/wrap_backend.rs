@@ -49,6 +49,9 @@ impl Launch for InProcess {
 ///
 /// - `read`: reads `/work/a.rs` through the client and says what it read;
 /// - `ask`: asks permission to run `ls` and says the option picked;
+/// - `settle`: asks the same, and cancels its request itself when its model
+///   is next set, as an agent does with a question settled elsewhere; then
+///   says how the request was answered;
 /// - `wait`: runs until cancelled;
 /// - `exit`: ends the agent without answering;
 /// - `blocks`: says the type of each block of the prompt, an image's with its
@@ -63,6 +66,8 @@ async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut lines = BufReader::new(reader).lines();
     let mut turn: Option<Value> = None;
+    // A `settle` permission request still open.
+    let mut settling = false;
     let mut out = Vec::<Value>::new();
     let say = |text: &str| {
         json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "fake-1",
@@ -93,6 +98,13 @@ async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
             Some("session/fork") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "sessionId": "fake-1", "configOptions": [model("small")],
             } })),
+            Some("session/set_config_option") if settling => {
+                settling = false;
+                out.push(json!({ "jsonrpc": "2.0", "method": "$/cancel_request",
+                    "params": { "requestId": "settle" } }));
+                out.push(json!({ "jsonrpc": "2.0", "id": id,
+                    "result": { "configOptions": [model("small")] } }));
+            }
             Some("session/set_config_option") => match params["value"].as_str() {
                 Some(value @ ("small" | "large")) => out.push(json!({ "jsonrpc": "2.0", "id": id,
                     "result": { "configOptions": [model(value)] } })),
@@ -137,6 +149,15 @@ async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
                                 { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
                             ],
                         } })),
+                    "settle" => {
+                        settling = true;
+                        out.push(json!({ "jsonrpc": "2.0", "id": "settle", "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "fake-1",
+                                "toolCall": { "toolCallId": "t1", "title": "Run ls", "kind": "execute" },
+                                "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }],
+                            } }));
+                    }
                     "wait" => {}
                     "exit" => return,
                     "blocks" => {
@@ -192,6 +213,15 @@ async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
                     .as_str()
                     .unwrap_or("cancelled");
                 out.push(say(&format!("answered: {picked}")));
+                if let Some(id) = turn.take() {
+                    out.push(end(&id, "end_turn"));
+                }
+            }
+            None if id == "settle" => {
+                let outcome = message["result"]["outcome"]["outcome"]
+                    .as_str()
+                    .unwrap_or("?");
+                out.push(say(&format!("settled: {outcome}")));
                 if let Some(id) = turn.take() {
                     out.push(end(&id, "end_turn"));
                 }
@@ -419,6 +449,71 @@ async fn the_agent_s_permission_request_reaches_the_client_and_its_answer_the_ag
         }))
     .await;
     assert_eq!(texts(&seen), ["answered: allow"]);
+}
+
+#[tokio::test]
+async fn a_permission_request_the_agent_cancels_is_withdrawn_from_the_client() {
+    use acp_adapter::acp::v1::schema::SetSessionConfigOptionRequest;
+    let agent = adapter().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    // The id of the permission request as it arrived, then as it was
+    // withdrawn.
+    let (asked, mut arrived) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (withdrawn, mut cancelled) = tokio::sync::mpsc::unbounded_channel::<String>();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _cx| {
+                let id = responder.id().to_string();
+                let cancellation = responder.cancellation();
+                let withdrawn = withdrawn.clone();
+                let seen = id.clone();
+                tokio::spawn(async move {
+                    cancellation.cancelled().await;
+                    let _ = withdrawn.send(seen);
+                    let _ = responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                });
+                let _ = asked.send(id);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(agent, async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            let turn = cx.send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["settle".into()],
+            ));
+            let id = arrived.recv().await.expect("the permission was asked");
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                session.session_id,
+                "model",
+                "small",
+            ))
+            .block_task()
+            .await?;
+            assert_eq!(turn.block_task().await?.stop_reason, StopReason::EndTurn);
+            assert_eq!(cancelled.recv().await, Some(id));
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["settled: cancelled"]);
 }
 
 #[tokio::test]

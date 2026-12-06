@@ -192,6 +192,9 @@ impl Translation {
         match (message["method"].as_str(), message.get("id")) {
             (Some(method), Some(id)) => self.agent_request(method, id.clone(), message, &mut step),
             (Some("session/update"), None) => self.notified(&message["params"], &mut step),
+            (Some("$/cancel_request"), None) => {
+                self.cancelled(&message["params"]["requestId"], &mut step);
+            }
             (Some(_), None) => {}
             (None, Some(id)) => self.response(id, message, &mut step),
             (None, None) => {}
@@ -378,6 +381,18 @@ impl Translation {
                 &crate::acp::Error::method_not_found().data(method.to_string()),
             ));
         }
+    }
+
+    /// The agent cancelled its request `id`. A permission it asked is
+    /// withdrawn, and answered as ACP answers a cancelled one.
+    fn cancelled(&mut self, id: &Value, step: &mut Step) {
+        let ask = AskId(id.to_string());
+        let Some(id) = self.asks.remove(&ask) else {
+            return;
+        };
+        step.events.push(AgentEvent::Withdrawn { ask });
+        step.send
+            .push(result(id, json!({ "outcome": { "outcome": "cancelled" } })));
     }
 
     fn notified(&mut self, params: &Value, step: &mut Step) {

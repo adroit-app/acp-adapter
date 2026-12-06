@@ -585,6 +585,46 @@ fn a_permission_withdrawn_is_answered_cancelled() {
 }
 
 #[test]
+fn a_permission_the_agent_cancels_is_withdrawn_and_answered_cancelled() {
+    let mut translation = prompted();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": { "toolCallId": "t1" }, "options": [] } }),
+    );
+    let [AgentEvent::Asked { ask, .. }] = &step.events[..] else {
+        panic!("asked");
+    };
+    let ask = ask.clone();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 9 } }),
+    );
+    assert_eq!(step.events, [AgentEvent::Withdrawn { ask: ask.clone() }]);
+    assert_eq!(
+        step.send,
+        [json!({ "jsonrpc": "2.0", "id": 9,
+            "result": { "outcome": { "outcome": "cancelled" } } })]
+    );
+    let late = translation.command(AgentCommand::Answer {
+        ask,
+        answer: Answer::Cancelled,
+    });
+    assert!(
+        late.send.is_empty(),
+        "the agent's request was answered once"
+    );
+}
+
+#[test]
+fn a_cancel_for_a_request_nobody_waits_on_is_dropped() {
+    let mut translation = prompted();
+    let step = translation.message(
+        &json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 9 } }),
+    );
+    assert!(step.events.is_empty());
+    assert!(step.send.is_empty());
+}
+
+#[test]
 fn a_file_request_the_client_offered_is_forwarded_and_its_answer_returned() {
     let mut translation = prompted();
     let params = json!({ "sessionId": "s1", "path": "/work/a.rs" });
