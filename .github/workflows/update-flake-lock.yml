@@ -4,9 +4,10 @@ name: "Update flake.lock"
 # rust-overlay, crane, nix-github-release) are refreshed by this scheduled job
 # instead. It opens a pull request with the new flake.lock.
 #
-# The PR is created with the FLAKE_LOCK_TOKEN secret, a fine-grained personal
-# access token with read and write access to Contents and Pull requests on this
-# repository. The workflow's own GITHUB_TOKEN is not used because GitHub does
+# The PR is created with UPDATE_PR_TOKEN, an organization secret shared by
+# every adroit-app workflow that opens an update pull request: a fine-grained
+# personal access token with read and write access to Contents and Pull
+# requests on the repositories that use it. The workflow's own GITHUB_TOKEN is not used because GitHub does
 # not start workflows for events caused by it (a guard against recursive runs),
 # so CI would never run on the PR. Without the secret the job falls back to
 # GITHUB_TOKEN: the PR still opens, but CI needs a close and reopen.
@@ -29,7 +30,7 @@ jobs:
       - uses: nixbuild/nix-quick-install-action@v36
       - uses: DeterminateSystems/update-flake-lock@v29
         with:
-          token: ${{ secrets.FLAKE_LOCK_TOKEN || github.token }}
+          token: ${{ secrets.UPDATE_PR_TOKEN || github.token }}
           pr-title: "nix: update flake.lock"
           commit-msg: "nix: update flake.lock"
           pr-labels: dependencies
