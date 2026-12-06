@@ -80,6 +80,7 @@ Scoped Commits:
 | `adapter` | `crates/acp-adapter/src/adapter/`, the shared ACP Agent side |
 | `claude` | `crates/acp-adapter/src/claude/`, Claude Code |
 | `codex` | `crates/acp-adapter/src/codex/`, Codex |
+| `goose` | `crates/acp-adapter/src/goose/`, Goose |
 | `wrap` | `crates/acp-adapter/src/wrap/`, agents that already speak ACP |
 | `lib` | the rest of `crates/acp-adapter/` |
 | `cli` | `crates/acp-adapter-cli/` |

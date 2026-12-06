@@ -25,6 +25,13 @@ as it starts any ACP agent.
   `--device-auth` to sign in by a code entered on another device. These are
   the arguments of the login methods `acp-adapter codex` offers clients,
   and sign in even when appended after `-- <codex args>…`.
+- `acp-adapter goose [--goose <program>] [-- <goose args>…]` serves Goose
+  through `goose acp`, as [goose.md](goose.md) describes. Arguments after
+  `--` go to Goose after `acp`.
+- `acp-adapter goose --login` sets Goose up (`goose configure`) in the
+  terminal it runs in and exits as the configuration did. These are the
+  arguments of the login method `acp-adapter goose` offers clients, and
+  set Goose up even when appended after `-- <goose args>…`.
 - `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
   itself behind the adapter, as [acp.md](acp.md) describes, such as
   `acp-adapter acp -- gemini --experimental-acp`.

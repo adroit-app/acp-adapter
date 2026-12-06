@@ -58,6 +58,7 @@ signed in.
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
 acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
+acp-adapter goose [-- <goose args>…]
 acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --experimental-acp
 acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
