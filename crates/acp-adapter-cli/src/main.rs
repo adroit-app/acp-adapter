@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
 use acp_adapter::codex::{self, CodexConfig};
+use acp_adapter::goose::{self, GooseConfig};
 use clap::{Parser, Subcommand};
 
 /// The hidden subcommand Claude Code starts as its permission prompt tool.
@@ -89,6 +90,20 @@ enum Agent {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// Goose, through its own ACP (`goose acp`).
+    Goose {
+        /// The `goose` program.
+        #[arg(long, default_value = "goose")]
+        goose: PathBuf,
+        /// Set Goose up (`goose configure`) in this terminal and exit,
+        /// instead of serving ACP. ACP clients run this for the adapter's
+        /// terminal login method.
+        #[arg(long)]
+        login: bool,
+        /// More arguments for Goose, after `acp`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Serves Claude Code's permission prompt tool, relaying to the adapter
     /// at the address given. Claude Code starts this itself.
     #[command(name = PERMISSION_TOOL, hide = true)]
@@ -119,6 +134,14 @@ async fn main() -> ExitCode {
     }) = &cli.agent
     {
         return login(codex::auth::login_command(program, *device_auth)).await;
+    }
+    if let Some(Agent::Goose {
+        login: true,
+        goose: program,
+        ..
+    }) = &cli.agent
+    {
+        return login(goose::auth::login_command(program)).await;
     }
     let result = match (cli.wrap, cli.agent) {
         (true, _) => {
@@ -187,6 +210,23 @@ async fn main() -> ExitCode {
                 Err(error) => Err(error.to_string()),
             }
         }
+        (
+            false,
+            Some(Agent::Goose {
+                goose: program,
+                args,
+                ..
+            }),
+        ) => {
+            let mut config = GooseConfig::new();
+            config.program = program;
+            config.args = args;
+            config.login_methods = goose::auth::login_methods(&[]);
+            match goose::adapter(config).await {
+                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         (false, None) => Err(
             "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
@@ -250,7 +290,7 @@ async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
 fn login_first(mut args: Vec<OsString>) -> Vec<OsString> {
     if !args
         .get(1)
-        .is_some_and(|agent| agent == "claude" || agent == "codex")
+        .is_some_and(|agent| agent == "claude" || agent == "codex" || agent == "goose")
     {
         return args;
     }
@@ -318,6 +358,44 @@ mod tests {
         assert!(matches!(
             cli.agent,
             Some(Agent::Acp { command }) if command == ["gemini", "--experimental-acp"]
+        ));
+    }
+
+    #[test]
+    fn goose_takes_its_program_and_its_own_arguments() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "goose",
+            "--goose",
+            "/opt/goose",
+            "--",
+            "--with-builtin",
+            "developer",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Goose { goose, login: false, args })
+                if goose == std::path::Path::new("/opt/goose") && args == ["--with-builtin", "developer"]
+        ));
+    }
+
+    #[test]
+    fn a_goose_login_a_client_appends_after_goose_s_own_arguments_still_configures_it() {
+        let args = [
+            "acp-adapter",
+            "goose",
+            "--",
+            "--with-builtin",
+            "developer",
+            "--login",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let cli = Cli::try_parse_from(login_first(args)).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Goose { login: true, args, .. }) if args == ["--with-builtin", "developer"]
         ));
     }
 
