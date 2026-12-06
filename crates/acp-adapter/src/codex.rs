@@ -276,6 +276,7 @@ mod tests {
             mcp_servers: Vec::new(),
             load: false,
             given_up: crate::adapter::GivenUp::default(),
+            client: Default::default(),
         }
     }
 

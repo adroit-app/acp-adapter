@@ -470,6 +470,8 @@ impl<B: Backend> State<B> {
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: false,
             given_up: GivenUp::default(),
+            // v2 leaves the client's files and terminals to the agent.
+            client: crate::adapter::ClientSide::default(),
         };
         self.open(open, Then::New(responder))
     }
@@ -505,6 +507,8 @@ impl<B: Backend> State<B> {
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: true,
             given_up: GivenUp::default(),
+            // v2 leaves the client's files and terminals to the agent.
+            client: crate::adapter::ClientSide::default(),
         };
         self.open(open, Then::Resume { responder, replay })
     }

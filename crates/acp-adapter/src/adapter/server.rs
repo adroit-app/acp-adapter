@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question,
 };
+use crate::adapter::client::{ClientCall, ClientSide};
 use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
     QueueRemoveRequest, QueueRemoveResponse,
@@ -66,6 +67,9 @@ pub struct Open {
     /// Set when the opening is given up, as the session was closed or the
     /// connection ended.
     pub given_up: GivenUp,
+    /// What the client does for the agent on its side, for an agent that
+    /// asks the client itself.
+    pub client: ClientSide,
 }
 
 /// Tells [`Backend::open`] that the session it opens is no longer wanted:
@@ -385,11 +389,27 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
         let backend = self.backend;
         builder
             .connect_with(client, async move |cx| {
+                let (calls, mut called) = mpsc::unbounded_channel::<ClientCall>();
+                let caller = cx.clone();
+                tokio::spawn(async move {
+                    while let Some(call) = called.recv().await {
+                        let cx = caller.clone();
+                        tokio::spawn(async move {
+                            let request = agent_client_protocol::UntypedMessage {
+                                method: call.method,
+                                params: call.params,
+                            };
+                            let _ = call.reply.send(cx.send_request(request).block_task().await);
+                        });
+                    }
+                });
                 let mut state = State {
                     backend,
                     cx: cx.clone(),
                     inbox,
                     view: ClientView::default(),
+                    client: ClientSide::default(),
+                    calls,
                     elicitation: false,
                     sessions: HashMap::new(),
                     opening: HashMap::new(),
@@ -477,6 +497,10 @@ struct State<B> {
     cx: ConnectionTo<Client>,
     inbox: mpsc::UnboundedSender<Inbox>,
     view: ClientView,
+    /// What the client does for the agent, as its `initialize` said.
+    client: ClientSide,
+    /// Where requests for the client go to be sent.
+    calls: mpsc::UnboundedSender<ClientCall>,
     /// The client takes form elicitations.
     elicitation: bool,
     sessions: HashMap<SessionId, Live>,
@@ -581,6 +605,12 @@ impl<B: Backend> State<B> {
             subagents: capabilities.subagents.is_some(),
             protocol: Protocol::V1,
         };
+        self.client = ClientSide::new(
+            capabilities.fs.read_text_file,
+            capabilities.fs.write_text_file,
+            capabilities.terminal,
+            self.calls.clone(),
+        );
         self.elicitation = capabilities
             .elicitation
             .as_ref()
@@ -634,6 +664,7 @@ impl<B: Backend> State<B> {
             mcp_servers: request.mcp_servers,
             load: false,
             given_up: GivenUp::default(),
+            client: self.client.clone(),
         };
         self.open(open, Then::New(responder))
     }
@@ -649,6 +680,7 @@ impl<B: Backend> State<B> {
             mcp_servers: request.mcp_servers,
             load: true,
             given_up: GivenUp::default(),
+            client: self.client.clone(),
         };
         self.open(open, Then::Load(responder))
     }

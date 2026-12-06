@@ -6,6 +6,7 @@
 //! client and keeps, per session, the state the agent lacks ([`Session`]).
 
 pub mod agent;
+pub mod client;
 #[cfg(feature = "v2")]
 pub mod convert;
 pub mod ext;
@@ -17,6 +18,7 @@ pub mod v2;
 pub use agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
 };
+pub use client::ClientSide;
 pub use server::{
     Adapter, AgentInfo, AgentLink, Backend, GivenUp, ListQuery, Open, Opened, SessionPage,
 };
