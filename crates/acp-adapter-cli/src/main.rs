@@ -298,7 +298,11 @@ async fn main() -> ExitCode {
             }
         }
         (false, Some(Agent::OpenCode { opencode: program, args })) => {
-            let config = OpenCodeConfig { program, args };
+            let config = OpenCodeConfig {
+                program,
+                args,
+                ..OpenCodeConfig::default()
+            };
             match acp_adapter::opencode::adapter(config).await {
                 Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
                 Err(error) => Err(error.to_string()),
@@ -408,17 +412,17 @@ async fn agent_login(config: &acp_adapter::WrapConfig, method: &str) -> ExitCode
 
 /// Runs an agent's own login in this terminal and exits as it did.
 async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
-    run_login(program, args, std::collections::HashMap::new()).await
+    run_login(program, args, Vec::new()).await
 }
 
 async fn run_login(
     program: PathBuf,
     args: Vec<String>,
-    env: std::collections::HashMap<String, String>,
+    env: acp_adapter::command::Env,
 ) -> ExitCode {
     match tokio::process::Command::new(&program)
         .args(&args)
-        .envs(&env)
+        .envs(env)
         .status()
         .await
     {

@@ -22,6 +22,8 @@ pub struct Launch {
     /// Every argument, `--mode rpc` included.
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    /// The environment Pi runs with, over the inherited one.
+    pub env: crate::command::Env,
 }
 
 /// How long Pi may take to open a session, its extensions loaded.
@@ -40,7 +42,9 @@ pub struct Server {
 impl Server {
     /// Starts Pi as `launch` says.
     pub fn start(launch: &Launch) -> std::io::Result<Self> {
-        let mut child = Command::new(&launch.program)
+        let mut command = Command::new(&launch.program);
+        crate::command::set(&mut command, &launch.env);
+        let mut child = command
             .args(&launch.args)
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())

@@ -6,10 +6,19 @@
 #   gave; it lists no sessions.
 # - otherwise: prints its arguments and `OPENAI_API_KEY`'s presence, as a
 #   sign-in run in a terminal would start, and exits 0.
+#
+# With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
+# tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
 use warnings;
 
 $| = 1;
+if (my $record = $ENV{FAKE_ENV_LOG}) {
+    open my $out, '>>', $record or die "$record: $!";
+    print {$out} join(' ', @ARGV), "\t",
+        join(' ', map { "$_=" . ($ENV{$_} // '') } split ' ', $ENV{FAKE_ENV_NAMES} // ''), "\n";
+    close $out;
+}
 if (!grep { $_ eq '--acp' } @ARGV) {
     print join(' ', @ARGV), "\n";
     exit 0;

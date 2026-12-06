@@ -12,7 +12,9 @@ says what that comes to for Goose 1.60, and what is Goose's own.
 acp-adapter runs the user's own `goose acp`, with the user's Goose
 configuration, once to read what it advertises and then once for each
 session. Arguments after `--` go to Goose after `acp`, such as
-`--with-builtin developer`.
+`--with-builtin developer`. Every `goose` acp-adapter starts, `goose
+configure` included, runs with the environment its configuration sets
+([environment.md](environment.md)).
 
 ## What Goose advertises
 

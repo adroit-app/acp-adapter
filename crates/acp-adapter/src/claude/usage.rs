@@ -160,7 +160,7 @@ fn instant(time: &str) -> Option<u64> {
 /// keeps it in, `home` or, without one, Claude Code's own choice.
 pub fn account(home: Option<&Path>) -> Option<String> {
     home.map(Path::to_path_buf)
-        .or_else(crate::claude::transcript::config_dir)
+        .or_else(|| crate::claude::transcript::config_dir(&[]))
         .map(|dir: PathBuf| dir.to_string_lossy().into_owned())
 }
 

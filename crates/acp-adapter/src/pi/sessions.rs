@@ -3,6 +3,7 @@
 //! `session/list` and read back as the history `session/load` replays.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::acp::v1::schema::{
@@ -14,10 +15,11 @@ use crate::claude::translate::millis;
 use crate::pi::translate::{ended, timing, tool_call};
 use serde_json::Value;
 
-/// Pi's agent directory: `PI_CODING_AGENT_DIR`, or `.pi/agent` in the home
-/// directory.
-pub fn agent_dir() -> Option<PathBuf> {
-    match std::env::var_os("PI_CODING_AGENT_DIR") {
+/// The agent directory of a Pi run with `env`: `PI_CODING_AGENT_DIR` as
+/// `env` or else the inherited environment sets it, or `.pi/agent` in the
+/// home directory.
+pub fn agent_dir(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    match crate::command::var(env, "PI_CODING_AGENT_DIR") {
         Some(dir) => {
             let dir = PathBuf::from(dir);
             match dir.strip_prefix("~") {
@@ -29,17 +31,18 @@ pub fn agent_dir() -> Option<PathBuf> {
     }
 }
 
-/// Where Pi keeps its sessions: the directory acp-adapter was given, which
-/// it also gives Pi; `PI_CODING_AGENT_SESSION_DIR`, which Pi reads too; or
+/// Where a Pi run with `env` keeps its sessions: the directory acp-adapter
+/// was given, which it also gives Pi; `PI_CODING_AGENT_SESSION_DIR`, which
+/// Pi reads too, as `env` or else the inherited environment sets it; or
 /// `sessions` in the agent directory.
-pub fn sessions_dir(given: Option<&Path>) -> Option<PathBuf> {
+pub fn sessions_dir(given: Option<&Path>, env: &[(OsString, OsString)]) -> Option<PathBuf> {
     if let Some(dir) = given {
         return Some(dir.to_path_buf());
     }
-    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR") {
+    if let Some(dir) = crate::command::var(env, "PI_CODING_AGENT_SESSION_DIR") {
         return Some(PathBuf::from(dir));
     }
-    agent_dir().map(|dir| dir.join("sessions"))
+    agent_dir(env).map(|dir| dir.join("sessions"))
 }
 
 /// The session files under `root`: in it, and in the folder Pi gives each

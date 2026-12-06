@@ -37,6 +37,7 @@ fn account(home: &Path) -> Account {
         agent: "codex".into(),
         home: Some(home.to_path_buf()),
         program: Some(fake_codex()),
+        env: Vec::new(),
     }
 }
 

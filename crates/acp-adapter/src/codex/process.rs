@@ -22,6 +22,8 @@ pub struct Launch {
     /// Arguments for Codex before `app-server`, such as `-c key=value`.
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    /// The environment the app server runs with, over the inherited one.
+    pub env: crate::command::Env,
 }
 
 /// How long the app server may take to open a thread, history included.
@@ -48,6 +50,7 @@ impl Server {
     /// Starts `codex app-server` as `launch` says.
     pub fn start(launch: &Launch) -> std::io::Result<Self> {
         let mut command = Command::new(&launch.program);
+        crate::command::set(&mut command, &launch.env);
         command.args(arguments(launch)).current_dir(&launch.cwd);
         Self::spawn(command)
     }
@@ -282,9 +285,14 @@ pub async fn call(
     }
 }
 
-/// What `program --version` prints.
-pub async fn version(program: &Path) -> Result<String, crate::acp::Error> {
-    let output = Command::new(program)
+/// What `program --version`, run with `env`, prints.
+pub async fn version(
+    program: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<String, crate::acp::Error> {
+    let mut command = Command::new(program);
+    crate::command::set(&mut command, env);
+    let output = command
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -299,21 +307,24 @@ pub async fn version(program: &Path) -> Result<String, crate::acp::Error> {
     }
 }
 
-/// Asks `program`'s app server, signed in with the directory `home`
-/// (`CODEX_HOME`; Codex's own choice without one), how much of the
-/// account's usage limits is used. No thread or turn is started.
+/// Asks `program`'s app server, run with `env` and signed in with the
+/// directory `home` (`CODEX_HOME`, over the one `env` names; Codex's own
+/// choice without either), how much of the account's usage limits is used.
+/// No thread or turn is started.
 pub async fn read_usage(
     program: &Path,
     home: Option<&Path>,
+    env: &[(OsString, OsString)],
     timeout: Duration,
 ) -> Result<crate::usage::AccountUsage, crate::usage::UsageError> {
-    use crate::codex::usage;
+    use crate::codex::usage::{self, HOME_VAR};
     use crate::usage::{AccountUsage, UsageError};
+    let env = crate::command::with_dir(env, HOME_VAR, home);
+    let home = crate::command::var(&env, HOME_VAR).map(PathBuf::from);
+    let home = home.as_deref();
     let mut command = Command::new(program);
+    crate::command::set(&mut command, &env);
     command.arg("app-server").current_dir(std::env::temp_dir());
-    if let Some(home) = home {
-        command.env("CODEX_HOME", home);
-    }
     let mut server = Server::spawn(command).map_err(|error| {
         UsageError::Failed(format!("could not run {}: {error}", program.display()))
     })?;
@@ -398,6 +409,7 @@ mod tests {
             program: "codex".into(),
             args: vec!["-c".into(), "model_reasoning_effort=high".into()],
             cwd: "/work".into(),
+            env: Vec::new(),
         };
         assert_eq!(
             arguments(&launch),

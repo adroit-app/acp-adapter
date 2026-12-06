@@ -17,9 +17,11 @@ them two ways, in the one shape described in
 ## Reading them without a session
 
 `usage::read` is given an `Account`: the agent, by the name acp-adapter runs
-it under, the directory the agent keeps the login in (the agent's default
-when not given) and the agent's program (its usual name on `PATH` when not
-given). It asks the agent through the agent's own means, which runs no turn
+it under, the directory the agent keeps the login in (the one the account's
+environment names, or else the agent's default, when not given), the agent's
+program (its usual name on `PATH` when not given) and the environment it
+runs with ([environment.md](environment.md)); `ClaudeConfig::account` and
+`CodexConfig::account` give the account a configuration runs in. It asks the agent through the agent's own means, which runs no turn
 and spends none of the limits, and answers one of:
 
 - the account's usage, its `account` the directory the login is kept in;

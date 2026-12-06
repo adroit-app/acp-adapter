@@ -13,6 +13,8 @@ OpenCode kept by name.
 acp-adapter runs the user's own `opencode acp`, with the user's OpenCode
 configuration and sign-in. Each session runs its own `opencode acp` from the
 moment it opens until it ends, and is closed on OpenCode when it ends.
+Every `opencode` acp-adapter starts runs with the environment its
+configuration sets ([environment.md](environment.md)).
 
 A session's id is OpenCode's own (`ses_…`), so OpenCode's own tools find the
 same conversation.

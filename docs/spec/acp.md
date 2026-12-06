@@ -17,7 +17,8 @@ advertises in `initialize`, and then once for each session, from the moment
 the session opens until it ends, in the session's working directory. An
 agent that cannot start, or that answers `initialize` with another ACP
 version than v1, stops acp-adapter before it serves anything, with a message
-saying why.
+saying why. Every start of the agent, its terminal sign-ins included, runs
+with the environment its configuration sets ([environment.md](environment.md)).
 
 acp-adapter speaks ACP v1 to the agent and tells it the client's name as
 `acp-adapter`.

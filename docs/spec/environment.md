@@ -1,0 +1,41 @@
+# An agent's environment
+
+Which account and settings an agent runs with is often chosen by its
+environment. A program embedding acp-adapter can run each agent it sets up
+with an environment of its own, so that set-ups signed in to different
+accounts run side by side.
+
+## What the library takes
+
+Every agent's configuration — `ClaudeConfig`, `CodexConfig`, `GeminiConfig`,
+`GooseConfig`, `OpenCodeConfig`, `PiConfig` and `WrapConfig`, which Qwen Code
+runs on — has `env`: variables set over the environment acp-adapter
+inherited, in order. A variable given twice takes the later value. Names and
+values are the operating system's strings, so a path need not be UTF-8.
+
+acp-adapter sets it on every process it starts for that configuration:
+
+- the agent for each session, and the start that reads what an agent that
+  speaks ACP advertises;
+- one-off requests, such as listing sessions, setting a title, a version
+  check, the sign-in status and signing out;
+- the terminal sign-in, through the configuration's login command
+  (`ClaudeConfig::login_command`, `CodexConfig::login_command`,
+  `GooseConfig::login_command`, and `wrap::login_command` for an agent that
+  speaks ACP), which a program running the sign-in in a terminal runs as
+  `LoginCommand::command` gives it;
+- the usage read, through the configuration's account
+  (`ClaudeConfig::account`, `CodexConfig::account`), whose `env` holds it.
+
+Where acp-adapter reads an agent's files itself — Claude Code's transcripts,
+Pi's sessions — it looks where that environment says the agent keeps them.
+
+## Which value wins
+
+A setting the configuration has a field of its own for wins over the same
+variable in its `env`, such as `usage::Account::home`, or
+`PiConfig::session_dir` for where Pi keeps its sessions; the `env` wins over
+the environment acp-adapter inherited.
+
+The terminal sign-in of an agent that speaks ACP also takes the variables
+the agent's own method names, over the configuration's `env`.

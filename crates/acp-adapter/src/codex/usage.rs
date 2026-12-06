@@ -82,11 +82,15 @@ pub fn api_key(account: &Value) -> bool {
     account["account"]["type"] == "apiKey"
 }
 
+/// The environment variable that names the directory Codex keeps its login
+/// and threads in.
+pub const HOME_VAR: &str = "CODEX_HOME";
+
 /// Which login the limits are of: the directory Codex keeps it in, `home`
 /// or, without one, Codex's own choice (`CODEX_HOME`, else `~/.codex`).
 pub fn account(home: Option<&Path>) -> Option<String> {
     home.map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os(HOME_VAR).map(PathBuf::from))
         .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
         .map(|dir| dir.to_string_lossy().into_owned())
 }

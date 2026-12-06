@@ -116,11 +116,15 @@ pub struct Account {
     /// …
     pub agent: String,
     /// The directory the agent keeps the login in, as its own environment
-    /// variable names it (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); the agent's
-    /// own choice when unset.
+    /// variable names it (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), over the same
+    /// variable in [`Self::env`]; the agent's own choice when neither sets
+    /// it.
     pub home: Option<PathBuf>,
     /// The agent's program; its usual name, looked up on `PATH`, when unset.
     pub program: Option<PathBuf>,
+    /// The environment the agent is run with, over the inherited one, as
+    /// its sessions are run ([`crate::command::Env`]).
+    pub env: crate::command::Env,
 }
 
 impl Account {
@@ -168,12 +172,14 @@ pub async fn read(account: &Account) -> Result<AccountUsage, UsageError> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(name))
     };
-    let home = account.home.as_deref();
+    let (home, env) = (account.home.as_deref(), &account.env);
     match account.agent.as_str() {
         "claude" => {
-            crate::claude::process::read_usage(&program("claude"), home, READ_TIMEOUT).await
+            crate::claude::process::read_usage(&program("claude"), home, env, READ_TIMEOUT).await
         }
-        "codex" => crate::codex::process::read_usage(&program("codex"), home, READ_TIMEOUT).await,
+        "codex" => {
+            crate::codex::process::read_usage(&program("codex"), home, env, READ_TIMEOUT).await
+        }
         _ => Err(UsageError::Unsupported),
     }
 }

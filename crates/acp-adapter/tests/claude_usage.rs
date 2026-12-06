@@ -36,6 +36,7 @@ fn account(program: PathBuf, home: &Path) -> Account {
         agent: "claude".into(),
         home: Some(home.to_path_buf()),
         program: Some(program),
+        env: Vec::new(),
     }
 }
 

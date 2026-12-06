@@ -22,11 +22,20 @@
 # With `--usage FILE`, or a `usage.json` in `$CLAUDE_CONFIG_DIR`, each turn says
 # `rate_limit_event`, and a `get_usage` control request is answered with the
 # file's JSON.
+#
+# With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
+# tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
 use warnings;
 use JSON::PP;
 
 $| = 1;
+if (my $record = $ENV{FAKE_ENV_LOG}) {
+    open my $out, '>>', $record or die "$record: $!";
+    print {$out} join(' ', @ARGV), "\t",
+        join(' ', map { "$_=" . ($ENV{$_} // '') } split ' ', $ENV{FAKE_ENV_NAMES} // ''), "\n";
+    close $out;
+}
 my $json = JSON::PP->new->canonical;
 # `claude auth …`: signed in; logout and login succeed.
 if (@ARGV && $ARGV[0] eq 'auth') {

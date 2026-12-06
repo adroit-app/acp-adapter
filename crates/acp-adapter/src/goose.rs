@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::{AuthMethodTerminal, SessionId};
 use crate::adapter::{Adapter, AgentInfo, Backend, ListQuery, Open, Opened, SessionPage};
+use crate::command::{Env, LoginCommand};
 use crate::wrap::WrapBackend;
 use crate::wrap::process::{Command, Launch};
 
@@ -30,6 +31,9 @@ pub struct GooseConfig {
     /// to the program the client starts, which only that program knows how
     /// to take.
     pub login_methods: Vec<AuthMethodTerminal>,
+    /// The environment every `goose` the adapter starts runs with, over the
+    /// inherited one, setting it up ([`Self::login_command`]) included.
+    pub env: Env,
 }
 
 impl Default for GooseConfig {
@@ -45,6 +49,7 @@ impl GooseConfig {
             program: PathBuf::from("goose"),
             args: Vec::new(),
             login_methods: Vec::new(),
+            env: Env::new(),
         }
     }
 
@@ -55,6 +60,18 @@ impl GooseConfig {
             args: std::iter::once(OsString::from("acp"))
                 .chain(self.args.iter().cloned())
                 .collect(),
+            env: self.env.clone(),
+        }
+    }
+
+    /// The command that sets this Goose up ([`auth::login_command`]), run
+    /// as its sessions are.
+    pub fn login_command(&self) -> LoginCommand {
+        let (program, args) = auth::login_command(&self.program);
+        LoginCommand {
+            program,
+            args,
+            env: self.env.clone(),
         }
     }
 }
@@ -115,5 +132,21 @@ impl Backend for GooseBackend {
         query: ListQuery,
     ) -> BoxFuture<'static, Result<SessionPage, crate::acp::Error>> {
         self.wrapped.list_sessions(query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goose_and_its_set_up_run_with_the_configuration_s_environment() {
+        let mut config = GooseConfig::new();
+        config.env = crate::command::env([("GOOSE_PROVIDER", "anthropic")]);
+
+        assert_eq!(config.command().env, config.env);
+        let login = config.login_command();
+        assert_eq!(login.args, ["configure"]);
+        assert_eq!(login.env, config.env);
     }
 }

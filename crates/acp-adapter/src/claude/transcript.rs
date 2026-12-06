@@ -11,10 +11,15 @@ use serde_json::Value;
 
 use crate::claude::translate::Claude;
 
-/// Claude Code's configuration directory: `CLAUDE_CONFIG_DIR`, or `.claude`
-/// in the home directory.
-pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+/// The environment variable that names Claude Code's configuration
+/// directory.
+pub const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
+
+/// The configuration directory of a Claude Code run with `env`:
+/// `CLAUDE_CONFIG_DIR` as `env` or else the inherited environment sets it,
+/// or `.claude` in the home directory.
+pub fn config_dir(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
+    if let Some(dir) = crate::command::var(env, CONFIG_DIR_VAR) {
         return Some(PathBuf::from(dir));
     }
     std::env::home_dir().map(|home| home.join(".claude"))

@@ -22,6 +22,9 @@ pub struct GeminiConfig {
     /// More arguments for Gemini CLI, after the one that makes it speak
     /// ACP, such as `--model <model>`.
     pub args: Vec<OsString>,
+    /// The environment every `gemini` the adapter starts runs with, over the
+    /// inherited one.
+    pub env: crate::command::Env,
 }
 
 impl Default for GeminiConfig {
@@ -36,15 +39,18 @@ impl GeminiConfig {
         Self {
             program: PathBuf::from("gemini"),
             args: Vec::new(),
+            env: Vec::new(),
         }
     }
 
     /// How the generic backend runs it.
     pub fn wrap_config(&self) -> WrapConfig {
-        WrapConfig::new(
+        let mut config = WrapConfig::new(
             &self.program,
             std::iter::once(OsString::from(ACP_FLAG)).chain(self.args.iter().cloned()),
-        )
+        );
+        config.env = self.env.clone();
+        config
     }
 }
 
@@ -66,5 +72,12 @@ mod tests {
         assert_eq!(wrap.program, PathBuf::from("gemini"));
         assert_eq!(wrap.args, [ACP_FLAG, "--model", "gemini-2.5-pro"]);
         assert!(wrap.login_methods.is_empty());
+    }
+
+    #[test]
+    fn gemini_runs_with_the_configuration_s_environment() {
+        let mut config = GeminiConfig::new();
+        config.env = crate::command::env([("GEMINI_API_KEY", "k")]);
+        assert_eq!(config.wrap_config().env, config.env);
     }
 }

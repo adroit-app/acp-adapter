@@ -24,6 +24,9 @@ use crate::acp::{AcpAgent, AcpAgentConfig, BoxFuture};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::command::Env;
+/// The command that signs an agent in; kept here, where it was first given.
+pub use crate::command::LoginCommand;
 use crate::links::{self, Images};
 use crate::wrap::process::Launch;
 use crate::wrap::translate::{Start, Translation};
@@ -60,6 +63,10 @@ pub struct WrapConfig {
     /// with, and the program runs [`login_command`]. None by default: only
     /// the program embedding the adapter knows how its command takes them.
     pub login_prefix: Option<Vec<String>>,
+    /// The environment every start of the agent runs with, over the
+    /// inherited one: to read what it advertises, for sessions, one-off
+    /// requests and its terminal sign-ins ([`login_command`]).
+    pub env: Env,
 }
 
 impl WrapConfig {
@@ -73,6 +80,16 @@ impl WrapConfig {
             args: args.into_iter().map(Into::into).collect(),
             login_methods: Vec::new(),
             login_prefix: None,
+            env: Env::new(),
+        }
+    }
+
+    /// How the agent is started to speak ACP.
+    pub fn command(&self) -> process::Command {
+        process::Command {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
         }
     }
 }
@@ -89,12 +106,8 @@ pub struct WrapBackend {
 /// The ACP Agent for the agent `config` runs. The agent is started once
 /// first, to learn what it advertises; each session then runs it anew.
 pub async fn adapter(config: WrapConfig) -> Result<Adapter<WrapBackend>, crate::acp::Error> {
-    let launch = process::Command {
-        program: config.program,
-        args: config.args,
-    };
     let backend = WrapBackend::with_login_prefix(
-        launch,
+        config.command(),
         config.login_methods,
         config.login_prefix.as_deref(),
     )
@@ -111,17 +124,15 @@ pub async fn adapter_with(
 }
 
 /// The command that signs the agent in with its terminal method `method`,
-/// to run in a terminal: the agent's program with the method's arguments
-/// and environment. The agent is started once to read its methods.
+/// to run in a terminal: the agent's program with the method's arguments,
+/// and the configuration's environment with the method's own over it. The
+/// agent is started once to read its methods.
 pub async fn login_command(
     config: &WrapConfig,
     method: &str,
 ) -> Result<LoginCommand, crate::acp::Error> {
-    let launch = process::Command {
-        program: config.program.clone(),
-        args: config.args.clone(),
-    };
-    let described = process::call(&launch, &std::env::temp_dir(), None, json!(null)).await?;
+    let described =
+        process::call(&config.command(), &std::env::temp_dir(), None, json!(null)).await?;
     let login = translate::terminal_logins(&described)
         .into_iter()
         .find(|login| *login.id.0 == *method)
@@ -134,17 +145,23 @@ pub async fn login_command(
     Ok(LoginCommand {
         program: config.program.clone(),
         args: login.args,
-        env: login.env,
+        env: login_env(&config.env, &login.env),
     })
 }
 
-/// A command that signs an agent in, run in a terminal.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoginCommand {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-    /// Set on top of the program's own environment.
-    pub env: HashMap<String, String>,
+/// The environment a terminal sign-in runs with: the configuration's, then
+/// the method's own, which the agent says the method needs, by name.
+fn login_env(config: &[(OsString, OsString)], method: &HashMap<String, String>) -> Env {
+    let mut own: Vec<_> = method.iter().collect();
+    own.sort();
+    config
+        .iter()
+        .cloned()
+        .chain(
+            own.into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        )
+        .collect()
 }
 
 impl WrapBackend {
@@ -306,5 +323,29 @@ impl Backend for WrapBackend {
                 next_cursor: result["nextCursor"].as_str().map(str::to_string),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{env, var};
+
+    #[test]
+    fn a_sign_in_runs_with_the_configuration_s_environment_and_the_method_s_own_over_it() {
+        let config = env([("ACCOUNT", "work"), ("MODE", "session")]);
+        let method = HashMap::from([("MODE".to_string(), "login".to_string())]);
+
+        let login = login_env(&config, &method);
+
+        assert_eq!(var(&login, "ACCOUNT"), Some("work".into()));
+        assert_eq!(var(&login, "MODE"), Some("login".into()));
+    }
+
+    #[test]
+    fn every_start_of_the_agent_runs_with_the_configuration_s_environment() {
+        let mut config = WrapConfig::new("agent", ["--acp"]);
+        config.env = env([("ACCOUNT", "work")]);
+        assert_eq!(config.command().env, config.env);
     }
 }

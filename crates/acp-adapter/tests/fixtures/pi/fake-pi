@@ -5,11 +5,20 @@
 # prompt "wait" runs until aborted, and a prompt "ask" asks acp-adapter's
 # permission gate to run a command and echoes the answer. `--log FILE`
 # appends the arguments and every command type received to FILE.
+#
+# With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
+# tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
 use warnings;
 use JSON::PP;
 
 $| = 1;
+if (my $record = $ENV{FAKE_ENV_LOG}) {
+    open my $out, '>>', $record or die "$record: $!";
+    print {$out} join(' ', @ARGV), "\t",
+        join(' ', map { "$_=" . ($ENV{$_} // '') } split ' ', $ENV{FAKE_ENV_NAMES} // ''), "\n";
+    close $out;
+}
 my $json = JSON::PP->new->canonical;
 my ($log, $session, $file);
 my @args = @ARGV;

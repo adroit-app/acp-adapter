@@ -7,7 +7,11 @@ What an ACP client gets from a Claude Code session behind acp-adapter.
 acp-adapter starts the user's own `claude` when a session opens, signed in
 as the user signed it in, and keeps it for the session. A Claude Code that
 ended, as after a cancel, is resumed for the next prompt or config change;
-the conversation continues.
+the conversation continues. Every `claude` acp-adapter starts — for a
+session, the sign-in status, signing in and out, and the usage read — runs
+with the environment its configuration sets ([environment.md](environment.md)),
+and the transcripts are read from the configuration directory that
+environment names.
 
 A new session's id is Claude Code's session id, so `claude --resume <id>`
 opens the same conversation, and `session/load` with an id of a

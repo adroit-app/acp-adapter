@@ -6,7 +6,10 @@ What an ACP client gets from a Codex session behind acp-adapter.
 
 acp-adapter runs the user's own `codex` through its app server, signed in
 as the user signed it in, with the user's Codex configuration. Each session
-runs its own app server from the moment it opens until it ends.
+runs its own app server from the moment it opens until it ends. Every
+`codex` acp-adapter starts — for a session, listing threads, setting a
+title, the version check, signing in and out, and the usage read — runs with
+the environment its configuration sets ([environment.md](environment.md)).
 
 It needs Codex 0.163.0 or newer; an older Codex is refused when a session
 opens, with a message saying which release is needed.

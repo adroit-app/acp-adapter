@@ -18,9 +18,10 @@ never written to. `session/list`
 lists Pi's sessions in which the user said something, most recently written
 first, titled by the name the user gave them or their first message.
 
-Pi's sessions are found where Pi keeps them by default, or in the directory
-given with `--session-dir` (`PiConfig::session_dir`), which acp-adapter
-passes on to Pi.
+Every `pi` acp-adapter starts runs with the environment its configuration
+sets ([environment.md](environment.md)). Pi's sessions are found where that
+environment says Pi keeps them, or in the directory given with
+`--session-dir` (`PiConfig::session_dir`), which acp-adapter passes on to Pi.
 
 ## Prompts
 

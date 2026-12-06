@@ -12,7 +12,8 @@ what that comes to.
 acp-adapter runs the user's own `gemini` with `--acp`, followed by the
 arguments given after `--`, with the user's Gemini CLI settings. It is
 started once when acp-adapter starts, to read what it advertises, and then
-once for each session. A session's id is Gemini CLI's own.
+once for each session, each time with the environment its configuration
+sets ([environment.md](environment.md)). A session's id is Gemini CLI's own.
 
 ## What Gemini CLI advertises
 

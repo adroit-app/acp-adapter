@@ -13,6 +13,8 @@ advertises and does, as that page applies to it.
 acp-adapter runs the user's own `qwen` in its ACP mode (`qwen --acp`),
 with the user's Qwen Code settings, signed in as the user signed it in.
 Arguments after `--` reach Qwen Code after `--acp`, such as `--model`.
+Every `qwen` acp-adapter starts, its terminal sign-ins included, runs with
+the environment its configuration sets ([environment.md](environment.md)).
 
 ## What Qwen Code advertises
 

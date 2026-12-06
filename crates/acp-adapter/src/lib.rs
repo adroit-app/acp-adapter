@@ -15,6 +15,8 @@
 //! - [`qwen`] puts Qwen Code behind it, through [`wrap`].
 //! - [`usage`] reads how much of an account's usage limits is used, with no
 //!   session running.
+//! - [`command`] is how the agents' programs are run: the environment each
+//!   configuration sets on them, and the command that signs an agent in.
 //!
 //! ```no_run
 //! use acp_adapter::acp::{Agent, Client, ConnectTo};
@@ -38,6 +40,7 @@
 pub mod adapter;
 pub mod claude;
 pub mod codex;
+pub mod command;
 pub mod gemini;
 pub mod goose;
 mod links;

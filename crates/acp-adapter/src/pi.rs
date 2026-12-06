@@ -46,6 +46,10 @@ pub struct PiConfig {
     pub session_dir: Option<PathBuf>,
     /// More arguments for Pi, after acp-adapter's own.
     pub args: Vec<OsString>,
+    /// The environment every `pi` the adapter starts runs with, over the
+    /// inherited one; where it says Pi keeps its sessions, they are listed
+    /// and loaded from.
+    pub env: crate::command::Env,
 }
 
 impl Default for PiConfig {
@@ -63,6 +67,7 @@ impl PiConfig {
             thinking: None,
             session_dir: None,
             args: Vec::new(),
+            env: Vec::new(),
         }
     }
 }
@@ -167,7 +172,7 @@ impl Backend for PiBackend {
         &self,
         query: ListQuery,
     ) -> BoxFuture<'static, Result<SessionPage, crate::acp::Error>> {
-        let root = sessions::sessions_dir(self.config.session_dir.as_deref());
+        let root = sessions::sessions_dir(self.config.session_dir.as_deref(), &self.config.env);
         Box::pin(async move {
             let Some(root) = root else {
                 return Ok(SessionPage::default());
@@ -189,7 +194,7 @@ impl Backend for PiBackend {
             }
             // A fork reads the session it copies; the copy has no file yet.
             let id = open.fork.as_ref().unwrap_or(&open.session_id).0.to_string();
-            let file = sessions::sessions_dir(config.session_dir.as_deref())
+            let file = sessions::sessions_dir(config.session_dir.as_deref(), &config.env)
                 .and_then(|root| sessions::find(&root, &id))
                 .ok_or_else(|| {
                     crate::acp::Error::invalid_params().data(format!("Pi has no session {id}"))
@@ -214,6 +219,7 @@ impl Backend for PiBackend {
                 args: arguments(&config, &gate, &opening),
                 program: config.program,
                 cwd: open.cwd.clone(),
+                env: config.env,
             };
             let pi = translate::Pi::new(open.session_id, open.cwd);
             let opened = process::open(&launch, pi).await?;

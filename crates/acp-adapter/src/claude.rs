@@ -28,6 +28,7 @@ use crate::acp::v1::schema::{
 use crate::adapter::{
     Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::command::{Env, LoginCommand};
 use crate::links::{self, Images};
 use tokio::sync::mpsc;
 
@@ -54,7 +55,7 @@ pub struct ClaudeConfig {
     /// More arguments for Claude Code, before the adapter's own.
     pub args: Vec<OsString>,
     /// Claude Code's configuration directory, where its transcripts are;
-    /// [`transcript::config_dir`] when unset.
+    /// [`transcript::config_dir`] of [`Self::env`] when unset.
     pub config_dir: Option<PathBuf>,
     /// The terminal methods that sign Claude Code in, offered to clients
     /// that run them ([`auth::login_methods`]). None by default: their
@@ -64,6 +65,10 @@ pub struct ClaudeConfig {
     /// Whether opening a session first asks `claude auth status` and refuses
     /// with `auth_required` when Claude Code is not signed in.
     pub check_sign_in: bool,
+    /// The environment every `claude` the adapter starts runs with, over the
+    /// inherited one: for sessions, the sign-in status, signing out and in
+    /// ([`Self::login_command`]) and the usage read ([`Self::account`]).
+    pub env: Env,
 }
 
 impl ClaudeConfig {
@@ -81,6 +86,33 @@ impl ClaudeConfig {
             config_dir: None,
             login_methods: Vec::new(),
             check_sign_in: true,
+            env: Env::new(),
+        }
+    }
+
+    /// The environment Claude Code runs with.
+    fn process_env(&self) -> Env {
+        self.env.clone()
+    }
+
+    /// The command that signs this Claude Code in ([`auth::login_command`]),
+    /// run as its sessions are.
+    pub fn login_command(&self, console: bool) -> LoginCommand {
+        let (program, args) = auth::login_command(&self.program, console);
+        LoginCommand {
+            program,
+            args,
+            env: self.process_env(),
+        }
+    }
+
+    /// The account this Claude Code runs in, for [`crate::usage::read`].
+    pub fn account(&self) -> crate::usage::Account {
+        crate::usage::Account {
+            agent: "claude".into(),
+            home: self.config_dir.clone(),
+            program: Some(self.program.clone()),
+            env: self.env.clone(),
         }
     }
 }
@@ -111,7 +143,7 @@ impl ClaudeBackend {
         self.config
             .config_dir
             .clone()
-            .or_else(transcript::config_dir)
+            .or_else(|| transcript::config_dir(&self.config.env))
     }
 }
 
@@ -151,7 +183,8 @@ impl Backend for ClaudeBackend {
 
     fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
         let program = self.config.program.clone();
-        Box::pin(async move { process::logout(&program).await })
+        let env = self.config.process_env();
+        Box::pin(async move { process::logout(&program, &env).await })
     }
 
     fn list_sessions(
@@ -197,6 +230,7 @@ impl Backend for ClaudeBackend {
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let config = self.config.clone();
         let config_dir = self.config_dir();
+        let env = self.config.process_env();
         let pending_titles = self.pending_titles.clone();
         let forks = self.forks.clone();
         Box::pin(async move {
@@ -225,7 +259,7 @@ impl Backend for ClaudeBackend {
                 forks.insert(open.session_id.0.to_string(), original.clone());
             }
             if config.check_sign_in
-                && process::sign_in(&config.program).await == auth::SignIn::SignedOut
+                && process::sign_in(&config.program, &env).await == auth::SignIn::SignedOut
             {
                 return Err(crate::acp::Error::auth_required()
                     .data("Claude Code is not signed in".to_string()));
@@ -264,6 +298,7 @@ impl Backend for ClaudeBackend {
                 mcp_servers: open.mcp_servers,
                 args: config.args,
                 config_dir: config_dir.clone(),
+                env,
                 pending_titles,
             };
             if let Some((title, by_user)) = title {

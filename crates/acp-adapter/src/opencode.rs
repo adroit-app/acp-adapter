@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::adapter::Adapter;
-use crate::wrap::{self, WrapBackend, WrapConfig};
+use crate::wrap::{WrapBackend, WrapConfig};
 
 /// How OpenCode is run.
 #[derive(Clone, Debug)]
@@ -17,6 +17,9 @@ pub struct OpenCodeConfig {
     pub program: PathBuf,
     /// More arguments for `opencode acp`, after `acp`.
     pub args: Vec<OsString>,
+    /// The environment every `opencode` the adapter starts runs with, over
+    /// the inherited one.
+    pub env: crate::command::Env,
 }
 
 impl Default for OpenCodeConfig {
@@ -24,6 +27,7 @@ impl Default for OpenCodeConfig {
         Self {
             program: "opencode".into(),
             args: Vec::new(),
+            env: Vec::new(),
         }
     }
 }
@@ -33,7 +37,9 @@ impl OpenCodeConfig {
     pub fn wrap_config(&self) -> WrapConfig {
         let mut args = vec![OsString::from("acp")];
         args.extend(self.args.iter().cloned());
-        WrapConfig::new(self.program.clone(), args)
+        let mut config = WrapConfig::new(self.program.clone(), args);
+        config.env = self.env.clone();
+        config
     }
 }
 
@@ -43,15 +49,9 @@ pub async fn adapter(config: OpenCodeConfig) -> Result<Adapter<WrapBackend>, cra
     let config = config.wrap_config();
     // OpenCode's own method only tells the user to run `opencode auth
     // login` in a terminal.
-    let backend = WrapBackend::new(
-        wrap::process::Command {
-            program: config.program,
-            args: config.args,
-        },
-        config.login_methods,
-    )
-    .await?
-    .without_own_sign_in();
+    let backend = WrapBackend::new(config.command(), config.login_methods)
+        .await?
+        .without_own_sign_in();
     Ok(Adapter::new(backend))
 }
 
@@ -69,5 +69,14 @@ mod tests {
         assert_eq!(wrap.program, PathBuf::from("opencode"));
         assert_eq!(wrap.args, [OsString::from("acp"), "--print-logs".into()]);
         assert!(wrap.login_methods.is_empty());
+    }
+
+    #[test]
+    fn opencode_runs_with_the_configuration_s_environment() {
+        let config = OpenCodeConfig {
+            env: crate::command::env([("OPENCODE_CONFIG", "/work.json")]),
+            ..OpenCodeConfig::default()
+        };
+        assert_eq!(config.wrap_config().command().env, config.env);
     }
 }

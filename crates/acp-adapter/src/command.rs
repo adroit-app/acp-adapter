@@ -1,0 +1,132 @@
+//! How acp-adapter runs an agent's programs: the environment a
+//! configuration sets on each of them, and the command that signs the agent
+//! in.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+/// Environment variables set over the environment acp-adapter inherits, in
+/// order: a later pair wins over an earlier one of the same name.
+pub type Env = Vec<(OsString, OsString)>;
+
+/// The value of `name` for a program run with `env`: the last pair in `env`
+/// that sets it, or else the value acp-adapter inherited.
+pub fn var(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os(name))
+}
+
+/// `env` with `name` set to `dir` after it, so that it wins, when `dir` is
+/// given: a configuration's own field over the same variable in its
+/// environment.
+pub(crate) fn with_dir(env: &[(OsString, OsString)], name: &str, dir: Option<&Path>) -> Env {
+    let mut env = env.to_vec();
+    if let Some(dir) = dir {
+        env.push((name.into(), dir.as_os_str().to_owned()));
+    }
+    env
+}
+
+/// Sets `env` on `command`, in order.
+pub(crate) fn set(command: &mut tokio::process::Command, env: &[(OsString, OsString)]) {
+    for (key, value) in env {
+        command.env(key, value);
+    }
+}
+
+/// A command that signs an agent in, run in a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoginCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Set on top of the environment of the program that runs it, in order,
+    /// as [`Env`] is.
+    pub env: Env,
+}
+
+impl LoginCommand {
+    /// The command to run, its environment set.
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        command
+    }
+}
+
+/// Pairs of strings as an [`Env`].
+pub fn env<I, K, V>(pairs: I) -> Env
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    pairs
+        .into_iter()
+        .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn the_last_pair_of_a_name_wins() {
+        let env = env([("ACP_ADAPTER_TEST_A", "1"), ("ACP_ADAPTER_TEST_A", "2")]);
+        assert_eq!(var(&env, "ACP_ADAPTER_TEST_A"), Some("2".into()));
+    }
+
+    #[test]
+    fn a_name_the_environment_does_not_set_is_the_inherited_one() {
+        let path = std::env::var_os("PATH");
+        assert!(path.is_some());
+        assert_eq!(var(&env([("ACP_ADAPTER_TEST_B", "1")]), "PATH"), path);
+        assert_eq!(var(&[], "ACP_ADAPTER_TEST_UNSET_ANYWHERE"), None);
+    }
+
+    #[test]
+    fn a_name_the_environment_sets_wins_over_the_inherited_one() {
+        let env = env([("PATH", "/only/here")]);
+        assert_eq!(var(&env, "PATH"), Some("/only/here".into()));
+    }
+
+    #[test]
+    fn a_configuration_s_own_directory_wins_over_the_same_variable_in_its_environment() {
+        let env = env([("CODEX_HOME", "/from/env"), ("OTHER", "x")]);
+        let merged = with_dir(&env, "CODEX_HOME", Some(Path::new("/from/field")));
+        assert_eq!(var(&merged, "CODEX_HOME"), Some("/from/field".into()));
+        assert_eq!(var(&merged, "OTHER"), Some("x".into()));
+        assert_eq!(with_dir(&env, "CODEX_HOME", None), env);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_kept_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"/home/\xff");
+        let env = env([(OsStr::new("ACP_ADAPTER_TEST_C"), value)]);
+        assert_eq!(var(&env, "ACP_ADAPTER_TEST_C").as_deref(), Some(value));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_command_runs_its_program_with_its_arguments_and_environment() {
+        let login = LoginCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), "printf %s \"$ACP_ADAPTER_TEST_D\"".into()],
+            env: env([
+                ("ACP_ADAPTER_TEST_D", "first"),
+                ("ACP_ADAPTER_TEST_D", "set"),
+            ]),
+        };
+        let output = login.command().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "set");
+    }
+}

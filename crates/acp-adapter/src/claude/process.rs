@@ -40,6 +40,8 @@ pub struct Launch {
     /// Claude Code's configuration directory, where the session's transcript
     /// is.
     pub config_dir: Option<PathBuf>,
+    /// The environment Claude Code runs with, over the inherited one.
+    pub env: crate::command::Env,
     /// Titles the user set before the session had a transcript, by session,
     /// written once a turn made one.
     pub pending_titles: PendingTitles,
@@ -159,7 +161,9 @@ impl Running {
     }
 
     fn start(launch: &Launch, config: &Path, resume: bool) -> std::io::Result<Self> {
-        let mut child = Command::new(&launch.program)
+        let mut command = Command::new(&launch.program);
+        crate::command::set(&mut command, &launch.env);
+        let mut child = command
             .args(arguments(launch, config, resume))
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())
@@ -511,8 +515,10 @@ const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Asks `program auth status --json` whether Claude Code is signed in. A
 /// program that cannot be run, or that does not answer in time, leaves it
 /// unknown.
-pub async fn sign_in(program: &Path) -> crate::claude::auth::SignIn {
-    let output = Command::new(program)
+pub async fn sign_in(program: &Path, env: &[(OsString, OsString)]) -> crate::claude::auth::SignIn {
+    let mut command = Command::new(program);
+    crate::command::set(&mut command, env);
+    let output = command
         .args(["auth", "status", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -525,8 +531,10 @@ pub async fn sign_in(program: &Path) -> crate::claude::auth::SignIn {
 }
 
 /// Signs Claude Code out with `program auth logout`.
-pub async fn logout(program: &Path) -> Result<(), crate::acp::Error> {
-    let status = Command::new(program)
+pub async fn logout(program: &Path, env: &[(OsString, OsString)]) -> Result<(), crate::acp::Error> {
+    let mut command = Command::new(program);
+    crate::command::set(&mut command, env);
+    let status = command
         .args(["auth", "logout"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -555,17 +563,24 @@ pub const USAGE_ARGS: &[&str] = &[
     "--no-session-persistence",
 ];
 
-/// Asks `program`, signed in with the configuration directory `home` (its
-/// own choice without one), how much of the account's usage limits is used,
-/// in a process started for the question alone. No turn runs.
+/// Asks `program`, run with `env` and signed in with the configuration
+/// directory `home` (over the one `env` names; its own choice without
+/// either), how much of the account's usage limits is used, in a process
+/// started for the question alone. No turn runs.
 pub async fn read_usage(
     program: &Path,
     home: Option<&Path>,
+    env: &[(OsString, OsString)],
     timeout: std::time::Duration,
 ) -> Result<crate::usage::AccountUsage, crate::usage::UsageError> {
+    use crate::claude::transcript::CONFIG_DIR_VAR;
     use crate::usage::{AccountUsage, UsageError};
+    let env = crate::command::with_dir(env, CONFIG_DIR_VAR, home);
+    let home = crate::command::var(&env, CONFIG_DIR_VAR).map(PathBuf::from);
+    let home = home.as_deref();
     let command = |args: &[&str]| {
         let mut command = Command::new(program);
+        crate::command::set(&mut command, &env);
         command
             .args(args)
             .current_dir(std::env::temp_dir())
@@ -573,9 +588,6 @@ pub async fn read_usage(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(home) = home {
-            command.env("CLAUDE_CONFIG_DIR", home);
-        }
         command
     };
     let failed = |error: String| UsageError::Failed(error);
@@ -644,6 +656,7 @@ mod tests {
             mcp_servers: Vec::new(),
             args: Vec::new(),
             config_dir: None,
+            env: Vec::new(),
             pending_titles: PendingTitles::default(),
         }
     }

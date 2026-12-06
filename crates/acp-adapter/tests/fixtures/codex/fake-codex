@@ -13,11 +13,20 @@
 # `account/rateLimits/updated` and `account/rateLimits/read` answers with the
 # file's JSON; a `signed-out` or `api-key` file in `$CODEX_HOME` signs it
 # out or in with an API key.
+#
+# With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
+# tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
 use warnings;
 use JSON::PP;
 
 $| = 1;
+if (my $record = $ENV{FAKE_ENV_LOG}) {
+    open my $out, '>>', $record or die "$record: $!";
+    print {$out} join(' ', @ARGV), "\t",
+        join(' ', map { "$_=" . ($ENV{$_} // '') } split ' ', $ENV{FAKE_ENV_NAMES} // ''), "\n";
+    close $out;
+}
 my $json = JSON::PP->new->canonical;
 if (@ARGV && $ARGV[0] eq '--version') { print "codex-cli 0.174.0\n"; exit 0 }
 if (@ARGV && ($ARGV[0] eq 'login' || $ARGV[0] eq 'logout')) { print "@ARGV\n"; exit 0 }

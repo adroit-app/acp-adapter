@@ -47,11 +47,15 @@ pub struct Pipe {
 pub struct Command {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// The environment the agent runs with, over the inherited one.
+    pub env: crate::command::Env,
 }
 
 impl Launch for Command {
     fn launch(&self, cwd: &Path) -> std::io::Result<Pipe> {
-        let mut child = tokio::process::Command::new(&self.program)
+        let mut command = tokio::process::Command::new(&self.program);
+        crate::command::set(&mut command, &self.env);
+        let mut child = command
             .args(&self.args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())

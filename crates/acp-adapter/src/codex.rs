@@ -25,6 +25,7 @@ use crate::acp::v1::schema::{AuthMethod, AuthMethodTerminal, SessionId};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::command::{Env, LoginCommand};
 use crate::links::{self, Images};
 use tokio::sync::mpsc;
 
@@ -55,6 +56,11 @@ pub struct CodexConfig {
     /// Whether opening a session first asks `codex --version` and refuses a
     /// Codex older than [`version::OLDEST`].
     pub check_version: bool,
+    /// The environment every `codex` the adapter starts runs with, over the
+    /// inherited one: for sessions, one-off requests such as listing
+    /// threads, signing out and in ([`Self::login_command`]) and the usage
+    /// read ([`Self::account`]).
+    pub env: Env,
 }
 
 impl Default for CodexConfig {
@@ -74,7 +80,50 @@ impl CodexConfig {
             check_version: true,
             login_methods: Vec::new(),
             check_sign_in: true,
+            env: Env::new(),
         }
+    }
+
+    /// The environment Codex runs with.
+    fn process_env(&self) -> Env {
+        self.env.clone()
+    }
+
+    /// How the app server is started in `cwd`.
+    fn launch(&self, cwd: PathBuf) -> process::Launch {
+        process::Launch {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            cwd,
+            env: self.process_env(),
+        }
+    }
+
+    /// The command that signs this Codex in ([`auth::login_command`]), run
+    /// as its sessions are.
+    pub fn login_command(&self, device: bool) -> LoginCommand {
+        let (program, args) = auth::login_command(&self.program, device);
+        LoginCommand {
+            program,
+            args,
+            env: self.process_env(),
+        }
+    }
+
+    /// The account this Codex runs in, for [`crate::usage::read`].
+    pub fn account(&self) -> crate::usage::Account {
+        crate::usage::Account {
+            agent: "codex".into(),
+            home: None,
+            program: Some(self.program.clone()),
+            env: self.env.clone(),
+        }
+    }
+
+    /// The directory Codex keeps its login and threads in, as the
+    /// environment it runs with names it.
+    fn home_dir(&self) -> Option<PathBuf> {
+        crate::command::var(&self.process_env(), usage::HOME_VAR).map(PathBuf::from)
     }
 }
 
@@ -131,14 +180,14 @@ pub fn adapter(config: CodexConfig) -> Adapter<CodexBackend> {
 
 /// Checks Codex's version once per backend.
 async fn check_version(
-    program: &std::path::Path,
+    launch: &process::Launch,
     checked: &Mutex<Option<Result<(), String>>>,
 ) -> Result<(), crate::acp::Error> {
     let known = checked.lock().ok().and_then(|checked| checked.clone());
     let outcome = match known {
         Some(outcome) => outcome,
         None => {
-            let output = process::version(program).await?;
+            let output = process::version(&launch.program, &launch.env).await?;
             let outcome = version::check(&output).map(|_| ());
             if let Ok(mut checked) = checked.lock() {
                 *checked = Some(outcome.clone());
@@ -185,11 +234,7 @@ impl Backend for CodexBackend {
     }
 
     fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
-        let launch = process::Launch {
-            program: self.config.program.clone(),
-            args: self.config.args.clone(),
-            cwd: std::env::temp_dir(),
-        };
+        let launch = self.config.launch(std::env::temp_dir());
         Box::pin(async move {
             process::call(&launch, "account/logout", serde_json::Value::Null)
                 .await
@@ -203,11 +248,7 @@ impl Backend for CodexBackend {
         _cwd: Option<PathBuf>,
         title: String,
     ) -> BoxFuture<'static, Result<String, crate::acp::Error>> {
-        let launch = process::Launch {
-            program: self.config.program.clone(),
-            args: self.config.args.clone(),
-            cwd: std::env::temp_dir(),
-        };
+        let launch = self.config.launch(std::env::temp_dir());
         Box::pin(async move {
             let params = serde_json::json!({ "threadId": session.0, "name": title });
             process::call(&launch, "thread/name/set", params).await?;
@@ -219,17 +260,15 @@ impl Backend for CodexBackend {
         &self,
         query: ListQuery,
     ) -> BoxFuture<'static, Result<SessionPage, crate::acp::Error>> {
-        let config = self.config.clone();
+        let launch = self
+            .config
+            .launch(query.cwd.clone().unwrap_or_else(std::env::temp_dir));
+        let check = self.config.check_version;
         let checked = self.checked.clone();
         Box::pin(async move {
-            if config.check_version {
-                check_version(&config.program, &checked).await?;
+            if check {
+                check_version(&launch, &checked).await?;
             }
-            let launch = process::Launch {
-                program: config.program,
-                args: config.args,
-                cwd: query.cwd.clone().unwrap_or_else(std::env::temp_dir),
-            };
             let result = process::call(&launch, "thread/list", list::params(&query)).await?;
             Ok(list::page(&result))
         })
@@ -237,17 +276,14 @@ impl Backend for CodexBackend {
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let config = self.config.clone();
+        let launch = self.config.launch(open.cwd.clone());
+        let home = self.config.home_dir();
         let checked = self.checked.clone();
         let thread = self.thread(&open);
         Box::pin(async move {
             if config.check_version {
-                check_version(&config.program, &checked).await?;
+                check_version(&launch, &checked).await?;
             }
-            let launch = process::Launch {
-                program: config.program,
-                args: config.args,
-                cwd: open.cwd.clone(),
-            };
             let start = translate::Start {
                 cwd: open.cwd,
                 model: config.model,
@@ -258,7 +294,7 @@ impl Backend for CodexBackend {
                 check_sign_in: config.check_sign_in,
             };
             let mut codex = translate::Codex::new(start);
-            codex.set_account(usage::account(None));
+            codex.set_account(usage::account(home.as_deref()));
             let opened = process::open(&launch, codex).await?;
             let (commands, commanded) = mpsc::unbounded_channel();
             let (events, received) = mpsc::unbounded_channel();
