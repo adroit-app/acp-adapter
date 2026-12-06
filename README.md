@@ -1,6 +1,9 @@
 # acp-adapter
 
-Make coding agents speak the Agent Client Protocol, with the same
+[![crates.io](https://img.shields.io/crates/v/acp-adapter.svg?label=acp-adapter)](https://crates.io/crates/acp-adapter)
+
+Make coding agents speak the
+[Agent Client Protocol](https://agentclientprotocol.com), with the same
 capabilities whatever the agent.
 
 acp-adapter follows the idea of the Go
@@ -33,12 +36,16 @@ it.
 ## Install
 
 ```sh
+brew install adroit-app/tap/acp-adapter   # macOS (Apple silicon), Linux
 nix profile install github:adroit-app/acp-adapter
 # or, from source:
 cargo install --git https://github.com/adroit-app/acp-adapter acp-adapter-cli
 ```
 
-Either installs the `acp-adapter` binary. The library alone is on crates.io
+Each installs the `acp-adapter` binary. Each
+[release](https://github.com/adroit-app/acp-adapter/releases) also carries it
+prebuilt, with a `.sha256` per archive, for Linux (x86_64, aarch64), macOS
+(Apple silicon) and Windows (x86_64). The library alone is on crates.io
 (`cargo add acp-adapter`); the program is not.
 
 `acp-adapter claude` needs [Claude Code](https://docs.claude.com/en/docs/claude-code)
@@ -95,6 +102,7 @@ Enter the development shell with `nix develop` (or copy `.envrc.sample` to
 ```sh
 just fmt        # format every source
 just ci         # everything CI runs: format check, lint, tests, the stamp and the package
+just archive    # the release archive of the program for this host, into dist/
 just workflows  # lint and audit the workflow files, as CI does
 ```
 
@@ -103,10 +111,12 @@ just workflows  # lint and audit the workflow files, as CI does
 Write the notes and publish a GitHub release with a new tag `vX.Y.Z` on
 main. The release workflow stamps that version over the manifests' `0.0.0`,
 publishes the `acp-adapter` crate to crates.io through trusted publishing (no
-token is stored), and builds the flake from the tag so
+token is stored), builds the flake from the tag so
 `nix profile install github:adroit-app/acp-adapter/vX.Y.Z` reports the
-release. Nothing is committed for a release: the tag is the only record of
-the version.
+release, attaches the program's archives and their checksums to the release,
+and dispatches to [adroit-app/homebrew-tap](https://github.com/adroit-app/homebrew-tap),
+which moves `Formula/acp-adapter.rb` to them. Nothing is committed for a
+release: the tag is the only record of the version.
 
 Dependabot keeps the crates and the actions current, except
 `agent-client-protocol`, which moves by hand; a weekly workflow does the same

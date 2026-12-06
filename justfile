@@ -39,6 +39,12 @@ stamp-check:
 package:
     cargo package -p acp-adapter --allow-dirty
 
+# The program in the archive a release attaches, for this host, into dist/.
+# A release build: CI runs it so the archiving is not first tried on a
+# release. A release stamps the version first and builds outside Nix.
+archive version="0.0.0-ci":
+    scripts/archive.sh {{ version }}
+
 # Workflow files: syntax and expression errors, then security smells. CI runs
 # the same two in its own job, since Windows has neither.
 workflows:

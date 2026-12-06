@@ -1,12 +1,16 @@
 name: "Release"
 
 # Publishing a GitHub release (tag `vX.Y.Z`, notes written by hand) publishes
-# the library `acp-adapter` to crates.io at that version, and builds the flake
-# from the tag. Git holds `0.0.0` in the manifests; the tag is stamped over it
-# here, by the script `just stamp-check` runs on every pull request.
+# the library `acp-adapter` to crates.io at that version, builds the flake
+# from the tag, attaches the program `acp-adapter` prebuilt for each target
+# with its checksums, and then moves the Homebrew formula to them. The release
+# exists before its assets do: expect a few minutes with the notes up and
+# nothing attached. Git holds `0.0.0` in the manifests; the tag is stamped
+# over it here, by the script `just stamp-check` runs on every pull request.
 #
-# The program `acp-adapter-cli` is not published: crates.io's trusted
-# publishing cannot create a crate, and only `acp-adapter` is registered.
+# The program `acp-adapter-cli` is not published to crates.io: crates.io's
+# trusted publishing cannot create a crate, and only `acp-adapter` is
+# registered.
 
 on:
   release:
@@ -58,3 +62,107 @@ jobs:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
       ref: ${{ github.event.release.tag_name }}
+
+  # The program, prebuilt, in an archive per target, as `just archive` builds
+  # it on every pull request. Built with rustup, not Nix, so the binary never
+  # refers into /nix/store, and without caches, so nothing a pull request
+  # wrote can reach a published binary. Unsigned: the linker signs a macOS
+  # binary ad hoc, and Homebrew installs it without quarantine.
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 links against an older glibc, so the binary runs on more
+          # distributions.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
+      - name: Stamp the version
+        run: perl scripts/stamp-version.pl "${TAG#v}"
+      - name: Archive
+        run: scripts/archive.sh "${TAG#v}" "$TARGET" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # One job owns the upload, so the matrix builds cannot race, and the
+  # checksums are of exactly the bytes attached.
+  attach:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    outputs:
+      sha256: ${{ steps.formula.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          for f in acp-adapter-*; do
+            sha256sum "$f" > "$f.sha256"
+          done
+      # The archives the Homebrew formula installs, as `<target>=<sha256>`
+      # pairs. A release without one of them is not one.
+      - name: Find the formula's archives
+        id: formula
+        working-directory: dist
+        run: |
+          pairs=()
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            archive="acp-adapter-${TAG}-${target}.tar.gz"
+            if [ ! -f "$archive" ]; then
+              echo "::error::$archive was not built" >&2
+              exit 1
+            fi
+            pairs+=("${target}=$(cut -d' ' -f1 "$archive.sha256")")
+          done
+          echo "sha256=${pairs[*]}" >>"$GITHUB_OUTPUT"
+      # `gh release upload` only adds assets, so the notes written by hand are
+      # never touched. --clobber keeps a re-run from failing on an asset that
+      # is already there.
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber
+
+  # The tap moves Formula/acp-adapter.rb to the archives just attached. Only
+  # a token allowed to dispatch to adroit-app/homebrew-tap, an organization
+  # secret, can start its run.
+  homebrew:
+    needs: attach
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: peter-evans/repository-dispatch@v4
+        with:
+          token: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+          repository: adroit-app/homebrew-tap
+          event-type: update
+          client-payload: '{"file": "Formula/acp-adapter.rb", "version": "${{ github.event.release.tag_name }}", "sha256": "${{ needs.attach.outputs.sha256 }}"}'

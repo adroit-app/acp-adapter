@@ -56,6 +56,10 @@ jobs:
       - run: just ci
         env:
           CI: "1"
+      # The archive a release attaches for this OS, built as release.yml
+      # builds it, so a release is never the archiving's first run. Here in
+      # the development shell, where the release uses rustup.
+      - run: just archive
 
   # The package `nix profile install github:adroit-app/acp-adapter` installs,
   # built on each system the flake lists from the archive GitHub serves — the
