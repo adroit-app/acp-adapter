@@ -31,6 +31,7 @@ impl Backend for Keeping {
             logout: false,
             list_sessions: false,
             set_title: false,
+            fork_session: false,
         }
     }
 

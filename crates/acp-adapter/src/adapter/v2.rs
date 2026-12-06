@@ -51,6 +51,11 @@ enum Inbox {
         Box<v2::ResumeSessionRequest>,
         Responder<v2::ResumeSessionResponse>,
     ),
+    #[cfg(feature = "session-fork")]
+    Fork(
+        Box<v2::ForkSessionRequest>,
+        Responder<v2::ForkSessionResponse>,
+    ),
     Close(v2::CloseSessionRequest, Responder<v2::CloseSessionResponse>),
     List(
         Box<v2::ListSessionsRequest>,
@@ -95,6 +100,8 @@ enum Then {
         responder: Responder<v2::ResumeSessionResponse>,
         replay: bool,
     },
+    #[cfg(feature = "session-fork")]
+    Fork(Responder<v2::ForkSessionResponse>),
 }
 
 impl Then {
@@ -102,6 +109,8 @@ impl Then {
         match self {
             Then::New(responder) => responder.respond_with_error(error),
             Then::Resume { responder, .. } => responder.respond_with_error(error),
+            #[cfg(feature = "session-fork")]
+            Then::Fork(responder) => responder.respond_with_error(error),
         }
     }
 }
@@ -234,6 +243,14 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
             forward!(v2::SetSessionTitleRequest, Inbox::SetTitle),
             agent_client_protocol::on_receive_request!(),
         );
+        #[cfg(feature = "session-fork")]
+        let builder = builder.on_receive_request(
+            forward!(v2::ForkSessionRequest, |request, responder| Inbox::Fork(
+                Box::new(request),
+                responder
+            )),
+            agent_client_protocol::on_receive_request!(),
+        );
         builder
             .connect_with(client, async move |cx| {
                 let mut state = State {
@@ -347,6 +364,8 @@ impl<B: Backend> State<B> {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
             Inbox::New(request, responder) => self.new_session(*request, responder),
             Inbox::Resume(request, responder) => self.resume(*request, responder),
+            #[cfg(feature = "session-fork")]
+            Inbox::Fork(request, responder) => self.fork(*request, responder),
             Inbox::Opened(done) => self.opened(*done),
             Inbox::Close(request, responder) => {
                 let id = session_id(&request.session_id);
@@ -459,6 +478,7 @@ impl<B: Backend> State<B> {
             .is_some_and(|auth| auth.terminal.is_some());
         let info = self.backend.info();
         let titles = info.set_title;
+        let forks = info.fork_session;
         let mut implementation = v2::Implementation::new(info.name, info.version);
         if let Some(title) = info.title {
             implementation = implementation.title(title);
@@ -489,7 +509,8 @@ impl<B: Backend> State<B> {
         responder.respond(
             v2::InitializeResponse::new(request.protocol_version, implementation)
                 .capabilities(
-                    v2::AgentCapabilities::new().session(session_capabilities(titles, prompt)),
+                    v2::AgentCapabilities::new()
+                        .session(session_capabilities(titles, forks, prompt)),
                 )
                 .auth_methods(auth_methods)
                 .meta(revision_meta()),
@@ -506,6 +527,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: false,
+            fork: None,
             replay: false,
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
@@ -546,12 +568,38 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: true,
+            fork: None,
             replay,
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
         };
         self.open(open, Then::Resume { responder, replay })
+    }
+
+    /// `session/fork`: a new session with a copy of the session's history,
+    /// for an agent that forks.
+    #[cfg(feature = "session-fork")]
+    fn fork(
+        &mut self,
+        request: v2::ForkSessionRequest,
+        responder: Responder<v2::ForkSessionResponse>,
+    ) -> crate::acp::Result<()> {
+        if !self.backend.info().fork_session {
+            return responder.respond_with_error(crate::acp::Error::method_not_found());
+        }
+        let open = Open {
+            session_id: crate::adapter::server::fork_id(),
+            cwd: request.cwd.into_inner(),
+            mcp_servers: mcp_servers(&request.mcp_servers),
+            load: false,
+            fork: Some(session_id(&request.session_id)),
+            replay: true,
+            given_up: GivenUp::default(),
+            // v2 leaves the client's files and terminals to the agent.
+            client: crate::adapter::ClientSide::default(),
+        };
+        self.open(open, Then::Fork(responder))
     }
 
     /// `session/list`: the agent's own sessions when it lists them, with the
@@ -724,6 +772,16 @@ impl<B: Backend> State<B> {
                 }
                 self.tell(&id, idle())?;
                 responder.respond(v2::ResumeSessionResponse::new().config_options(config_options))
+            }
+            #[cfg(feature = "session-fork")]
+            Then::Fork(responder) => {
+                // The client learns the copy's id from the answer, so its
+                // history follows the answer rather than going before it.
+                responder.respond(
+                    v2::ForkSessionResponse::new(v2_session(&id)).config_options(config_options),
+                )?;
+                self.replay(&id)?;
+                self.tell(&id, idle())
             }
         }
     }
@@ -929,12 +987,20 @@ impl<B: Backend> State<B> {
 }
 
 /// The session capabilities a v2 client is told.
-fn session_capabilities(titles: bool, prompt: v2::PromptCapabilities) -> v2::SessionCapabilities {
+fn session_capabilities(
+    titles: bool,
+    forks: bool,
+    prompt: v2::PromptCapabilities,
+) -> v2::SessionCapabilities {
     let capabilities = v2::SessionCapabilities::new().prompt(prompt);
     #[cfg(feature = "session-title")]
     let capabilities = capabilities.title(titles.then(v2::SessionTitleCapabilities::new));
     #[cfg(not(feature = "session-title"))]
     let _ = titles;
+    #[cfg(feature = "session-fork")]
+    let capabilities = capabilities.fork(forks.then(v2::SessionForkCapabilities::new));
+    #[cfg(not(feature = "session-fork"))]
+    let _ = forks;
     capabilities
 }
 

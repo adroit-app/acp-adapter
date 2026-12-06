@@ -66,11 +66,25 @@ that keeps titles, and is advertised as `sessionCapabilities.title` for
 one; from then on the user's title wins over the agent's, and the agent keeps
 it for `session/load`, `session/resume` and `session/list`.
 
+## Forking
+
+On either version, `session/fork` opens a new session with a copy of a
+session's conversation, for an agent that forks; it is advertised as the
+session `fork` capability for one, and whether an agent forks is in its
+spec. The session forked is left as it is, whether it is open on this
+connection, running elsewhere or not running at all: the copy has an id of
+its own, given in the answer, and goes on apart from it. Once the fork is
+answered, the copy's history is replayed under the new id, as
+`session/load` replays it; on v2 the replay ends with `replay_complete`,
+and the session is then told it is idle. The whole session is copied. An
+agent that does not fork refuses `session/fork` with `-32601`.
+
 ## Config options
 
 On either version, a session offers the config options its agent has, in
-the `session/new`, `session/load` and `session/resume` responses; which an
-agent has is in its spec. `session/set_config_option` sets one through the
+the `session/new`, `session/load`, `session/resume` and `session/fork`
+responses; which an agent has is in its spec. `session/set_config_option`
+sets one through the
 agent and is answered with every option as it then stands. An option the
 session does not offer, or a value the option does not list, is refused
 with `-32602`, as is a change the agent refuses. An option the agent
@@ -86,4 +100,5 @@ answered as the agent answered; any other method is refused with `-32602`.
 
 ## Not served on v2
 
-`session/delete` and the draft features beyond the v2 baseline.
+`session/delete` and the draft features beyond the v2 baseline, but for
+`session/set_title` and `session/fork`.

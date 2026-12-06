@@ -701,6 +701,7 @@ pub fn describe(
         logout: capabilities["auth"]["logout"].is_object(),
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,
+        fork_session: false,
     })
 }
 

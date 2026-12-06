@@ -176,6 +176,7 @@ impl Backend for CodexBackend {
             logout: true,
             list_sessions: true,
             set_title: true,
+            fork_session: false,
         }
     }
 
@@ -287,6 +288,7 @@ mod tests {
             cwd: "/work".into(),
             mcp_servers: Vec::new(),
             load: false,
+            fork: None,
             replay: false,
             given_up: crate::adapter::GivenUp::default(),
             client: Default::default(),

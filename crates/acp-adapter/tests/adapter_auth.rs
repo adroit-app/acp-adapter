@@ -50,6 +50,7 @@ impl Backend for SigningIn {
             logout: false,
             list_sessions: false,
             set_title: false,
+            fork_session: false,
         }
     }
 

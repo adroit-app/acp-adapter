@@ -25,6 +25,9 @@ v2 = ["agent-client-protocol/unstable_protocol_v2"]
 # `session/set_title`, which the SDK serves only behind its
 # `unstable_session_set_title`, whose API may change in any minor release.
 session-title = ["agent-client-protocol/unstable_session_set_title"]
+# `session/fork`, which the SDK serves only behind its `unstable_session_fork`,
+# whose API may change in any minor release.
+session-fork = ["agent-client-protocol/unstable_session_fork"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

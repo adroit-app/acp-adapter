@@ -54,6 +54,9 @@ pub struct AgentInfo {
     pub list_sessions: bool,
     /// Whether [`Backend::set_title`] keeps a title the user sets.
     pub set_title: bool,
+    /// Whether [`Backend::open`] forks a session the agent has a history of
+    /// ([`Open::fork`], `session/fork`).
+    pub fork_session: bool,
 }
 
 /// A session the backend is asked to open.
@@ -65,6 +68,12 @@ pub struct Open {
     /// Whether the session continues one the agent has a history of
     /// (`session/load`), rather than starting new.
     pub load: bool,
+    /// The session a new session is forked from (`session/fork`), when
+    /// [`AgentInfo::fork_session`] says the backend forks: the new session
+    /// starts with a copy of that session's history, which the client is
+    /// given, and that session is left as it is. A backend whose agent names
+    /// its sessions itself gives the copy's id in [`Opened::session_id`].
+    pub fork: Option<SessionId>,
     /// With `load`, whether the client is given the session's history. A
     /// backend whose agent can continue a session without replaying it may
     /// do so when it is not.
@@ -121,7 +130,8 @@ pub struct AgentLink {
 #[derive(Debug)]
 pub struct Opened {
     pub link: AgentLink,
-    /// The session's history, replayed to the client on `session/load`.
+    /// The session's history, replayed to the client on `session/load` and
+    /// `session/fork`.
     pub history: Vec<(SessionId, SessionUpdate)>,
     /// The ids of the prompts the history holds.
     pub prompts: Vec<PromptId>,
@@ -444,6 +454,18 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                 },
                 agent_client_protocol::on_receive_request!(),
             );
+        #[cfg(feature = "session-fork")]
+        let builder = builder.on_receive_request(
+            {
+                let inbox = inbox.clone();
+                async move |request: agent_client_protocol::v1::schema::ForkSessionRequest,
+                            responder,
+                            _cx| {
+                    deliver(&inbox, Inbox::Fork(Box::new(request), responder))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
         let builder = builder.on_receive_request(
             {
                 let backend = self.backend.clone();
@@ -532,6 +554,11 @@ enum Inbox {
     Initialize(Box<InitializeRequest>, Responder<InitializeResponse>),
     New(Box<NewSessionRequest>, Responder<NewSessionResponse>),
     Load(Box<LoadSessionRequest>, Responder<LoadSessionResponse>),
+    #[cfg(feature = "session-fork")]
+    Fork(
+        Box<agent_client_protocol::v1::schema::ForkSessionRequest>,
+        Responder<agent_client_protocol::v1::schema::ForkSessionResponse>,
+    ),
     Prompt(PromptRequest, Responder<PromptResponse>),
     SetConfig(
         SetSessionConfigOptionRequest,
@@ -567,6 +594,8 @@ struct Opening {
 enum Then {
     New(Responder<NewSessionResponse>),
     Load(Responder<LoadSessionResponse>),
+    #[cfg(feature = "session-fork")]
+    Fork(Responder<agent_client_protocol::v1::schema::ForkSessionResponse>),
 }
 
 impl Then {
@@ -574,6 +603,8 @@ impl Then {
         match self {
             Then::New(responder) => responder.respond_with_error(error),
             Then::Load(responder) => responder.respond_with_error(error),
+            #[cfg(feature = "session-fork")]
+            Then::Fork(responder) => responder.respond_with_error(error),
         }
     }
 }
@@ -609,6 +640,24 @@ impl<B: Backend> State<B> {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
             Inbox::New(request, responder) => self.new_session(*request, responder),
             Inbox::Load(request, responder) => self.load_session(*request, responder),
+            #[cfg(feature = "session-fork")]
+            Inbox::Fork(request, responder) => {
+                if !self.backend.info().fork_session {
+                    responder.respond_with_error(agent_client_protocol::Error::method_not_found())
+                } else {
+                    let open = Open {
+                        session_id: fork_id(),
+                        cwd: request.cwd,
+                        mcp_servers: request.mcp_servers,
+                        load: false,
+                        fork: Some(request.session_id),
+                        replay: true,
+                        given_up: GivenUp::default(),
+                        client: self.client.clone(),
+                    };
+                    self.open(open, Then::Fork(responder))
+                }
+            }
             Inbox::Opened(done) => self.opened(*done),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
             Inbox::SetConfig(request, responder) => self.set_config_option(request, responder),
@@ -749,6 +798,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: false,
+            fork: None,
             replay: false,
             given_up: GivenUp::default(),
             client: self.client.clone(),
@@ -766,6 +816,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: true,
+            fork: None,
             replay: true,
             given_up: GivenUp::default(),
             client: self.client.clone(),
@@ -871,6 +922,20 @@ impl<B: Backend> State<B> {
                     LoadSessionResponse::new()
                         .config_options((!config_options.is_empty()).then_some(config_options)),
                 )
+            }
+            #[cfg(feature = "session-fork")]
+            Then::Fork(responder) => {
+                // The client learns the copy's id from the answer, so its
+                // history follows the answer rather than going before it.
+                responder.respond(
+                    agent_client_protocol::v1::schema::ForkSessionResponse::new(session_id)
+                        .config_options((!config_options.is_empty()).then_some(config_options)),
+                )?;
+                for (session, update) in history {
+                    self.cx
+                        .send_notification(SessionNotification::new(session, update))?;
+                }
+                Ok(())
             }
         }
     }
@@ -1017,7 +1082,19 @@ fn session_capabilities(info: &AgentInfo) -> SessionCapabilities {
         info.set_title
             .then(agent_client_protocol::v1::schema::SessionTitleCapabilities::new),
     );
+    #[cfg(feature = "session-fork")]
+    let capabilities = capabilities.fork(
+        info.fork_session
+            .then(agent_client_protocol::v1::schema::SessionForkCapabilities::new),
+    );
     capabilities
+}
+
+/// The id proposed for a fork. It is never the id a backend would hand out
+/// for a new session, which may be one the backend was told to continue.
+#[cfg(feature = "session-fork")]
+pub(crate) fn fork_id() -> SessionId {
+    SessionId::new(uuid::Uuid::new_v4().to_string())
 }
 
 #[cfg(feature = "session-title")]

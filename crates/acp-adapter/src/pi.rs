@@ -151,6 +151,7 @@ impl Backend for PiBackend {
             logout: false,
             list_sessions: true,
             set_title: false,
+            fork_session: false,
         }
     }
 
