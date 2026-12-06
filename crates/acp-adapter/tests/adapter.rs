@@ -32,6 +32,30 @@ struct Scripted {
     /// The id the agent gives every session it opens, when it names them
     /// itself.
     names: Option<&'static str>,
+    /// The folder a session opened in never finishes opening.
+    stall: Option<&'static str>,
+    /// How many stalled openings are still alive, so a test sees them dropped.
+    stalled: Arc<std::sync::atomic::AtomicUsize>,
+    /// The folder whose `open` call itself blocks until told.
+    block: Option<(&'static str, Arc<Mutex<std::sync::mpsc::Receiver<()>>>)>,
+    /// The folder whose opening finishes only when told.
+    gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+}
+
+/// Counts a stalled opening while it lives.
+struct Stalled(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Stalled {
+    fn new(count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Backend for Scripted {
@@ -83,6 +107,29 @@ impl Backend for Scripted {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
+        if let Some((cwd, release)) = &self.block
+            && open.cwd == std::path::Path::new(cwd)
+        {
+            let _ = release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15));
+        }
+        if self
+            .stall
+            .is_some_and(|stall| open.cwd == std::path::Path::new(stall))
+        {
+            let alive = Stalled::new(self.stalled.clone());
+            return Box::pin(async move {
+                let _alive = alive;
+                std::future::pending().await
+            });
+        }
+        let gate = self
+            .gate
+            .as_ref()
+            .filter(|(cwd, _)| open.cwd == std::path::Path::new(cwd))
+            .map(|(_, gate)| gate.clone());
         let (commands, mut commanded) = mpsc::unbounded_channel::<AgentCommand>();
         let (events, received) = mpsc::unbounded_channel();
         let (finish, mut finished) = mpsc::unbounded_channel::<()>();
@@ -164,6 +211,9 @@ impl Backend for Scripted {
             }
         });
         Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             Ok(Opened {
                 link: AgentLink {
                     commands,
@@ -185,6 +235,10 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             finish: finish.clone(),
             logged_out: Arc::new(Mutex::new(false)),
             names: None,
+            stall: None,
+            stalled: Arc::default(),
+            block: None,
+            gate: None,
         },
         finish,
     )
@@ -393,6 +447,39 @@ async fn a_prompt_sent_during_a_turn_is_listed_held_and_can_be_withdrawn() {
 }
 
 #[tokio::test]
+async fn a_session_still_opening_holds_up_no_other_session() {
+    let (mut backend, _) = scripted(false);
+    backend.stall = Some("/stall");
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let open = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        let _opening = cx.send_request(NewSessionRequest::new("/stall"));
+        let listed = cx
+            .send_request(QueueListRequest {
+                session_id: open.session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        assert!(listed.prompts.is_empty());
+        let response = cx
+            .send_request(PromptRequest::new(open.session_id, vec!["hello".into()]))
+            .block_task()
+            .await?;
+        assert_eq!(response.stop_reason, StopReason::EndTurn);
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
 async fn a_prompt_for_a_session_never_opened_is_an_error() {
     let (backend, _) = scripted(false);
     let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
@@ -510,4 +597,63 @@ async fn a_v1_client_lists_the_sessions_the_agent_has_a_history_of() {
         .await
         .expect("timed out")
         .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_backend_slow_to_start_opening_holds_up_no_other_session() {
+    let (mut backend, _) = scripted(false);
+    let (release, released) = std::sync::mpsc::channel();
+    backend.block = Some(("/slow", Arc::new(Mutex::new(released))));
+    let client = Client
+        .v1()
+        .connect_with(Adapter::new(backend), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let open = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            let _opening = cx.send_request(NewSessionRequest::new("/slow"));
+            cx.send_request(PromptRequest::new(open.session_id, vec!["hello".into()]))
+                .block_task()
+                .await?;
+            let _ = release.send(());
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_session_still_opening_ends_with_its_connection() {
+    let (mut backend, _) = scripted(false);
+    backend.stall = Some("/stall");
+    let stalled = backend.stalled.clone();
+    let held = stalled.clone();
+    let client = Client
+        .v1()
+        .connect_with(Adapter::new(backend), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let _opening = cx.send_request(NewSessionRequest::new("/stall"));
+            while held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stalled.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an opening outlived its connection");
 }

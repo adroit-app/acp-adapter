@@ -137,15 +137,11 @@ impl Backend for ClaudeBackend {
         cwd: Option<PathBuf>,
         title: String,
     ) -> BoxFuture<'static, Result<String, crate::acp::Error>> {
-        let found = self.config_dir().and_then(|dir| {
-            transcript::find(
-                &dir,
-                cwd.as_deref().unwrap_or(std::path::Path::new("/")),
-                &session.0,
-            )
-        });
+        let config_dir = self.config_dir();
         let pending = self.pending_titles.clone();
         Box::pin(async move {
+            let cwd = cwd.unwrap_or_else(|| PathBuf::from("/"));
+            let found = find_transcript(config_dir, cwd, &session).await;
             match found {
                 Some(path) => process::append_title(&path, &session.0, &title)
                     .await
@@ -163,13 +159,12 @@ impl Backend for ClaudeBackend {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
-        let found = self
-            .config_dir()
-            .and_then(|dir| transcript::find(&dir, &open.cwd, &open.session_id.0));
         let config = self.config.clone();
         let config_dir = self.config_dir();
         let pending_titles = self.pending_titles.clone();
         Box::pin(async move {
+            let found =
+                find_transcript(config_dir.clone(), open.cwd.clone(), &open.session_id).await;
             if config.check_sign_in
                 && process::sign_in(&config.program).await == auth::SignIn::SignedOut
             {
@@ -181,10 +176,14 @@ impl Backend for ClaudeBackend {
                     let jsonl = tokio::fs::read_to_string(path).await.map_err(|error| {
                         crate::acp::Error::internal_error().data(error.to_string())
                     })?;
-                    (
-                        transcript::read(&open.session_id, &open.cwd, &jsonl),
-                        transcript::title(&jsonl),
-                    )
+                    let (session, cwd) = (open.session_id.clone(), open.cwd.clone());
+                    off_the_runtime(move || {
+                        (
+                            transcript::read(&session, &cwd, &jsonl),
+                            transcript::title(&jsonl),
+                        )
+                    })
+                    .await?
                 }
                 (None, true) => {
                     return Err(crate::acp::Error::invalid_params()
@@ -212,7 +211,8 @@ impl Backend for ClaudeBackend {
             }
             // The commands a client completes from until Claude Code runs and
             // says its own.
-            let known = commands::known(config_dir.as_deref(), &open.cwd);
+            let (dir, cwd) = (config_dir.clone(), open.cwd.clone());
+            let known = off_the_runtime(move || commands::known(dir.as_deref(), &cwd)).await?;
             let _ = events.send(AgentEvent::Update {
                 session: open.session_id.clone(),
                 update: SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
@@ -234,4 +234,29 @@ impl Backend for ClaudeBackend {
             })
         })
     }
+}
+
+/// Runs `work`, which reads the disk or parses at length, on the blocking
+/// pool, so that it holds up no task of the runtime the adapter serves on.
+async fn off_the_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, crate::acp::Error> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))
+}
+
+/// Where the transcript of `session` is, looked for on the blocking pool:
+/// the search resolves paths and reads directories, which may be slow.
+async fn find_transcript(
+    config_dir: Option<PathBuf>,
+    cwd: PathBuf,
+    session: &SessionId,
+) -> Option<PathBuf> {
+    let dir = config_dir?;
+    let session = session.0.to_string();
+    tokio::task::spawn_blocking(move || transcript::find(&dir, &cwd, &session))
+        .await
+        .ok()
+        .flatten()
 }

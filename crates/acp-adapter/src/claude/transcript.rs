@@ -29,10 +29,31 @@ pub fn escape(cwd: &Path) -> String {
         .collect()
 }
 
+/// Whether `session` is one plain file name on every platform: one normal
+/// path component, and none of the separators, drive or device prefixes
+/// (`C:`, `\\?\`) Windows reads into a name, which make a join leave the
+/// directory it was made under.
+fn names_a_file(session: &str) -> bool {
+    use std::path::Component;
+    if session.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(session).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None) if name == session
+    )
+}
+
 /// Where the transcript of `session`, started in `cwd`, is, if it exists.
 /// Claude Code names the directory after the real path of `cwd`; a session
-/// started elsewhere is found by its file name.
+/// started elsewhere is found by its file name. A session id that is not a
+/// bare file name (Claude Code's are UUIDs) names no transcript, so an id a
+/// client sends never reaches outside the projects directory.
 pub fn find(config: &Path, cwd: &Path, session: &str) -> Option<PathBuf> {
+    if !names_a_file(session) {
+        return None;
+    }
     let projects = config.join("projects");
     let file = format!("{session}.jsonl");
     let mut candidates = vec![projects.join(escape(cwd)).join(&file)];
@@ -232,6 +253,41 @@ mod tests {
             Some(elsewhere.join("s1.jsonl"))
         );
         assert_eq!(find(config.path(), Path::new("/work"), "s2"), None);
+    }
+
+    #[test]
+    fn a_session_id_that_is_a_path_finds_no_transcript_outside_the_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let project = config.join("projects").join("-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(root.path().join("victim.jsonl"), "").unwrap();
+        std::fs::write(project.join("s1.jsonl"), "").unwrap();
+        let outside = root.path().join("victim");
+        assert_eq!(
+            find(&config, Path::new("/work"), &outside.to_string_lossy()),
+            None
+        );
+        assert_eq!(find(&config, Path::new("/work"), "../../victim"), None);
+        assert_eq!(find(&config, Path::new("/work"), ".."), None);
+        assert_eq!(find(&config, Path::new("/work"), ""), None);
+        // Paths as Windows reads them name no file on any host.
+        for id in [
+            "C:victim",
+            "C:",
+            r"\\?\C:\victim",
+            r"\\server\share\victim",
+            r"..\victim",
+            "a/b",
+        ] {
+            assert!(!names_a_file(id), "{id}");
+        }
+        assert!(names_a_file("0d3c2a9e-5b8f-4e0c-9a51-7f2e6b1c4d3a"));
+        assert!(names_a_file("s1"));
+        assert_eq!(
+            find(&config, Path::new("/work"), "s1"),
+            Some(project.join("s1.jsonl"))
+        );
     }
 
     #[test]

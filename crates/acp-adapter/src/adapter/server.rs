@@ -97,6 +97,11 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Opens the agent for a session.
+    ///
+    /// The adapter calls this on the blocking pool, so the call may do
+    /// blocking work before it returns the future. The future runs on the
+    /// async runtime with the connection's other tasks and must not block:
+    /// it does blocking IO with `tokio::task::spawn_blocking` or async IO.
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, agent_client_protocol::Error>>;
 
     /// Signs the agent out (`logout`), when [`AgentInfo::logout`] says it can.
@@ -348,6 +353,8 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                     view: ClientView::default(),
                     elicitation: false,
                     sessions: HashMap::new(),
+                    opening: HashMap::new(),
+                    generation: 0,
                     prompts: HashMap::new(),
                     next_request: 0,
                 };
@@ -390,9 +397,35 @@ enum Inbox {
         agent_client_protocol::v1::schema::SetSessionTitleRequest,
         Responder<agent_client_protocol::v1::schema::SetSessionTitleResponse>,
     ),
+    /// The backend finished opening a session, off the receive loop.
+    Opened(Box<Done>),
     /// The user's title was kept; the session takes it.
     #[cfg(feature = "session-title")]
     Retitled(SessionId, String),
+}
+
+/// A session the backend is opening, and the request that waits on it.
+struct Opening {
+    /// Tells this opening from a later one under the same id.
+    generation: u64,
+    then: Then,
+    /// The task opening it, which ends with the connection.
+    _task: Aborting,
+}
+
+/// The request an opening session answers once open.
+enum Then {
+    New(Responder<NewSessionResponse>),
+    Load(Responder<LoadSessionResponse>),
+}
+
+impl Then {
+    fn fail(self, error: agent_client_protocol::Error) -> agent_client_protocol::Result<()> {
+        match self {
+            Then::New(responder) => responder.respond_with_error(error),
+            Then::Load(responder) => responder.respond_with_error(error),
+        }
+    }
 }
 
 struct Live {
@@ -408,6 +441,9 @@ struct State<B> {
     /// The client takes form elicitations.
     elicitation: bool,
     sessions: HashMap<SessionId, Live>,
+    /// Sessions the backend is still opening, by the id they were asked under.
+    opening: HashMap<SessionId, Opening>,
+    generation: u64,
     prompts: HashMap<RequestId, Responder<PromptResponse>>,
     next_request: u64,
 }
@@ -416,8 +452,9 @@ impl<B: Backend> State<B> {
     async fn handle(&mut self, message: Inbox) {
         let result = match message {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
-            Inbox::New(request, responder) => self.new_session(*request, responder).await,
-            Inbox::Load(request, responder) => self.load_session(*request, responder).await,
+            Inbox::New(request, responder) => self.new_session(*request, responder),
+            Inbox::Load(request, responder) => self.load_session(*request, responder),
+            Inbox::Opened(done) => self.opened(*done),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
             Inbox::Cancel(notification) => {
                 self.with_session(&notification.session_id, Session::cancel);
@@ -547,25 +584,21 @@ impl<B: Backend> State<B> {
         )
     }
 
-    async fn new_session(
+    fn new_session(
         &mut self,
         request: NewSessionRequest,
         responder: Responder<NewSessionResponse>,
     ) -> agent_client_protocol::Result<()> {
-        let session_id = self.backend.new_session_id();
         let open = Open {
-            session_id: session_id.clone(),
+            session_id: self.backend.new_session_id(),
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: false,
         };
-        match self.open(open).await {
-            Ok((session_id, _)) => responder.respond(NewSessionResponse::new(session_id)),
-            Err(error) => responder.respond_with_error(error),
-        }
+        self.open(open, Then::New(responder))
     }
 
-    async fn load_session(
+    fn load_session(
         &mut self,
         request: LoadSessionRequest,
         responder: Responder<LoadSessionResponse>,
@@ -576,35 +609,57 @@ impl<B: Backend> State<B> {
             mcp_servers: request.mcp_servers,
             load: true,
         };
-        match self.open(open).await {
-            Ok((_, history)) => {
-                for (session, update) in history {
-                    self.cx
-                        .send_notification(SessionNotification::new(session, update))?;
-                }
-                responder.respond(LoadSessionResponse::new())
-            }
-            Err(error) => responder.respond_with_error(error),
-        }
+        self.open(open, Then::Load(responder))
     }
 
-    /// Opens a session on the backend and starts listening to its agent.
-    /// Gives the session's id and the history to replay, already routed for
-    /// the client.
-    async fn open(
-        &mut self,
-        open: Open,
-    ) -> Result<(SessionId, Vec<(SessionId, SessionUpdate)>), agent_client_protocol::Error> {
-        if self.sessions.contains_key(&open.session_id) {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("session {} is already open", open.session_id.0)));
-        }
+    /// Asks the backend to open a session. Starting an agent can take long,
+    /// so it runs off the receive loop and comes back as [`Inbox::Opened`];
+    /// the other sessions are served meanwhile.
+    fn open(&mut self, open: Open, then: Then) -> agent_client_protocol::Result<()> {
         let proposed = open.session_id.clone();
-        let opened = self.backend.open(open).await?;
+        if self.sessions.contains_key(&proposed) || self.opening.contains_key(&proposed) {
+            return then.fail(already_open(&proposed));
+        }
+        self.generation += 1;
+        let inbox = self.inbox.clone();
+        let task = spawn_open(&self.backend, open, self.generation, move |done| {
+            let _ = inbox.send(Inbox::Opened(Box::new(done)));
+        });
+        let opening = Opening {
+            generation: self.generation,
+            then,
+            _task: task,
+        };
+        self.opening.insert(proposed, opening);
+        Ok(())
+    }
+
+    /// Takes in a session the backend opened, starts listening to its
+    /// agent, and answers the request that opened it.
+    fn opened(
+        &mut self,
+        Done {
+            proposed,
+            generation,
+            opened,
+        }: Done,
+    ) -> agent_client_protocol::Result<()> {
+        if self
+            .opening
+            .get(&proposed)
+            .is_none_or(|opening| opening.generation != generation)
+        {
+            // Its request was given up; the agent it opened ends with it.
+            return Ok(());
+        }
+        let then = self.opening.remove(&proposed).expect("just found").then;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => return then.fail(error),
+        };
         let session_id = opened.session_id.clone().unwrap_or(proposed);
         if self.sessions.contains_key(&session_id) {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("session {} is already open", session_id.0)));
+            return then.fail(already_open(&session_id));
         }
         let mut session = Session::new(session_id.clone(), self.view);
         session.remember(opened.prompts);
@@ -635,7 +690,16 @@ impl<B: Backend> State<B> {
         });
         self.sessions
             .insert(session_id.clone(), Live { session, commands });
-        Ok((session_id, history))
+        match then {
+            Then::New(responder) => responder.respond(NewSessionResponse::new(session_id)),
+            Then::Load(responder) => {
+                for (session, update) in history {
+                    self.cx
+                        .send_notification(SessionNotification::new(session, update))?;
+                }
+                responder.respond(LoadSessionResponse::new())
+            }
+        }
     }
 
     fn prompt(
@@ -780,6 +844,56 @@ pub(crate) fn keep_title<B: Backend + ?Sized>(
 
 fn no_session(id: &SessionId) -> agent_client_protocol::Error {
     agent_client_protocol::Error::invalid_params().data(format!("no session {} is open", id.0))
+}
+
+/// A backend's opening of a session, as it finished.
+pub(crate) struct Done {
+    pub(crate) proposed: SessionId,
+    pub(crate) generation: u64,
+    pub(crate) opened: Result<Opened, agent_client_protocol::Error>,
+}
+
+/// A task that is aborted when dropped, so that an opening ends with the
+/// connection that asked for it.
+pub(crate) struct Aborting(tokio::task::AbortHandle);
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Opens a session on the backend in a task of its own, off the receive
+/// loop. The call itself, whose synchronous part may look through the disk,
+/// runs on the blocking pool, so it holds up nothing even on a runtime of one
+/// thread; the opening it returns runs in the task. `done` is given the
+/// outcome.
+pub(crate) fn spawn_open<B: Backend>(
+    backend: &Arc<B>,
+    open: Open,
+    generation: u64,
+    done: impl FnOnce(Done) + Send + 'static,
+) -> Aborting {
+    let backend = backend.clone();
+    let proposed = open.session_id.clone();
+    let task = tokio::spawn(async move {
+        let opened = match tokio::task::spawn_blocking(move || backend.open(open)).await {
+            Ok(opening) => opening.await,
+            Err(error) => {
+                Err(agent_client_protocol::Error::internal_error().data(error.to_string()))
+            }
+        };
+        done(Done {
+            proposed,
+            generation,
+            opened,
+        });
+    });
+    Aborting(task.abort_handle())
+}
+
+fn already_open(id: &SessionId) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(format!("session {} is already open", id.0))
 }
 
 /// Asks the client `question` and waits for the answer. A client that fails

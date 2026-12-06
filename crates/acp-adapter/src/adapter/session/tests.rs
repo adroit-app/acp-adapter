@@ -911,3 +911,29 @@ fn a_session_titled_already_keeps_its_title_when_a_prompt_is_taken() {
         "an unchanged title is not told again"
     );
 }
+
+#[test]
+fn a_keyed_prompt_cancelled_before_the_agent_took_it_may_be_resent() {
+    let mut session = session();
+    session.prompt(RequestId(1), keyed("x", "k"));
+    session.cancel();
+    session.agent(AgentEvent::Exited);
+    let again = session.prompt(RequestId(2), keyed("x", "k"));
+    assert_eq!(sent(&again).len(), 1, "it never ran, so its key is unused");
+}
+
+#[test]
+fn v2_a_keyed_prompt_taken_then_failed_for_a_sign_in_is_answered_with_its_message_id() {
+    let mut session = v2();
+    let first = sent(&session.prompt(RequestId(1), keyed("x", "k")))[0]
+        .0
+        .clone();
+    session.agent(AgentEvent::Taken { id: first.clone() });
+    session.agent(signed_out());
+    let again = session.prompt(RequestId(2), keyed("x", "k"));
+    assert!(
+        sent(&again).is_empty(),
+        "it was inserted, so it is not inserted again"
+    );
+    assert_eq!(responses(&again), [(2, Outcome::Inserted(first))]);
+}

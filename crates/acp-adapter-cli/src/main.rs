@@ -94,7 +94,7 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(login_first(std::env::args_os().collect()));
     if let Some(Agent::Claude {
         login: true,
         console,
@@ -228,6 +228,38 @@ async fn login((program, args): (PathBuf, Vec<String>)) -> ExitCode {
     }
 }
 
+/// The arguments with a login a client appended moved before the agent's own.
+/// A client signs in by appending a login method's arguments to the command
+/// it starts the adapter with; when that command ends in `-- <agent args>…`,
+/// they land after the `--`, where they would go to the agent. An agent run
+/// with `--wrap` offers its own login methods, so its arguments stay as they are.
+fn login_first(mut args: Vec<OsString>) -> Vec<OsString> {
+    if !args
+        .get(1)
+        .is_some_and(|agent| agent == "claude" || agent == "codex")
+    {
+        return args;
+    }
+    let Some(dash) = args.iter().position(|arg| arg == "--") else {
+        return args;
+    };
+    let tail = &args[dash + 1..];
+    let login = [
+        ["--login"].as_slice(),
+        &["--login", "--console"],
+        &["--login", "--device-auth"],
+    ]
+    .into_iter()
+    .filter(|login| tail.len() >= login.len() && tail[tail.len() - login.len()..] == **login)
+    .map(<[&str]>::len)
+    .max();
+    if let Some(len) = login {
+        let moved: Vec<OsString> = args.drain(args.len() - len..).collect();
+        args.splice(dash..dash, moved);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +341,48 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["acp-adapter", "codex", "--device-auth"]).is_err());
+    }
+
+    #[test]
+    fn login_arguments_a_client_appends_after_the_agent_s_own_arguments_still_sign_in() {
+        let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let cli = Cli::try_parse_from(login_first(args(&[
+            "acp-adapter",
+            "codex",
+            "--",
+            "-c",
+            "x=1",
+            "--login",
+            "--device-auth",
+        ])))
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Codex { login: true, device_auth: true, args, .. }) if args == ["-c", "x=1"]
+        ));
+        let cli = Cli::try_parse_from(login_first(args(&[
+            "acp-adapter",
+            "claude",
+            "--",
+            "--verbose",
+            "--login",
+        ])))
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Claude { login: true, console: false, args, .. }) if args == ["--verbose"]
+        ));
+        let kept = args(&["acp-adapter", "codex", "--", "--login", "x"]);
+        assert_eq!(
+            login_first(kept.clone()),
+            kept,
+            "only a trailing login moves"
+        );
+        let wrapped = args(&["acp-adapter", "--wrap", "--", "gemini", "--acp", "--login"]);
+        assert_eq!(
+            login_first(wrapped.clone()),
+            wrapped,
+            "a wrapped agent signs in itself"
+        );
     }
 }

@@ -24,7 +24,9 @@ use crate::adapter::ext::{
     HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
     QueueRemoveRequest, QueueRemoveResponse,
 };
-use crate::adapter::server::{AgentLink, Backend, Open, choice_elicitation, revision_meta};
+use crate::adapter::server::{
+    Aborting, AgentLink, Backend, Done, Open, choice_elicitation, revision_meta, spawn_open,
+};
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
 };
@@ -64,9 +66,39 @@ enum Inbox {
         v2::SetSessionTitleRequest,
         Responder<v2::SetSessionTitleResponse>,
     ),
+    /// The backend finished opening a session, off the receive loop.
+    Opened(Box<Done>),
     /// The user's title was kept; the session takes it.
     #[cfg(feature = "session-title")]
     Retitled(v1::SessionId, String),
+}
+
+/// A session the backend is opening, and the request that waits on it.
+struct Opening {
+    /// Tells this opening from a later one under the same id.
+    generation: u64,
+    cwd: PathBuf,
+    then: Then,
+    /// The task opening it, which ends with the connection or a close.
+    _task: Aborting,
+}
+
+/// The request an opening session answers once open.
+enum Then {
+    New(Responder<v2::NewSessionResponse>),
+    Resume {
+        responder: Responder<v2::ResumeSessionResponse>,
+        replay: bool,
+    },
+}
+
+impl Then {
+    fn fail(self, error: crate::acp::Error) -> crate::acp::Result<()> {
+        match self {
+            Then::New(responder) => responder.respond_with_error(error),
+            Then::Resume { responder, .. } => responder.respond_with_error(error),
+        }
+    }
 }
 
 fn deliver(inbox: &mpsc::UnboundedSender<Inbox>, message: Inbox) -> crate::acp::Result<()> {
@@ -177,6 +209,8 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     inbox,
                     elicitation: false,
                     sessions: HashMap::new(),
+                    opening: HashMap::new(),
+                    generation: 0,
                     prompts: HashMap::new(),
                     next_request: 0,
                 };
@@ -199,6 +233,11 @@ struct Live {
     session: Session,
     commands: mpsc::UnboundedSender<AgentCommand>,
     cwd: PathBuf,
+    /// What the session said on this connection, replayed to a client that
+    /// resumes it from the start while it is open.
+    history: Vec<(v1::SessionId, v2::SessionUpdate)>,
+    /// Its foreground state as last told, told again on a resume.
+    activity: Activity,
 }
 
 struct State<B> {
@@ -207,6 +246,9 @@ struct State<B> {
     inbox: mpsc::UnboundedSender<Inbox>,
     elicitation: bool,
     sessions: HashMap<v1::SessionId, Live>,
+    /// Sessions the backend is still opening, by the id they were asked under.
+    opening: HashMap<v1::SessionId, Opening>,
+    generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
     next_request: u64,
 }
@@ -227,6 +269,10 @@ fn v2_session(id: &v1::SessionId) -> v2::SessionId {
 
 fn not_found(id: &v1::SessionId) -> crate::acp::Error {
     v2::Error::session_not_found(v2_session(id)).into()
+}
+
+fn already_open(id: &v1::SessionId) -> crate::acp::Error {
+    crate::acp::Error::invalid_params().data(format!("session {} is already open", id.0))
 }
 
 /// A v2 prompt's content as the v1 blocks translations take. The block
@@ -264,10 +310,19 @@ impl<B: Backend> State<B> {
     async fn handle(&mut self, message: Inbox) {
         let result = match message {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
-            Inbox::New(request, responder) => self.new_session(*request, responder).await,
-            Inbox::Resume(request, responder) => self.resume(*request, responder).await,
+            Inbox::New(request, responder) => self.new_session(*request, responder),
+            Inbox::Resume(request, responder) => self.resume(*request, responder),
+            Inbox::Opened(done) => self.opened(*done),
             Inbox::Close(request, responder) => {
                 let id = session_id(&request.session_id);
+                if let Some(opening) = self.opening.remove(&id) {
+                    // Dropping it stops the opening; the agent it may yet
+                    // open ends with it.
+                    let _ = opening.then.fail(
+                        crate::acp::Error::request_cancelled()
+                            .data("the session was closed while it opened"),
+                    );
+                }
                 self.with_session(&id, Session::close);
                 // Dropping the link ends the agent's process.
                 self.sessions.remove(&id);
@@ -403,76 +458,52 @@ impl<B: Backend> State<B> {
         )
     }
 
-    async fn new_session(
+    fn new_session(
         &mut self,
         request: v2::NewSessionRequest,
         responder: Responder<v2::NewSessionResponse>,
     ) -> crate::acp::Result<()> {
-        let id = self.backend.new_session_id();
         let open = Open {
-            session_id: id.clone(),
+            session_id: self.backend.new_session_id(),
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: false,
         };
-        match self.open(open).await {
-            Ok((id, _)) => {
-                responder.respond(v2::NewSessionResponse::new(v2_session(&id)))?;
-                self.tell(
-                    &id,
-                    Activity::Idle(Ending::Stopped(v1::StopReason::EndTurn)),
-                )
-            }
-            Err(error) => responder.respond_with_error(error),
-        }
+        self.open(open, Then::New(responder))
     }
 
-    async fn resume(
+    fn resume(
         &mut self,
         request: v2::ResumeSessionRequest,
         responder: Responder<v2::ResumeSessionResponse>,
     ) -> crate::acp::Result<()> {
-        let id = session_id(&request.session_id);
-        let replay = request.replay_from.is_some();
-        if self.sessions.contains_key(&id) {
-            // Already open on this connection: only the current state.
-            let busy = self
-                .sessions
-                .get(&id)
-                .is_some_and(|live| live.session.busy());
-            if replay {
-                self.send(
-                    &id,
-                    v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
-                )?;
+        let replay = match &request.replay_from {
+            None => false,
+            Some(v2::ReplayFrom::Start(_)) => true,
+            Some(_) => {
+                return responder.respond_with_error(
+                    crate::acp::Error::invalid_params()
+                        .data("only replay from the start is supported"),
+                );
             }
-            self.tell(&id, if busy { Activity::Running } else { idle() })?;
+        };
+        let id = session_id(&request.session_id);
+        if let Some(live) = self.sessions.get(&id) {
+            // Already open on this connection: what it retains, then its state.
+            let activity = live.activity.clone();
+            if replay {
+                self.replay(&id)?;
+            }
+            self.tell(&id, activity)?;
             return responder.respond(v2::ResumeSessionResponse::new());
         }
         let open = Open {
-            session_id: id.clone(),
+            session_id: id,
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: true,
         };
-        match self.open(open).await {
-            Ok((_, history)) => {
-                if replay {
-                    for (session, update) in history {
-                        if let Some(update) = convert::update(&update) {
-                            self.send(&session, update)?;
-                        }
-                    }
-                    self.send(
-                        &id,
-                        v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
-                    )?;
-                }
-                self.tell(&id, idle())?;
-                responder.respond(v2::ResumeSessionResponse::new())
-            }
-            Err(error) => responder.respond_with_error(error),
-        }
+        self.open(open, Then::Resume { responder, replay })
     }
 
     /// `session/list`: the agent's own sessions when it lists them, with the
@@ -489,7 +520,13 @@ impl<B: Backend> State<B> {
             .sessions
             .iter()
             .filter(|(_, live)| cwd.as_ref().is_none_or(|cwd| *cwd == live.cwd))
-            .map(|(id, live)| json!({ "sessionId": id.0, "cwd": live.cwd }))
+            .map(|(id, live)| {
+                let mut listed = json!({ "sessionId": id.0, "cwd": live.cwd });
+                if let Some(title) = live.session.title() {
+                    listed["title"] = json!(title);
+                }
+                listed
+            })
             .collect();
         if !self.backend.info().list_sessions {
             let sessions = open.into_iter().filter_map(convert::from_json).collect();
@@ -535,15 +572,58 @@ impl<B: Backend> State<B> {
         Ok(())
     }
 
-    /// Opens a session on the backend; gives its id and its history.
-    async fn open(
-        &mut self,
-        open: Open,
-    ) -> Result<(v1::SessionId, Vec<(v1::SessionId, v1::SessionUpdate)>), crate::acp::Error> {
+    /// Asks the backend to open a session. Starting an agent can take long,
+    /// so it runs off the receive loop and comes back as [`Inbox::Opened`];
+    /// the other sessions are served meanwhile.
+    fn open(&mut self, open: Open, then: Then) -> crate::acp::Result<()> {
         let proposed = open.session_id.clone();
+        if self.sessions.contains_key(&proposed) || self.opening.contains_key(&proposed) {
+            return then.fail(already_open(&proposed));
+        }
+        self.generation += 1;
         let cwd = open.cwd.clone();
-        let opened = self.backend.open(open).await?;
+        let inbox = self.inbox.clone();
+        let task = spawn_open(&self.backend, open, self.generation, move |done| {
+            let _ = inbox.send(Inbox::Opened(Box::new(done)));
+        });
+        let opening = Opening {
+            generation: self.generation,
+            cwd,
+            then,
+            _task: task,
+        };
+        self.opening.insert(proposed, opening);
+        Ok(())
+    }
+
+    /// Takes in a session the backend opened, starts listening to its
+    /// agent, and answers the request that opened it.
+    fn opened(
+        &mut self,
+        Done {
+            proposed,
+            generation,
+            opened,
+        }: Done,
+    ) -> crate::acp::Result<()> {
+        if self
+            .opening
+            .get(&proposed)
+            .is_none_or(|opening| opening.generation != generation)
+        {
+            // Its request was closed or given up; the agent it opened ends
+            // with it.
+            return Ok(());
+        }
+        let Opening { cwd, then, .. } = self.opening.remove(&proposed).expect("just found");
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => return then.fail(error),
+        };
         let id = opened.session_id.clone().unwrap_or(proposed);
+        if self.sessions.contains_key(&id) {
+            return then.fail(already_open(&id));
+        }
         let mut session = Session::new(id.clone(), VIEW);
         session.remember(opened.prompts);
         let AgentLink {
@@ -559,15 +639,35 @@ impl<B: Backend> State<B> {
                 }
             }
         });
+        let mut history = Vec::new();
+        for (session, update) in &opened.history {
+            if let Some(update) = convert::update(update) {
+                retain(&mut history, session.clone(), update);
+            }
+        }
         self.sessions.insert(
             id.clone(),
             Live {
                 session,
                 commands,
                 cwd,
+                history,
+                activity: idle(),
             },
         );
-        Ok((id, opened.history))
+        match then {
+            Then::New(responder) => {
+                responder.respond(v2::NewSessionResponse::new(v2_session(&id)))?;
+                self.tell(&id, idle())
+            }
+            Then::Resume { responder, replay } => {
+                if replay {
+                    self.replay(&id)?;
+                }
+                self.tell(&id, idle())?;
+                responder.respond(v2::ResumeSessionResponse::new())
+            }
+        }
     }
 
     fn prompt(
@@ -611,6 +711,32 @@ impl<B: Backend> State<B> {
             ))
     }
 
+    /// Sends an update of what `id` said, and keeps it for a resume.
+    fn said(
+        &mut self,
+        id: &v1::SessionId,
+        session: v1::SessionId,
+        update: v2::SessionUpdate,
+    ) -> crate::acp::Result<()> {
+        if let Some(live) = self.sessions.get_mut(id) {
+            retain(&mut live.history, session.clone(), update.clone());
+        }
+        self.send(&session, update)
+    }
+
+    /// Replays what session `id` retains, then says the replay is complete.
+    fn replay(&self, id: &v1::SessionId) -> crate::acp::Result<()> {
+        if let Some(live) = self.sessions.get(id) {
+            for (session, update) in &live.history {
+                self.send(session, update.clone())?;
+            }
+        }
+        self.send(
+            id,
+            v2::SessionUpdate::ReplayComplete(v2::ReplayComplete::new()),
+        )
+    }
+
     fn tell(&self, session: &v1::SessionId, activity: Activity) -> crate::acp::Result<()> {
         match state_update(&activity) {
             Some(update) => self.send(session, update),
@@ -651,13 +777,18 @@ impl<B: Backend> State<B> {
                 match convert::from_json(json!({
                     "sessionUpdate": "user_message", "messageId": message.0, "content": content,
                 })) {
-                    Some(update) => self.send(id, update),
+                    Some(update) => self.said(id, id.clone(), update),
                     None => Ok(()),
                 }
             }
-            Effect::State(activity) => self.tell(id, activity),
+            Effect::State(activity) => {
+                if let Some(live) = self.sessions.get_mut(id) {
+                    live.activity = activity.clone();
+                }
+                self.tell(id, activity)
+            }
             Effect::Update { session, update } => match convert::update(&update) {
-                Some(update) => self.send(&session, update),
+                Some(update) => self.said(id, session, update),
                 None => Ok(()),
             },
             Effect::Agent(command) => {
@@ -706,6 +837,33 @@ fn session_capabilities(titles: bool, prompt: v2::PromptCapabilities) -> v2::Ses
     #[cfg(not(feature = "session-title"))]
     let _ = titles;
     capabilities
+}
+
+/// Adds `update` to a session's retained history. Text that goes on the
+/// message the last entry holds is merged into it, so the history keeps one
+/// entry per message, tool call update or plan rather than one per chunk.
+fn retain(
+    history: &mut Vec<(v1::SessionId, v2::SessionUpdate)>,
+    session: v1::SessionId,
+    update: v2::SessionUpdate,
+) {
+    use v2::SessionUpdate::{AgentMessageChunk, AgentThoughtChunk, UserMessageChunk};
+    if let Some((last_session, last)) = history.last_mut()
+        && *last_session == session
+        && let (AgentMessageChunk(last), AgentMessageChunk(next))
+        | (AgentThoughtChunk(last), AgentThoughtChunk(next))
+        | (UserMessageChunk(last), UserMessageChunk(next)) = (last, &update)
+        && last.message_id == next.message_id
+        && last.meta == next.meta
+        && let (v2::ContentBlock::Text(text), v2::ContentBlock::Text(more)) =
+            (&mut last.content, &next.content)
+        && text.annotations == more.annotations
+        && text.meta == more.meta
+    {
+        text.text.push_str(&more.text);
+        return;
+    }
+    history.push((session, update));
 }
 
 fn idle() -> Activity {

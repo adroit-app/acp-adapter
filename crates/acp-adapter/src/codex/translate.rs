@@ -548,13 +548,16 @@ impl Codex {
                         step.events.push(AgentEvent::TurnFailed { error });
                     }
                 }
-                None => {
+                // A response for a prompt no longer being sent, as when its
+                // turn already started and ended, says nothing of the next.
+                None if self.sending.as_ref() == Some(&id) => {
                     if let Some(turn) = result["turn"]["id"].as_str() {
                         self.turn = Some(turn.to_string());
                     }
                     self.taken(step);
                     self.interrupt(step);
                 }
+                None => {}
             },
             Call::Items => match error {
                 None => {

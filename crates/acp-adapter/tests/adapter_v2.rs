@@ -26,6 +26,30 @@ struct Scripted {
     /// The id the agent gives every session it opens, when it names them
     /// itself.
     names: Option<&'static str>,
+    /// The folder a session opened in never finishes opening.
+    stall: Option<&'static str>,
+    /// How many stalled openings are still alive, so a test sees them dropped.
+    stalled: Arc<std::sync::atomic::AtomicUsize>,
+    /// The folder whose `open` call itself blocks until told.
+    block: Option<(&'static str, Arc<Mutex<std::sync::mpsc::Receiver<()>>>)>,
+    /// The folder whose opening finishes only when told.
+    gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+}
+
+/// Counts a stalled opening while it lives.
+struct Stalled(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Stalled {
+    fn new(count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Backend for Scripted {
@@ -79,6 +103,29 @@ impl Backend for Scripted {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
+        if let Some((cwd, release)) = &self.block
+            && open.cwd == std::path::Path::new(cwd)
+        {
+            let _ = release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15));
+        }
+        if self
+            .stall
+            .is_some_and(|stall| open.cwd == std::path::Path::new(stall))
+        {
+            let alive = Stalled::new(self.stalled.clone());
+            return Box::pin(async move {
+                let _alive = alive;
+                std::future::pending().await
+            });
+        }
+        let gate = self
+            .gate
+            .as_ref()
+            .filter(|(cwd, _)| open.cwd == std::path::Path::new(cwd))
+            .map(|(_, gate)| gate.clone());
         let (commands, mut commanded) = mpsc::unbounded_channel::<AgentCommand>();
         let (events, received) = mpsc::unbounded_channel();
         let (finish, mut finished) = mpsc::unbounded_channel::<()>();
@@ -109,6 +156,19 @@ impl Backend for Scripted {
                                 .message_id(MessageId::new(format!("reply-{id}"))),
                         ),
                     });
+                    if text == "chunks" {
+                        let _ = events.send(AgentEvent::Update {
+                            session: session.clone(),
+                            update: SessionUpdate::AgentMessageChunk(
+                                ContentChunk::new(" more".into())
+                                    .message_id(MessageId::new(format!("reply-{id}"))),
+                            ),
+                        });
+                    }
+                    if text == "exit" {
+                        let _ = events.send(AgentEvent::Exited);
+                        continue;
+                    }
                     if text == "wait" {
                         let _ = finished.recv().await;
                     }
@@ -119,6 +179,9 @@ impl Backend for Scripted {
             }
         });
         Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             Ok(Opened {
                 link: AgentLink {
                     commands,
@@ -138,6 +201,10 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
         Scripted {
             finish: finish.clone(),
             names: None,
+            stall: None,
+            stalled: Arc::default(),
+            block: None,
+            gate: None,
         },
         finish,
     )
@@ -453,4 +520,274 @@ async fn a_title_the_client_sets_is_kept_trimmed_and_told() {
     })
     .await;
     assert_eq!(titles(&seen), ["Release prep"], "the user's title stands");
+}
+
+#[tokio::test]
+async fn a_session_still_opening_holds_up_no_other_session_on_v2() {
+    let (mut backend, _) = scripted();
+    backend.stall = Some("/stall");
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let open = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let _opening = cx.send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/stall")));
+        cx.send_request(prompt(&open.session_id, "hello"))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+}
+
+fn resume(session: &v2::SessionId, replay_from: Option<Value>) -> v2::ResumeSessionRequest {
+    let mut request = serde_json::json!({ "sessionId": session.0, "cwd": "/tmp" });
+    if let Some(replay_from) = replay_from {
+        request["replayFrom"] = replay_from;
+    }
+    serde_json::from_value(request).unwrap()
+}
+
+fn echoes(seen: &[Value], text: &str) -> usize {
+    seen.iter()
+        .filter(|update| {
+            update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"] == text
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn resuming_an_open_session_from_the_start_replays_what_it_said() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "hello"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let replayed = seen
+        .iter()
+        .position(|update| update["sessionUpdate"] == "replay_complete")
+        .expect("the replay completes");
+    assert_eq!(echoes(&seen[..replayed], "echo: hello"), 2, "{seen:#?}");
+}
+
+#[tokio::test]
+async fn a_replay_cursor_the_adapter_does_not_know_is_refused() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let refused = cx
+            .send_request(resume(
+                &session.session_id,
+                Some(serde_json::json!({ "type": "_after", "messageId": "m1" })),
+            ))
+            .block_task()
+            .await
+            .expect_err("an unknown cursor is refused");
+        assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+        let unknown = cx
+            .send_request(resume(
+                &v2::SessionId::new("never-opened"),
+                Some(serde_json::json!({ "type": "_after", "messageId": "m1" })),
+            ))
+            .block_task()
+            .await
+            .expect_err("an unknown cursor is refused before opening");
+        assert_eq!(unknown.code, acp_adapter::acp::Error::invalid_params().code);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resuming_an_open_session_tells_how_its_last_turn_ended() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "exit"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(&session.session_id, None))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let last = seen
+        .iter()
+        .rev()
+        .find(|update| update["sessionUpdate"] == "state_update")
+        .expect("a state");
+    assert_eq!(last["state"], "idle", "{seen:#?}");
+    assert_eq!(last["stopReason"], "error", "{seen:#?}");
+}
+
+#[cfg(feature = "session-title")]
+#[tokio::test]
+async fn an_open_session_is_listed_with_its_title() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(v2::SetSessionTitleRequest::new(
+            session.session_id.clone(),
+            "Release prep",
+        ))
+        .block_task()
+        .await?;
+        let listed = cx
+            .send_request(v2::ListSessionsRequest::new())
+            .block_task()
+            .await?;
+        let listed = serde_json::to_value(&listed.sessions).unwrap();
+        assert_eq!(listed[0]["sessionId"], session.session_id.0.to_string());
+        assert_eq!(listed[0]["title"], "Release prep", "{listed}");
+        Ok(())
+    })
+    .await;
+}
+
+/// Waits until no stalled opening is alive, or fails.
+async fn all_dropped(stalled: &std::sync::atomic::AtomicUsize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stalled.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an opening outlived its connection");
+}
+
+#[tokio::test]
+async fn a_backend_slow_to_start_opening_holds_up_no_other_session_on_v2() {
+    let (mut backend, _) = scripted();
+    let (release, released) = std::sync::mpsc::channel();
+    backend.block = Some(("/slow", Arc::new(Mutex::new(released))));
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let open = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        let _opening = cx.send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/slow")));
+        cx.send_request(prompt(&open.session_id, "hello"))
+            .block_task()
+            .await?;
+        let _ = release.send(());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_closed_while_opening_does_not_open_after_all() {
+    let (mut backend, _) = scripted();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    backend.gate = Some(("/gate", gate.clone()));
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request: v2::ResumeSessionRequest =
+            serde_json::from_value(serde_json::json!({ "sessionId": "late", "cwd": "/gate" }))
+                .unwrap();
+        let resuming = cx.send_request(request);
+        cx.send_request(v2::CloseSessionRequest::new(v2::SessionId::new("late")))
+            .block_task()
+            .await?;
+        gate.notify_one();
+        resuming
+            .block_task()
+            .await
+            .expect_err("a session closed while opening is not resumed");
+        let listed = cx
+            .send_request(v2::ListSessionsRequest::new())
+            .block_task()
+            .await?;
+        let listed = serde_json::to_value(&listed.sessions).unwrap();
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["sessionId"] != "late"),
+            "{listed}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_still_opening_ends_with_its_connection_on_v2() {
+    let (mut backend, _) = scripted();
+    backend.stall = Some("/stall");
+    let stalled = backend.stalled.clone();
+    let held = stalled.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let _opening = cx.send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/stall")));
+        while held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await;
+    all_dropped(&stalled).await;
+}
+
+#[tokio::test]
+async fn an_open_session_retains_a_message_once_however_many_chunks_it_came_in() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "chunks"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let resumed = seen
+        .iter()
+        .rposition(|update| update["sessionUpdate"] == "user_message")
+        .expect("the prompt is replayed");
+    let replayed: Vec<_> = seen[resumed..]
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .map(|update| update["content"]["text"].clone())
+        .collect();
+    assert_eq!(replayed, ["echo: chunks more"], "{seen:#?}");
 }

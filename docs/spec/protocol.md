@@ -39,14 +39,18 @@ The library states the same through `acp_adapter::acp_revision()`.
 - `session/cancel` drops held prompts, which are answered `-32800`, and
   stops the turn, which ends `idle` with `cancelled`.
 - `session/close` does the same and ends the session; its turn ends at
-  once.
+  once. Closing a session still opening stops it opening, and the request
+  that opened it is answered `-32800`.
 - `session/resume` opens a session the agent has a history of. With
-  `replayFrom`, the history is replayed first and ends with
-  `replay_complete`. A session already open on the connection is only
-  told its current state.
-- `session/list` lists the sessions open on this connection, and, for an
-  agent that keeps its own sessions, the sessions it has a history of
-  after them.
+  `replayFrom: start`, the history is replayed first and ends with
+  `replay_complete`; a session already open on the connection replays what
+  it said since it opened, with the chunks of each message joined. Any
+  other cursor is refused with `-32602`. The session is then told its
+  current state, as its last turn ended.
+- `session/list` lists the sessions open on this connection, with their
+  titles, and, for an agent that keeps its own sessions, the sessions it
+  has a history of after them.
+- A session still opening when the connection ends stops opening.
 - `auth/logout` signs the agent out when the agent can.
 
 The extensions in [acp-extensions.md](acp-extensions.md) that v2 has no

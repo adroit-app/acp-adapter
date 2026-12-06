@@ -14,7 +14,8 @@ as it starts any ACP agent.
   (`claude auth login`) in the terminal it runs in and exits as the login
   did, with `--console` for an Anthropic Console account. These are the
   arguments of the login methods `acp-adapter claude` offers clients; a
-  client appends them to the command it starts the adapter with.
+  client appends them to the command it starts the adapter with, and they
+  sign in even when that command ends in `-- <claude args>…`.
 - `acp-adapter codex [--model <model>] [--resume <thread>] [--codex <program>]
   [-- <codex args>…]` serves Codex through its app server. `--resume` makes
   the first new session continue that Codex thread. Arguments after `--` go
@@ -22,7 +23,8 @@ as it starts any ACP agent.
 - `acp-adapter codex --login [--device-auth]` signs Codex in (`codex
   login`) in the terminal it runs in and exits as the login did, with
   `--device-auth` to sign in by a code entered on another device. These are
-  the arguments of the login methods `acp-adapter codex` offers clients.
+  the arguments of the login methods `acp-adapter codex` offers clients,
+  and sign in even when appended after `-- <codex args>…`.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 

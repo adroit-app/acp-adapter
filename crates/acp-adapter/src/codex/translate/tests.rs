@@ -134,6 +134,20 @@ fn a_turn_said_started_before_its_response_takes_the_prompt() {
 }
 
 #[test]
+fn a_late_response_to_an_ended_turn_does_not_take_the_next_prompt() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "completed" } } }));
+    let next = prompt(&mut codex, "p2", "again");
+    assert_eq!(next.send[0]["method"], "turn/start");
+    let late = codex.message(&json!({ "id": 4, "result": { "turn": { "id": "t1" } } }));
+    assert!(late.events.is_empty(), "{:?}", late.events);
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t2" } } }));
+    assert_eq!(started.events, [taken("p2")]);
+}
+
+#[test]
 fn a_turn_codex_refuses_to_start_fails_before_the_prompt_is_taken() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");

@@ -79,8 +79,10 @@ acp-adapter uses Claude Code signed in as the user signed it in.
 - A turn that fails because the sign-in is missing or expired is answered
   with `auth_required`, not with Claude Code's advice to run `/login`. The
   prompts held behind it stay held; the next prompt sends them first, in
-  order. A prompt resent with the same idempotency key after signing in
-  runs again.
+  order. On ACP v1 a prompt resent with the same idempotency key after
+  signing in runs again; on ACP v2 the agent took the prompt before the
+  turn failed, so a resend with the same key is answered with its
+  `messageId`, and running it again takes a new key.
 - To a client that advertises `clientCapabilities.auth.terminal`, the
   `initialize` response offers terminal login methods: a Claude
   subscription and an Anthropic Console account. The client reruns the

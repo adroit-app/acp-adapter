@@ -74,8 +74,13 @@ impl CodexConfig {
 /// Codex behind the shared ACP agent.
 pub struct CodexBackend {
     config: CodexConfig,
-    /// The thread the next new session continues, taken once.
+    /// The thread the first new session continues, until a new session id
+    /// is handed out for it.
     resume: Mutex<Option<String>>,
+    /// The new session id the thread went to, and the thread. It is decided
+    /// as ids are handed out, in the order sessions were asked for, since
+    /// they open concurrently.
+    resuming: Mutex<Option<(String, String)>>,
     /// The version check's outcome, made once.
     checked: Arc<Mutex<Option<Result<(), String>>>>,
 }
@@ -84,8 +89,28 @@ impl CodexBackend {
     pub fn new(config: CodexConfig) -> Self {
         Self {
             resume: Mutex::new(config.resume.clone()),
+            resuming: Mutex::new(None),
             config,
             checked: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl CodexBackend {
+    /// The Codex thread a session opens: the one it loads, or for a new
+    /// session the thread the adapter was told to resume.
+    fn thread(&self, open: &Open) -> Option<String> {
+        if open.load {
+            Some(open.session_id.0.to_string())
+        } else {
+            let mut resuming = self.resuming.lock().ok()?;
+            match resuming.take() {
+                Some((id, thread)) if *id == *open.session_id.0 => Some(thread),
+                other => {
+                    *resuming = other;
+                    None
+                }
+            }
         }
     }
 }
@@ -116,6 +141,18 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    /// A new id; the first one handed out continues the thread to resume.
+    fn new_session_id(&self) -> SessionId {
+        let id = uuid::Uuid::new_v4().to_string();
+        let resume = self.resume.lock().ok().and_then(|mut resume| resume.take());
+        if let Some(thread) = resume
+            && let Ok(mut resuming) = self.resuming.lock()
+        {
+            *resuming = Some((id.clone(), thread));
+        }
+        SessionId::new(id)
+    }
+
     fn info(&self) -> AgentInfo {
         AgentInfo {
             name: "acp-adapter".into(),
@@ -185,11 +222,7 @@ impl Backend for CodexBackend {
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let config = self.config.clone();
         let checked = self.checked.clone();
-        let thread = if open.load {
-            Some(open.session_id.0.to_string())
-        } else {
-            self.resume.lock().ok().and_then(|mut resume| resume.take())
-        };
+        let thread = self.thread(&open);
         Box::pin(async move {
             if config.check_version {
                 check_version(&config.program, &checked).await?;
@@ -229,5 +262,31 @@ impl Backend for CodexBackend {
                 session_id: Some(SessionId::new(opened.thread.id)),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new(session_id: SessionId) -> Open {
+        Open {
+            session_id,
+            cwd: "/work".into(),
+            mcp_servers: Vec::new(),
+            load: false,
+        }
+    }
+
+    #[test]
+    fn the_first_new_session_asked_for_continues_the_thread_whichever_opens_first() {
+        let backend = CodexBackend::new(CodexConfig {
+            resume: Some("thr-1".into()),
+            ..CodexConfig::new()
+        });
+        let first = backend.new_session_id();
+        let second = backend.new_session_id();
+        assert_eq!(backend.thread(&new(second)), None);
+        assert_eq!(backend.thread(&new(first)), Some("thr-1".into()));
     }
 }

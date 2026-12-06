@@ -170,6 +170,42 @@ impl Running {
     }
 }
 
+/// What a session's Claude Code runs with: a private directory, the bridge
+/// its permission prompts reach, and the MCP configuration naming both.
+fn prepare(launch: &Launch) -> Result<(tempfile::TempDir, Listener, PathBuf), String> {
+    let private = tempfile::Builder::new()
+        .prefix("acp-adapter-")
+        .tempdir()
+        .map_err(|error| format!("could not make a private directory: {error}"))?;
+    let listener = Listener::bind(private.path())
+        .map_err(|error| format!("could not listen for permission prompts: {error}"))?;
+    let config = private.path().join("mcp.json");
+    let mcp = mcp_config(
+        &launch.permission_helper,
+        listener.address(),
+        &launch.mcp_servers,
+    );
+    std::fs::write(&config, mcp.to_string())
+        .map_err(|error| format!("could not write the MCP configuration: {error}"))?;
+    Ok((private, listener, config))
+}
+
+/// Serves a session whose Claude Code cannot run: each prompt fails with
+/// `error`, so none waits for a turn that never comes.
+async fn unable(
+    error: String,
+    mut commands: mpsc::UnboundedReceiver<AgentCommand>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) {
+    while let Some(command) = commands.recv().await {
+        if let AgentCommand::Prompt { .. } = command {
+            let _ = events.send(AgentEvent::TurnFailed {
+                error: error.clone(),
+            });
+        }
+    }
+}
+
 /// Drives one session's Claude Code until `commands` closes.
 pub async fn drive(
     launch: Launch,
@@ -177,34 +213,14 @@ pub async fn drive(
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
 ) {
-    let private = match tempfile::Builder::new().prefix("acp-adapter-").tempdir() {
-        Ok(private) => private,
+    // The private directory lives as long as the session drives.
+    let (_private, listener, config) = match prepare(&launch) {
+        Ok(prepared) => prepared,
         Err(error) => {
-            tracing::error!(%error, "could not make a private directory");
-            return;
+            tracing::error!(%error, "could not prepare Claude Code's session");
+            return unable(error, commands, events).await;
         }
     };
-    let listener = match Listener::bind(private.path()) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::error!(%error, "could not listen for permission prompts");
-            return;
-        }
-    };
-    let config = private.path().join("mcp.json");
-    let written = std::fs::write(
-        &config,
-        mcp_config(
-            &launch.permission_helper,
-            listener.address(),
-            &launch.mcp_servers,
-        )
-        .to_string(),
-    );
-    if let Err(error) = written {
-        tracing::error!(%error, "could not write the MCP configuration");
-        return;
-    }
     let mut resume = launch.resume;
     let mut running: Option<Running> = None;
     let mut waiting: HashMap<AskId, Writer> = HashMap::new();
@@ -315,8 +331,16 @@ pub async fn drive(
 /// and tells the title the transcript holds when it is new. The transcript
 /// exists once a turn ran.
 async fn titles_after_turn(launch: &Launch, told: &mut Option<String>) -> Option<AgentEvent> {
-    let dir = launch.config_dir.as_ref()?;
-    let path = crate::claude::transcript::find(dir, &launch.cwd, &launch.session)?;
+    let (dir, cwd, session) = (
+        launch.config_dir.clone()?,
+        launch.cwd.clone(),
+        launch.session.clone(),
+    );
+    // The search reads directories, so it runs on the blocking pool.
+    let path =
+        tokio::task::spawn_blocking(move || crate::claude::transcript::find(&dir, &cwd, &session))
+            .await
+            .ok()??;
     let pending = launch
         .pending_titles
         .lock()
@@ -455,6 +479,29 @@ mod tests {
             config_dir: None,
             pending_titles: PendingTitles::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_claude_code_cannot_be_prepared_for_fails_each_prompt() {
+        let (commands, commanded) = mpsc::unbounded_channel();
+        let (events, mut told) = mpsc::unbounded_channel();
+        tokio::spawn(unable("could not listen".into(), commanded, events));
+        for id in ["p1", "p2"] {
+            commands
+                .send(AgentCommand::Prompt {
+                    id: crate::adapter::PromptId(id.into()),
+                    prompt: Vec::new(),
+                })
+                .unwrap();
+            assert_eq!(
+                told.recv().await,
+                Some(AgentEvent::TurnFailed {
+                    error: "could not listen".into()
+                })
+            );
+        }
+        drop(commands);
+        assert_eq!(told.recv().await, None);
     }
 
     #[test]

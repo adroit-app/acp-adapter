@@ -661,18 +661,24 @@ impl Session {
             outcome => outcome,
         };
         if self.v2() && turn.taken {
-            // Its key was recorded when it was taken.
+            // Its key was recorded as inserted when it was taken, and ACP v2
+            // answers a resend of an insertion with its message id, whatever
+            // the turn came to.
         } else if let Some(key) = &turn.prompt.key {
             if signed_out {
                 // An error leaves the key unused; the agent may have recorded
                 // the id, so the resend goes under a new one.
                 self.keys.remove(key);
                 *self.retries.entry(key.clone()).or_default() += 1;
-            } else if (!turn.taken && matches!(outcome, Outcome::Failed(_)))
+            } else if (!turn.taken
+                && matches!(
+                    outcome,
+                    Outcome::Failed(_) | Outcome::Stopped(StopReason::Cancelled)
+                ))
                 || outcome == Outcome::Dropped
             {
-                // It failed before the agent took it, so it never ran and
-                // a resend may run it.
+                // It failed or was cancelled before the agent took it, so it
+                // never ran and a resend may run it.
                 self.keys.remove(key);
             } else {
                 self.keys.insert(key.clone(), Key::Done(outcome.clone()));
