@@ -390,7 +390,7 @@ enum Inbox {
     Cancel(CancelNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
-    Agent(SessionId, AgentEvent),
+    Agent(SessionId, Box<AgentEvent>),
     Answered(SessionId, AskId, Answer),
     #[cfg(feature = "session-title")]
     SetTitle(
@@ -488,7 +488,7 @@ impl<B: Backend> State<B> {
                 }
             }
             Inbox::Agent(session, event) => {
-                self.with_session(&session, |live| live.agent(event));
+                self.with_session(&session, |live| live.agent(*event));
                 Ok(())
             }
             Inbox::Answered(session, ask, answer) => {
@@ -683,7 +683,10 @@ impl<B: Backend> State<B> {
         let id = session_id.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                if inbox.send(Inbox::Agent(id.clone(), event)).is_err() {
+                if inbox
+                    .send(Inbox::Agent(id.clone(), Box::new(event)))
+                    .is_err()
+                {
                     break;
                 }
             }
