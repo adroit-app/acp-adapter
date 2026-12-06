@@ -336,22 +336,21 @@ mod tests {
 
     #[test]
     fn an_edit_shows_as_a_diff_of_the_file_it_changes() {
+        let file = cwd().join("src/a.rs");
+        let file = file.to_string_lossy();
         let described = describe(
             "Edit",
             &json!({ "file_path": "src/a.rs", "old_string": "a", "new_string": "b" }),
             &cwd(),
         );
-        assert_eq!(described.title, "Edit /work/src/a.rs");
+        assert_eq!(described.title, format!("Edit {file}"));
         assert_eq!(
             described.content,
             [ToolCallContent::Diff(
-                Diff::new("/work/src/a.rs", "b").old_text("a".to_string())
+                Diff::new(file.as_ref(), "b").old_text("a".to_string())
             )]
         );
-        assert_eq!(
-            described.locations,
-            [ToolCallLocation::new("/work/src/a.rs")]
-        );
+        assert_eq!(described.locations, [ToolCallLocation::new(file.as_ref())]);
     }
 
     #[test]
