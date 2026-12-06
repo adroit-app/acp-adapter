@@ -13,6 +13,7 @@ pub mod list;
 mod options;
 pub mod process;
 pub mod translate;
+pub mod usage;
 pub mod version;
 
 use std::ffi::OsString;
@@ -256,7 +257,9 @@ impl Backend for CodexBackend {
                 mcp_servers: open.mcp_servers,
                 check_sign_in: config.check_sign_in,
             };
-            let opened = process::open(&launch, translate::Codex::new(start)).await?;
+            let mut codex = translate::Codex::new(start);
+            codex.set_account(usage::account(None));
+            let opened = process::open(&launch, codex).await?;
             let (commands, commanded) = mpsc::unbounded_channel();
             let (events, received) = mpsc::unbounded_channel();
             for event in opened.events {

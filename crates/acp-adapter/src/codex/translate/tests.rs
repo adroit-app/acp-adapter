@@ -838,3 +838,60 @@ fn a_change_once_the_app_server_ended_is_refused_with_why() {
         }]
     );
 }
+
+fn rate_limits_updated() -> Value {
+    json!({ "method": "account/rateLimits/updated", "params": { "rateLimits": {
+        "limitId": "codex", "primary": { "usedPercent": 40, "windowDurationMins": 300 },
+    } } })
+}
+
+#[test]
+fn limits_that_moved_are_read_whole_once_at_a_time() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(&rate_limits_updated());
+    assert_eq!(step.send.len(), 1);
+    assert_eq!(step.send[0]["method"], "account/rateLimits/read");
+    assert!(step.events.is_empty());
+    assert!(codex.message(&rate_limits_updated()).send.is_empty());
+    let id = step.send[0]["id"].clone();
+    codex.message(&json!({ "id": id, "result": { "rateLimits": {} } }));
+    assert_eq!(codex.message(&rate_limits_updated()).send.len(), 1);
+}
+
+#[test]
+fn the_limits_read_are_the_account_s_usage_limits() {
+    let (mut codex, _) = opened(start());
+    codex.set_account(Some("/home/me/.codex".into()));
+    let id = codex.message(&rate_limits_updated()).send[0]["id"].clone();
+    let step = codex.message(&json!({ "id": id, "result": { "rateLimits": {
+        "limitId": "codex",
+        "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_792_500_000_u64 },
+        "secondary": null,
+    } } }));
+    assert_eq!(
+        step.events,
+        [AgentEvent::UsageLimits(crate::usage::AccountUsage {
+            agent: "codex".into(),
+            account: Some("/home/me/.codex".into()),
+            limits: vec![crate::usage::UsageLimit {
+                label: "5h".into(),
+                window: crate::usage::Window::Rolling { minutes: 300 },
+                percent: 42.0,
+                amount: None,
+                resets_at: Some(1_792_500_000_000),
+                severity: crate::usage::Severity::Normal,
+            }],
+        })]
+    );
+}
+
+#[test]
+fn limits_codex_refuses_to_read_tell_nothing() {
+    let (mut codex, _) = opened(start());
+    let id = codex.message(&rate_limits_updated()).send[0]["id"].clone();
+    let step = codex.message(
+        &json!({ "id": id, "error": { "code": -32600, "message": "chatgpt auth required" } }),
+    );
+    assert!(step.events.is_empty());
+    assert_eq!(codex.message(&rate_limits_updated()).send.len(), 1);
+}

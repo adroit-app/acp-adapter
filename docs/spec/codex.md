@@ -108,6 +108,19 @@ session; it is not asked again in another.
   `codex login`.
 - `logout` is advertised and signs Codex out.
 
+## Usage limits
+
+Codex's [usage limits](usage-limits.md) are those of the ChatGPT plan it is
+signed in to: each limit's windows, such as the five-hour and the weekly
+one, by their length, each named after its limit when Codex has several. An
+account signed in with an API key has none.
+
+- `usage::read` asks the `codex` it is given, signed in with the directory
+  given (`CODEX_HOME`), and fails for a Codex that is not signed in.
+- A session tells them, in `_acp-adapter/usage-limits/changed`, each time
+  Codex says during a turn that they moved, with Codex's home as the
+  account.
+
 ## Not supported
 
 - Session modes, and its approval policy and sandbox as config options.

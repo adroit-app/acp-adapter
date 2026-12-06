@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 use crate::acp::v1::schema::EmbeddedResourceResource;
 use crate::claude::translate::mention;
 use crate::codex::commands::{self, Run, Skill};
-use crate::codex::{asks, auth, items};
+use crate::codex::{asks, auth, items, usage};
 use crate::links::file_path;
+use crate::usage::AccountUsage;
 
 /// A question's id, from the JSON-RPC id of the server request it answers.
 fn ask_id(id: &Value) -> AskId {
@@ -110,6 +111,8 @@ enum Call {
     Read,
     /// A page of the models Codex offers.
     Models,
+    /// The account's usage limits.
+    RateLimits,
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,6 +171,11 @@ pub struct Codex {
     /// from then on sets.
     chosen_model: Option<String>,
     chosen_effort: Option<String>,
+    /// Which login the session's Codex runs under, as its usage limits name
+    /// it.
+    account: Option<String>,
+    /// Whether the usage limits are being read.
+    reading_limits: bool,
 }
 
 #[derive(Debug)]
@@ -249,6 +257,8 @@ impl Codex {
             listing: Vec::new(),
             chosen_model: None,
             chosen_effort: None,
+            account: None,
+            reading_limits: false,
         }
     }
 
@@ -272,6 +282,12 @@ impl Codex {
             params["effort"] = json!(effort);
         }
         params
+    }
+
+    /// The login the session's Codex runs under, which the usage limits it
+    /// tells are of ([`crate::codex::usage::account`]).
+    pub fn set_account(&mut self, account: Option<String>) {
+        self.account = account;
     }
 
     /// The session's id: its thread's, once the thread is open.
@@ -692,6 +708,19 @@ impl Codex {
                     ));
                 }
             }
+            Call::RateLimits => {
+                self.reading_limits = false;
+                match error {
+                    None => step.events.push(AgentEvent::UsageLimits(AccountUsage {
+                        agent: "codex".into(),
+                        account: self.account.clone(),
+                        limits: usage::limits(result),
+                    })),
+                    Some(error) => {
+                        tracing::debug!(%error, "Codex did not read its usage limits");
+                    }
+                }
+            }
             Call::Interrupt => {
                 if let Some(error) = error {
                     tracing::debug!(%error, "Codex refused an interrupt");
@@ -749,6 +778,16 @@ impl Codex {
         if method == "skills/changed" {
             let skills = self.skills_request(true);
             step.send.push(skills);
+            return;
+        }
+        if method == usage::UPDATED {
+            // The update may tell only the limits that moved; all of them
+            // are read.
+            if !self.reading_limits {
+                self.reading_limits = true;
+                let read = self.request(Call::RateLimits, usage::METHOD, Value::Null);
+                step.send.push(read);
+            }
             return;
         }
         let Some(session) = self.session_of(params) else {

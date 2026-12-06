@@ -47,9 +47,14 @@ pub struct Server {
 impl Server {
     /// Starts `codex app-server` as `launch` says.
     pub fn start(launch: &Launch) -> std::io::Result<Self> {
-        let mut child = Command::new(&launch.program)
-            .args(arguments(launch))
-            .current_dir(&launch.cwd)
+        let mut command = Command::new(&launch.program);
+        command.args(arguments(launch)).current_dir(&launch.cwd);
+        Self::spawn(command)
+    }
+
+    /// Starts the app server `command` runs.
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -291,6 +296,95 @@ pub async fn version(program: &Path) -> Result<String, crate::acp::Error> {
             .data(format!("could not run {}: {error}", program.display()))),
         Err(_) => Err(crate::acp::Error::internal_error()
             .data(format!("`{} --version` did not finish", program.display()))),
+    }
+}
+
+/// Asks `program`'s app server, signed in with the directory `home`
+/// (`CODEX_HOME`; Codex's own choice without one), how much of the
+/// account's usage limits is used. No thread or turn is started.
+pub async fn read_usage(
+    program: &Path,
+    home: Option<&Path>,
+    timeout: Duration,
+) -> Result<crate::usage::AccountUsage, crate::usage::UsageError> {
+    use crate::codex::usage;
+    use crate::usage::{AccountUsage, UsageError};
+    let mut command = Command::new(program);
+    command.arg("app-server").current_dir(std::env::temp_dir());
+    if let Some(home) = home {
+        command.env("CODEX_HOME", home);
+    }
+    let mut server = Server::spawn(command).map_err(|error| {
+        UsageError::Failed(format!("could not run {}: {error}", program.display()))
+    })?;
+    let usage = |limits| AccountUsage {
+        agent: "codex".into(),
+        account: usage::account(home),
+        limits,
+    };
+    let asking = async {
+        let initialize = serde_json::json!({ "method": "initialize", "params": {
+            "clientInfo": {
+                "name": crate::codex::translate::CLIENT_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        } });
+        ask(&mut server, 1, initialize).await?;
+        server
+            .write(&[serde_json::json!({ "method": "initialized" })])
+            .await;
+        let account =
+            serde_json::json!({ "method": "account/read", "params": { "refreshToken": false } });
+        let account = ask(&mut server, 2, account).await?;
+        if crate::codex::auth::signed_out(&account) {
+            return Err(UsageError::Failed("Codex is not signed in".into()));
+        }
+        if usage::api_key(&account) {
+            return Ok(usage(Vec::new()));
+        }
+        let read = serde_json::json!({ "method": usage::METHOD, "params": null });
+        Ok(usage(usage::limits(&ask(&mut server, 3, read).await?)))
+    };
+    let read = tokio::time::timeout(timeout, asking)
+        .await
+        .unwrap_or_else(|_| {
+            Err(UsageError::Failed(
+                "Codex did not tell its usage in time".into(),
+            ))
+        });
+    server.stop().await;
+    read
+}
+
+/// Sends `request` under `id` and gives its result, passing over what else
+/// the app server says meanwhile.
+async fn ask(
+    server: &mut Server,
+    id: u64,
+    mut request: Value,
+) -> Result<Value, crate::usage::UsageError> {
+    use crate::usage::UsageError;
+    request["id"] = id.into();
+    let method = request["method"].as_str().unwrap_or_default().to_string();
+    server.write(&[request]).await;
+    loop {
+        let Some(message) = server.read().await else {
+            return Err(UsageError::Failed(format!(
+                "Codex's app server ended before answering {method}"
+            )));
+        };
+        if message.get("method").is_some() || message["id"].as_u64() != Some(id) {
+            continue;
+        }
+        return match message.get("error") {
+            Some(error) => Err(UsageError::Failed(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("the app server refused")
+                    .to_string(),
+            )),
+            None => Ok(message["result"].clone()),
+        };
     }
 }
 

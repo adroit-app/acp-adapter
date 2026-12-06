@@ -156,7 +156,7 @@ impl std::error::Error for UsageError {}
 
 /// Whether acp-adapter can read `agent`'s usage limits.
 pub fn supported(agent: &str) -> bool {
-    matches!(agent, "claude")
+    matches!(agent, "claude" | "codex")
 }
 
 /// Reads `account`'s usage limits without a session: the agent is asked
@@ -173,6 +173,7 @@ pub async fn read(account: &Account) -> Result<AccountUsage, UsageError> {
         "claude" => {
             crate::claude::process::read_usage(&program("claude"), home, READ_TIMEOUT).await
         }
+        "codex" => crate::codex::process::read_usage(&program("codex"), home, READ_TIMEOUT).await,
         _ => Err(UsageError::Unsupported),
     }
 }
