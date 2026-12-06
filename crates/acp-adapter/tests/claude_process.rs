@@ -325,3 +325,274 @@ async fn session_list_lists_the_conversations_claude_code_had_in_a_folder() {
         .expect("timed out")
         .expect("the connection failed");
 }
+
+#[cfg(feature = "session-fork")]
+mod fork {
+    use super::*;
+
+    pub const ORIGINAL: &str = "0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab";
+
+    /// Where Claude Code keeps the transcripts of conversations in `cwd`.
+    pub fn transcripts(config: &ClaudeConfig, cwd: &Path) -> PathBuf {
+        config
+            .config_dir
+            .clone()
+            .unwrap()
+            .join("projects")
+            .join(acp_adapter::claude::transcript::escape(cwd))
+    }
+
+    /// Records the conversation [`ORIGINAL`] in `cwd`, a prompt and its
+    /// answer; gives its transcript and what it holds.
+    pub fn original(config: &ClaudeConfig, cwd: &Path) -> (PathBuf, String) {
+        let transcript = transcripts(config, cwd).join(format!("{ORIGINAL}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let recorded = format!(
+            "{{\"type\":\"user\",\"uuid\":\"p1\",\"sessionId\":\"{ORIGINAL}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+             {{\"type\":\"assistant\",\"uuid\":\"x1\",\"sessionId\":\"{ORIGINAL}\",\"message\":{{\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"hello\"}}]}}}}\n"
+        );
+        std::fs::write(&transcript, &recorded).unwrap();
+        (transcript, recorded)
+    }
+
+    /// Forks [`ORIGINAL`] and sends `prompts` to the fork: gives the fork's
+    /// id and every message the client was told, with its session.
+    pub async fn fork_and_prompt(
+        config: ClaudeConfig,
+        cwd: &Path,
+        prompts: &[&str],
+    ) -> (String, Vec<(String, String)>) {
+        use acp_adapter::acp::v1::schema::ForkSessionRequest;
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = said.clone();
+        let forked = Arc::new(Mutex::new(String::new()));
+        let named = forked.clone();
+        let cwd = cwd.to_path_buf();
+        let prompts: Vec<String> = prompts.iter().map(|prompt| prompt.to_string()).collect();
+        let client = Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    let text = match notification.update {
+                        SessionUpdate::UserMessageChunk(chunk)
+                        | SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                            ContentBlock::Text(text) => text.text,
+                            _ => return Ok(()),
+                        },
+                        _ => return Ok(()),
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push((notification.session_id.0.to_string(), text));
+                    Ok(())
+                },
+                acp_adapter::acp::on_receive_notification!(),
+            )
+            .connect_with(adapter(config), async move |cx| {
+                let init = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert!(init.agent_capabilities.session_capabilities.fork.is_some());
+                let fork = cx
+                    .send_request(ForkSessionRequest::new(ORIGINAL, cwd))
+                    .block_task()
+                    .await?;
+                *named.lock().unwrap() = fork.session_id.0.to_string();
+                for prompt in prompts {
+                    cx.send_request(PromptRequest::new(
+                        fork.session_id.clone(),
+                        vec![prompt.into()],
+                    ))
+                    .block_task()
+                    .await?;
+                }
+                Ok(())
+            });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+        let forked = forked.lock().unwrap().clone();
+        let said = said.lock().unwrap().clone();
+        (forked, said)
+    }
+
+    /// The arguments Claude Code was started with, one start a line.
+    pub fn starts(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn copying(forked: &str) -> String {
+        format!("--resume {ORIGINAL} --fork-session --session-id {forked}")
+    }
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_replays_the_conversation_and_runs_claude_code_on_a_copy_under_its_own_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let config = config(&log, false);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let (transcript, recorded) = fork::original(&config, &cwd);
+
+    let (forked, said) = fork::fork_and_prompt(config, &cwd, &["two"]).await;
+
+    assert_ne!(forked, fork::ORIGINAL);
+    assert_eq!(
+        said,
+        [
+            (forked.clone(), "hi".to_string()),
+            (forked.clone(), "hello".to_string()),
+            (forked.clone(), "echo: two".to_string()),
+        ]
+    );
+    let starts = fork::starts(&log);
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].ends_with(&fork::copying(&forked)), "{starts:?}");
+    assert_eq!(std::fs::read_to_string(&transcript).unwrap(), recorded);
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_restarted_before_claude_code_wrote_its_copy_copies_the_conversation_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    // Claude Code ends after each turn and writes no transcript.
+    let config = config(&log, true);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    fork::original(&config, &cwd);
+
+    let (forked, said) = fork::fork_and_prompt(config, &cwd, &["one", "two"]).await;
+
+    let answers: Vec<&str> = said.iter().skip(2).map(|(_, text)| text.as_str()).collect();
+    assert_eq!(answers, ["echo: one", "echo: two"]);
+    let starts = fork::starts(&log);
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for start in &starts {
+        assert!(start.ends_with(&fork::copying(&forked)), "{starts:?}");
+    }
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_whose_copy_claude_code_wrote_is_resumed_when_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let mut config = config(&log, true);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    fork::original(&config, &cwd);
+    config.args.push("--record".into());
+    config
+        .args
+        .push(fork::transcripts(&config, &cwd).into_os_string());
+
+    let (forked, _) = fork::fork_and_prompt(config, &cwd, &["one", "two"]).await;
+
+    let starts = fork::starts(&log);
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(starts[0].ends_with(&fork::copying(&forked)), "{starts:?}");
+    assert!(
+        starts[1].ends_with(&format!("--resume {forked}")),
+        "{starts:?}"
+    );
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation_again() {
+    use acp_adapter::acp::v1::schema::SessionId;
+    use acp_adapter::adapter::{AgentCommand, Backend, Open, PromptId};
+    use acp_adapter::claude::ClaudeBackend;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let config = config(&log, false);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    fork::original(&config, &cwd);
+    let backend = ClaudeBackend::new(config);
+    let forked = SessionId::new("5d0c1f2e-3b4a-4c69-8e7d-1a2b3c4d5e6f");
+    let open = |load: bool, fork: Option<&str>| Open {
+        session_id: forked.clone(),
+        cwd: cwd.clone(),
+        mcp_servers: Vec::new(),
+        load,
+        fork: fork.map(SessionId::new),
+        replay: true,
+        given_up: Default::default(),
+        client: Default::default(),
+    };
+    // Taken over, then closed before any turn, as a restart does.
+    let first = backend
+        .open(open(false, Some(fork::ORIGINAL)))
+        .await
+        .unwrap();
+    drop(first);
+
+    let again = tokio::time::timeout(TIMEOUT, backend.open(open(true, None)))
+        .await
+        .expect("timed out")
+        .expect("the fork opens again");
+
+    assert_eq!(again.history.len(), 2, "the conversation is replayed");
+    again
+        .link
+        .commands
+        .send(AgentCommand::Prompt {
+            id: PromptId("p1".into()),
+            prompt: vec!["one".into()],
+        })
+        .unwrap();
+    let mut events = again.link.events;
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, acp_adapter::adapter::AgentEvent::TurnEnded { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out");
+    let starts = fork::starts(&log);
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].ends_with(&fork::copying(&forked.0)), "{starts:?}");
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test(flavor = "multi_thread")]
+async fn forking_a_conversation_claude_code_does_not_have_is_refused() {
+    use acp_adapter::acp::v1::schema::ForkSessionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .connect_with(adapter(config(&log, false)), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let refused = cx
+                .send_request(ForkSessionRequest::new(
+                    "0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab",
+                    cwd,
+                ))
+                .block_task()
+                .await
+                .expect_err("refused");
+            assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert!(!log.exists(), "Claude Code was started");
+}

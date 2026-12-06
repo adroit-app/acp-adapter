@@ -26,6 +26,10 @@ pub struct Launch {
     /// Whether Claude Code already has a conversation under `session`, so the
     /// first start resumes it rather than starting it.
     pub resume: bool,
+    /// The conversation a forked session copies: each start copies that
+    /// conversation into `session` (`--fork-session`) until Claude Code has
+    /// written the copy's transcript, and starts after that resume the copy.
+    pub fork: Option<String>,
     pub model: Option<String>,
     pub permission_mode: Option<String>,
     /// The program and arguments that serve the permission prompt tool; the
@@ -118,7 +122,16 @@ pub fn arguments(launch: &Launch, config: &Path, resume: bool) -> Vec<OsString> 
         args.push("--permission-mode".into());
         args.push(mode.into());
     }
-    args.push(if resume { "--resume" } else { "--session-id" }.into());
+    match (&launch.fork, resume) {
+        (Some(original), false) => {
+            args.push("--resume".into());
+            args.push(original.into());
+            args.push("--fork-session".into());
+            args.push("--session-id".into());
+        }
+        (_, true) => args.push("--resume".into()),
+        (None, false) => args.push("--session-id".into()),
+    }
     args.push(launch.session.clone().into());
     args
 }
@@ -275,7 +288,8 @@ pub async fn drive(
                         took = ended.took;
                     }
                     // The conversation exists now; the next start resumes it.
-                    resume = true;
+                    // A fork's copy is looked for before each start instead.
+                    resume |= launch.fork.is_none();
                     waiting.clear();
                     if took && claude.untaken() {
                         // It ended between turns, as after an interrupt, with
@@ -377,6 +391,23 @@ pub async fn append_title(path: &Path, session: &str, title: &str) -> std::io::R
     file.flush().await
 }
 
+/// Whether Claude Code has written a forked session's copy. Not assumed
+/// from a start or a turn: a start that ended before Claude Code wrote it
+/// would leave nothing to resume, so until it is there each start copies the
+/// conversation again.
+async fn copied(launch: &Launch) -> bool {
+    let Some(dir) = launch.config_dir.clone() else {
+        return false;
+    };
+    let (cwd, session) = (launch.cwd.clone(), launch.session.clone());
+    // The search reads directories, so it runs on the blocking pool.
+    tokio::task::spawn_blocking(move || crate::claude::transcript::find(&dir, &cwd, &session))
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// Carries out one thing the translation said. True when Claude Code could
 /// not be started for it.
 async fn carry_out(
@@ -390,10 +421,13 @@ async fn carry_out(
     match out {
         ToClaude::Write(message) => {
             if running.is_none() {
+                if !*resume && launch.fork.is_some() {
+                    *resume = copied(launch).await;
+                }
                 match Running::start(launch, config, *resume) {
                     Ok(started) => {
                         *running = Some(started);
-                        *resume = true;
+                        *resume |= launch.fork.is_none();
                     }
                     Err(error) => {
                         tracing::error!(%error, "could not start Claude Code");
@@ -475,6 +509,7 @@ mod tests {
             cwd: "/work".into(),
             session: "s1".into(),
             resume: false,
+            fork: None,
             model: Some("opus".into()),
             permission_mode: None,
             permission_helper: vec!["/bin/acp-adapter".into(), "__permission-mcp".into()],
@@ -556,6 +591,38 @@ mod tests {
         let args = arguments(&launch(), Path::new("/tmp/mcp.json"), true);
         let tail: Vec<_> = args[args.len() - 2..].to_vec();
         assert_eq!(tail, [OsString::from("--resume"), OsString::from("s1")]);
+    }
+
+    #[test]
+    fn a_fork_first_starts_as_a_copy_of_the_conversation_under_its_own_id() {
+        let launch = Launch {
+            fork: Some("original".into()),
+            ..launch()
+        };
+        let args = arguments(&launch, Path::new("/tmp/mcp.json"), false);
+        let tail: Vec<_> = args[args.len() - 5..].to_vec();
+        assert_eq!(
+            tail,
+            [
+                "--resume",
+                "original",
+                "--fork-session",
+                "--session-id",
+                "s1"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn a_fork_started_once_resumes_its_own_copy() {
+        let launch = Launch {
+            fork: Some("original".into()),
+            ..launch()
+        };
+        let args = arguments(&launch, Path::new("/tmp/mcp.json"), true);
+        let tail: Vec<_> = args[args.len() - 3..].to_vec();
+        assert_eq!(tail, ["opus", "--resume", "s1"].map(OsString::from));
     }
 
     #[test]

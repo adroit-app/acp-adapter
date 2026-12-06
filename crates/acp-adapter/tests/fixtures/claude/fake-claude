@@ -4,8 +4,11 @@
 # with "echo: <text>", followed by "[image <data>]" for each image it was
 # given. `--log FILE` appends its arguments to FILE, and
 # `--exit-after-turn` makes it end after each turn, as an interrupted Claude
-# Code does. `claude auth status` reports a login; `auth login` and
-# `auth logout` print what they were asked and succeed.
+# Code does. `--record DIR` appends each turn to `DIR/<session>.jsonl`, the
+# session being the one `--session-id` names or else the one `--resume`
+# does, as Claude Code writes its transcript. `claude auth status` reports a
+# login; `auth login` and `auth logout` print what they were asked and
+# succeed.
 use strict;
 use warnings;
 
@@ -16,11 +19,15 @@ if (@ARGV && $ARGV[0] eq 'auth') {
     print "auth $ARGV[1]: @ARGV[2..$#ARGV]\n";
     exit 0;
 }
-my ($log, $exit_after_turn);
+my ($log, $exit_after_turn, $record, $session_id, $resumed);
 for (my $i = 0; $i < @ARGV; $i++) {
     if ($ARGV[$i] eq '--log') { $log = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--exit-after-turn') { $exit_after_turn = 1 }
+    elsif ($ARGV[$i] eq '--record') { $record = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--session-id') { $session_id = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--resume') { $resumed = $ARGV[++$i] }
 }
+my $session = $session_id // $resumed // '';
 if ($log) {
     open my $out, '>>', $log or die "$log: $!";
     print {$out} join(' ', @ARGV), "\n";
@@ -34,6 +41,11 @@ while (my $line = <STDIN>) {
     while ($line =~ /"data":"([^"]*)"/g) { $text .= " [image $1]" }
     print qq({"type":"command_lifecycle","command_uuid":"$uuid","state":"started"}\n);
     print qq({"type":"assistant","message":{"id":"m-$uuid","content":[{"type":"text","text":"echo: $text"}]},"parent_tool_use_id":null}\n);
+    if ($record) {
+        open my $out, '>>', "$record/$session.jsonl" or die "$record/$session.jsonl: $!";
+        print {$out} qq({"type":"user","uuid":"$uuid","sessionId":"$session","message":{"role":"user","content":"$text"}}\n);
+        close $out;
+    }
     print qq({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}\n);
     exit 0 if $exit_after_turn;
 }

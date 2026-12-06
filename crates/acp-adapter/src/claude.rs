@@ -14,9 +14,10 @@ pub mod tools;
 pub mod transcript;
 pub mod translate;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::{
@@ -89,6 +90,9 @@ pub struct ClaudeBackend {
     resume: Mutex<Option<String>>,
     /// Titles the user set before their session had a transcript.
     pending_titles: process::PendingTitles,
+    /// The conversation each forked session copies, by the fork's id, so a
+    /// fork opened again before Claude Code wrote its copy copies it again.
+    forks: Arc<Mutex<HashMap<String, SessionId>>>,
 }
 
 impl ClaudeBackend {
@@ -96,6 +100,7 @@ impl ClaudeBackend {
         Self {
             resume: Mutex::new(config.resume.clone()),
             pending_titles: process::PendingTitles::default(),
+            forks: Arc::default(),
             config,
         }
     }
@@ -132,7 +137,7 @@ impl Backend for ClaudeBackend {
             logout: true,
             list_sessions: true,
             set_title: true,
-            fork_session: false,
+            fork_session: true,
         }
     }
 
@@ -191,16 +196,39 @@ impl Backend for ClaudeBackend {
         let config = self.config.clone();
         let config_dir = self.config_dir();
         let pending_titles = self.pending_titles.clone();
+        let forks = self.forks.clone();
         Box::pin(async move {
-            let found =
-                find_transcript(config_dir.clone(), open.cwd.clone(), &open.session_id).await;
+            // A fork reads the conversation it copies; the copy has none yet.
+            let mut fork = open.fork.clone();
+            let mut recorded = fork.clone().unwrap_or_else(|| open.session_id.clone());
+            let mut found = find_transcript(config_dir.clone(), open.cwd.clone(), &recorded).await;
+            let remembered = forks
+                .lock()
+                .ok()
+                .and_then(|forks| forks.get(&*open.session_id.0).cloned());
+            if found.is_none()
+                && fork.is_none()
+                && open.load
+                && let Some(original) = remembered
+            {
+                // Claude Code has not written the copy yet: it is copied
+                // again, rather than resumed from nothing.
+                found = find_transcript(config_dir.clone(), open.cwd.clone(), &original).await;
+                recorded = original.clone();
+                fork = Some(original);
+            }
+            if let Some(original) = &fork
+                && let Ok(mut forks) = forks.lock()
+            {
+                forks.insert(open.session_id.0.to_string(), original.clone());
+            }
             if config.check_sign_in
                 && process::sign_in(&config.program).await == auth::SignIn::SignedOut
             {
                 return Err(crate::acp::Error::auth_required()
                     .data("Claude Code is not signed in".to_string()));
             }
-            let (history, title) = match (&found, open.load) {
+            let (history, title) = match (&found, open.load || fork.is_some()) {
                 (Some(path), true) => {
                     let jsonl = tokio::fs::read_to_string(path).await.map_err(|error| {
                         crate::acp::Error::internal_error().data(error.to_string())
@@ -216,7 +244,7 @@ impl Backend for ClaudeBackend {
                 }
                 (None, true) => {
                     return Err(crate::acp::Error::invalid_params()
-                        .data(format!("Claude Code has no session {}", open.session_id.0)));
+                        .data(format!("Claude Code has no session {}", recorded.0)));
                 }
                 _ => (transcript::History::default(), None),
             };
@@ -226,7 +254,8 @@ impl Backend for ClaudeBackend {
                 program: config.program,
                 cwd: open.cwd.clone(),
                 session: open.session_id.0.to_string(),
-                resume: found.is_some(),
+                resume: found.is_some() && fork.is_none(),
+                fork: fork.map(|original| original.0.to_string()),
                 model: config.model,
                 permission_mode: config.permission_mode,
                 permission_helper: config.permission_helper,

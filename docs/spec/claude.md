@@ -12,7 +12,12 @@ the conversation continues.
 A new session's id is Claude Code's session id, so `claude --resume <id>`
 opens the same conversation, and `session/load` with an id of a
 conversation Claude Code has — started by acp-adapter or not — replays it
-and continues it. `session/list` lists the conversations Claude Code has in
+and continues it. `session/fork` of such a conversation, even one still
+running in a terminal, replays it under a new id and continues a copy that
+Claude Code makes of it, under that id; the conversation forked is never
+written to. Until Claude Code has written the copy, a fork that Claude Code
+restarts, or that is loaded again through the same adapter, makes the copy
+again from the conversation forked. `session/list` lists the conversations Claude Code has in
 the folder asked for, or in every folder, most recently active first,
 titled by the title Claude Code or the user gave them.
 
