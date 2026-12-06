@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::acp::v1::schema::{
-    ContentBlock, ContentChunk, ImageContent, MessageId, SessionId, SessionUpdate,
+    ContentBlock, ContentChunk, ImageContent, MessageId, SessionId, SessionInfo, SessionUpdate,
 };
-use crate::adapter::{AgentEvent, PromptId};
+use crate::adapter::{AgentEvent, ListQuery, PromptId, SessionPage};
 use serde_json::Value;
 
 use crate::claude::translate::Claude;
@@ -191,6 +191,124 @@ pub fn title(jsonl: &str) -> Option<(String, bool)> {
         .or(generated.map(|title| (title, false)))
 }
 
+/// How many sessions a page of [`list`] holds.
+const PAGE: usize = 50;
+
+/// One page of the sessions Claude Code has transcripts of, most recently
+/// written first: those of `query.cwd`'s project, or of every project
+/// without one. A transcript is the user's session only when the user said
+/// something in it; Claude Code also leaves transcripts that hold only its
+/// own bookkeeping. A session listed without a folder asked for is in the
+/// folder its transcript records, as the project directory's name cannot
+/// be read back into a path.
+pub fn list(config: &Path, query: &ListQuery) -> Result<SessionPage, crate::acp::Error> {
+    let after = match &query.cursor {
+        Some(cursor) => Some(parse_cursor(cursor).ok_or_else(|| {
+            crate::acp::Error::invalid_params().data(format!("Unknown cursor {cursor}"))
+        })?),
+        None => None,
+    };
+    let projects = config.join("projects");
+    let dirs: Vec<PathBuf> = match &query.cwd {
+        Some(cwd) => {
+            let mut dirs = vec![projects.join(escape(cwd))];
+            if let Ok(real) = cwd.canonicalize()
+                && real != *cwd
+            {
+                dirs.push(projects.join(escape(&real)));
+            }
+            dirs
+        }
+        None => std::fs::read_dir(&projects)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect(),
+    };
+    let mut found: Vec<(u128, String, PathBuf)> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "jsonl" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?.to_string();
+            let metadata = entry
+                .metadata()
+                .ok()
+                .filter(|metadata| metadata.is_file())?;
+            let written = metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some((written, id, path))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // A folder and its real path may both have a project holding the same
+    // session; the newest transcript is the one Claude Code goes on.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|(_, id, _)| seen.insert(id.clone()));
+    let mut page = SessionPage::default();
+    let mut rest = found
+        .into_iter()
+        .filter(|(written, id, _)| {
+            after.as_ref().is_none_or(|(after_written, after_id)| {
+                (written < after_written) || (written == after_written && id > after_id)
+            })
+        })
+        .peekable();
+    while page.sessions.len() < PAGE {
+        let Some((written, id, path)) = rest.next() else {
+            break;
+        };
+        let Ok(jsonl) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(recorded) = conversed(&jsonl) else {
+            continue;
+        };
+        let Some(cwd) = query.cwd.clone().or(recorded) else {
+            continue;
+        };
+        let seconds = (written / 1_000_000_000) as u64;
+        page.sessions.push(
+            SessionInfo::new(id.clone(), cwd)
+                .title(title(&jsonl).map(|(title, _)| title))
+                .updated_at(crate::codex::list::rfc3339(seconds)),
+        );
+        if page.sessions.len() == PAGE && rest.peek().is_some() {
+            page.next_cursor = Some(format!("{written}/{id}"));
+        }
+    }
+    Ok(page)
+}
+
+/// Where a page ended: the last session's write time and id.
+fn parse_cursor(cursor: &str) -> Option<(u128, String)> {
+    let (written, id) = cursor.split_once('/')?;
+    Some((written.parse().ok()?, id.to_string()))
+}
+
+/// Whether the user said something in a transcript, and if so, the folder
+/// it records the session ran in.
+fn conversed(jsonl: &str) -> Option<Option<PathBuf>> {
+    let entry = jsonl
+        .lines()
+        .filter(|line| line.contains("\"user\""))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| {
+            entry["type"] == "user" && entry["isSidechain"] != true && entry["isMeta"] != true
+        })?;
+    Some(entry["cwd"].as_str().map(PathBuf::from))
+}
+
 /// The transcript line that records a title the user set, as Claude Code
 /// records its own renames.
 pub fn title_entry(session: &str, title: &str) -> String {
@@ -288,6 +406,128 @@ mod tests {
             find(&config, Path::new("/work"), "s1"),
             Some(project.join("s1.jsonl"))
         );
+    }
+
+    /// Writes the transcript of `session` under the project of `dir`, last
+    /// written `seconds` after the epoch.
+    fn transcript(config: &Path, dir: &str, session: &str, seconds: u64, jsonl: &str) {
+        let project = config.join("projects").join(dir);
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::write(&path, jsonl).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    const SAID: &str = r#"{"type":"user","cwd":"/work","message":{"role":"user","content":"hi"}}"#;
+
+    fn ids(page: &SessionPage) -> Vec<&str> {
+        page.sessions
+            .iter()
+            .map(|session| session.session_id.0.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_sessions_of_a_folder_are_listed_most_recent_first_with_their_titles() {
+        let config = tempfile::tempdir().unwrap();
+        let titled = format!("{SAID}\n{}", title_entry("old", "Release prep"));
+        transcript(config.path(), "-work", "old", 1_000, &titled);
+        transcript(config.path(), "-work", "new", 2_000, SAID);
+        transcript(config.path(), "-elsewhere", "other", 3_000, SAID);
+        let query = ListQuery {
+            cwd: Some(PathBuf::from("/work")),
+            cursor: None,
+        };
+        let page = list(config.path(), &query).unwrap();
+        assert_eq!(ids(&page), ["new", "old"]);
+        assert_eq!(page.sessions[0].title, None);
+        assert_eq!(page.sessions[1].title.as_deref(), Some("Release prep"));
+        assert_eq!(
+            page.sessions[1].updated_at.as_deref(),
+            Some("1970-01-01T00:16:40Z")
+        );
+        assert_eq!(page.sessions[1].cwd, Path::new("/work"));
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn a_transcript_without_a_word_from_the_user_or_of_a_subagent_is_not_listed() {
+        let config = tempfile::tempdir().unwrap();
+        transcript(config.path(), "-work", "said", 1_000, SAID);
+        transcript(
+            config.path(),
+            "-work",
+            "silent",
+            2_000,
+            r#"{"type":"file-history-snapshot","snapshot":{}}"#,
+        );
+        transcript(
+            config.path(),
+            "-work/said/subagents",
+            "agent-a1",
+            3_000,
+            SAID,
+        );
+        let query = ListQuery {
+            cwd: Some(PathBuf::from("/work")),
+            cursor: None,
+        };
+        assert_eq!(ids(&list(config.path(), &query).unwrap()), ["said"]);
+    }
+
+    #[test]
+    fn a_long_listing_goes_on_from_where_its_page_ended() {
+        let config = tempfile::tempdir().unwrap();
+        let count = PAGE + 5;
+        for n in 0..count {
+            transcript(config.path(), "-work", &format!("s{n:03}"), n as u64, SAID);
+        }
+        let mut query = ListQuery {
+            cwd: Some(PathBuf::from("/work")),
+            cursor: None,
+        };
+        let first = list(config.path(), &query).unwrap();
+        assert_eq!(first.sessions.len(), PAGE);
+        assert_eq!(ids(&first)[0], format!("s{:03}", count - 1));
+        query.cursor = first.next_cursor.clone();
+        assert!(query.cursor.is_some());
+        let second = list(config.path(), &query).unwrap();
+        assert_eq!(ids(&second), ["s004", "s003", "s002", "s001", "s000"]);
+        assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn a_cursor_no_listing_gave_is_refused() {
+        let config = tempfile::tempdir().unwrap();
+        let query = ListQuery {
+            cwd: None,
+            cursor: Some("nonsense".into()),
+        };
+        assert!(list(config.path(), &query).is_err());
+    }
+
+    #[test]
+    fn without_a_folder_every_session_is_listed_in_the_folder_it_was_started_in() {
+        let config = tempfile::tempdir().unwrap();
+        transcript(config.path(), "-work", "here", 1_000, SAID);
+        let there = r#"{"type":"user","cwd":"/there","message":{"role":"user","content":"hi"}}"#;
+        transcript(config.path(), "-there", "there", 2_000, there);
+        let page = list(config.path(), &ListQuery::default()).unwrap();
+        assert_eq!(ids(&page), ["there", "here"]);
+        assert_eq!(page.sessions[0].cwd, Path::new("/there"));
+        assert_eq!(page.sessions[1].cwd, Path::new("/work"));
+    }
+
+    #[test]
+    fn without_a_projects_directory_nothing_is_listed() {
+        let config = tempfile::tempdir().unwrap();
+        let page = list(config.path(), &ListQuery::default()).unwrap();
+        assert_eq!(page, SessionPage::default());
     }
 
     #[test]

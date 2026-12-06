@@ -250,3 +250,49 @@ async fn a_session_takes_claude_code_s_title_after_a_turn_and_keeps_one_the_user
         Some(("Mine".to_string(), true))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_list_lists_the_conversations_claude_code_had_in_a_folder() {
+    use acp_adapter::acp::v1::schema::ListSessionsRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&dir.path().join("args.log"), false);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let project = config
+        .config_dir
+        .clone()
+        .unwrap()
+        .join("projects")
+        .join(acp_adapter::claude::transcript::escape(&cwd));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n\
+         {\"type\":\"ai-title\",\"aiTitle\":\"Greeting\",\"sessionId\":\"0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab\"}\n",
+    )
+    .unwrap();
+    let client = Client.v1().connect_with(adapter(config), async move |cx| {
+        let init = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        assert!(init.agent_capabilities.session_capabilities.list.is_some());
+        let listed = cx
+            .send_request(ListSessionsRequest::new().cwd(cwd.clone()))
+            .block_task()
+            .await?;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(
+            listed.sessions[0].session_id.0.as_ref(),
+            "0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab"
+        );
+        assert_eq!(listed.sessions[0].title.as_deref(), Some("Greeting"));
+        assert_eq!(listed.sessions[0].cwd, cwd);
+        assert!(listed.sessions[0].updated_at.is_some());
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}

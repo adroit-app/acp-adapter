@@ -22,7 +22,9 @@ use crate::acp::BoxFuture;
 use crate::acp::v1::schema::{
     AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
 };
-use crate::adapter::{Adapter, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened};
+use crate::adapter::{
+    Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
+};
 use tokio::sync::mpsc;
 
 /// How Claude Code is run.
@@ -115,7 +117,7 @@ impl Backend for ClaudeBackend {
             embedded_context: true,
             auth_methods: self.config.login_methods.clone(),
             logout: true,
-            list_sessions: false,
+            list_sessions: true,
             set_title: true,
         }
     }
@@ -129,6 +131,19 @@ impl Backend for ClaudeBackend {
     fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
         let program = self.config.program.clone();
         Box::pin(async move { process::logout(&program).await })
+    }
+
+    fn list_sessions(
+        &self,
+        query: ListQuery,
+    ) -> BoxFuture<'static, Result<SessionPage, crate::acp::Error>> {
+        let config_dir = self.config_dir();
+        Box::pin(async move {
+            let Some(dir) = config_dir else {
+                return Ok(SessionPage::default());
+            };
+            off_the_runtime(move || transcript::list(&dir, &query)).await?
+        })
     }
 
     fn set_title(

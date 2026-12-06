@@ -12,7 +12,9 @@ the conversation continues.
 A new session's id is Claude Code's session id, so `claude --resume <id>`
 opens the same conversation, and `session/load` with an id of a
 conversation Claude Code has — started by acp-adapter or not — replays it
-and continues it.
+and continues it. `session/list` lists the conversations Claude Code has in
+the folder asked for, or in every folder, most recently active first,
+titled by the title Claude Code or the user gave them.
 
 ## Prompts
 
@@ -94,7 +96,7 @@ acp-adapter uses Claude Code signed in as the user signed it in.
 
 ## Not supported
 
-- On v1, `session/list`, `session/resume` and `session/close`; on v2,
+- On v1, `session/resume` and `session/close`; on v2,
   what [protocol.md](protocol.md) lists. Session modes on either.
 - `authenticate`: no login runs inside the ACP connection.
 - `auth/status` and `auth/status_update`.
