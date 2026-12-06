@@ -54,8 +54,10 @@ pub struct ClaudeConfig {
     pub permission_helper: Vec<OsString>,
     /// More arguments for Claude Code, before the adapter's own.
     pub args: Vec<OsString>,
-    /// Claude Code's configuration directory, where its transcripts are;
-    /// [`transcript::config_dir`] of [`Self::env`] when unset.
+    /// Claude Code's configuration directory, where its login and
+    /// transcripts are: every `claude` the adapter starts is given it as
+    /// `CLAUDE_CONFIG_DIR`, over the one [`Self::env`] names. When unset,
+    /// [`transcript::config_dir`] of [`Self::env`].
     pub config_dir: Option<PathBuf>,
     /// The terminal methods that sign Claude Code in, offered to clients
     /// that run them ([`auth::login_methods`]). None by default: their
@@ -90,9 +92,14 @@ impl ClaudeConfig {
         }
     }
 
-    /// The environment Claude Code runs with.
+    /// The environment Claude Code runs with: [`Self::env`], and the
+    /// configuration directory given over the one it names.
     fn process_env(&self) -> Env {
-        self.env.clone()
+        crate::command::with_dir(
+            &self.env,
+            transcript::CONFIG_DIR_VAR,
+            self.config_dir.as_deref(),
+        )
     }
 
     /// The command that signs this Claude Code in ([`auth::login_command`]),

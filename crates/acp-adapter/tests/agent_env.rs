@@ -169,6 +169,58 @@ async fn claude_code_s_sessions_are_listed_from_the_configuration_directory_its_
     assert_eq!(listed, ["s1"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_runs_in_the_configuration_directory_given_over_the_one_its_environment_names()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (given, named) = (dir.path().join("given"), dir.path().join("named"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::write(given.join("usage.json"), CLAUDE_USAGE).unwrap();
+    let log = dir.path().join("starts");
+    let mut config = ClaudeConfig::new(vec!["true".into()]);
+    config.program = fixture("claude/fake-claude");
+    config.config_dir = Some(given.clone());
+    config.env = recording(&log, "work", "CLAUDE_CONFIG_DIR");
+    config.env.push(("CLAUDE_CONFIG_DIR".into(), named.into()));
+
+    use_every_way(
+        acp_adapter::claude::adapter(config.clone()),
+        dir.path().into(),
+    )
+    .await;
+    config.login_command(false).command().status().unwrap();
+    let read = usage::read(&config.account()).await.expect("read");
+
+    assert_eq!(read.account, Some(given.to_string_lossy().into_owned()));
+    let expected = format!("ACCOUNT=work CLAUDE_CONFIG_DIR={}", given.display());
+    let starts = starts(&log);
+    assert!(starts.len() >= 6, "{starts:?}");
+    for (args, vars) in starts {
+        assert_eq!(vars, expected, "{args}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_s_sessions_are_listed_from_the_configuration_directory_given_over_its_environment_s()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let given = dir.path().join("given");
+    let project = given.join("projects/-work");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("s1.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    let mut config = ClaudeConfig::new(Vec::new());
+    config.config_dir = Some(given);
+    config.env = env([("CLAUDE_CONFIG_DIR", dir.path().join("named").as_os_str())]);
+
+    let listed = list(acp_adapter::claude::adapter(config), "/work").await;
+
+    assert_eq!(listed, ["s1"]);
+}
+
 /// The ids of the sessions `agent` lists in `cwd`.
 async fn list(agent: impl ConnectTo<Client> + 'static, cwd: &str) -> Vec<String> {
     let cwd = PathBuf::from(cwd);

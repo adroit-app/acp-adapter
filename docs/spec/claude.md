@@ -10,8 +10,9 @@ ended, as after a cancel, is resumed for the next prompt or config change;
 the conversation continues. Every `claude` acp-adapter starts — for a
 session, the sign-in status, signing in and out, and the usage read — runs
 with the environment its configuration sets ([environment.md](environment.md)),
-and the transcripts are read from the configuration directory that
-environment names.
+in the configuration directory given (`ClaudeConfig::config_dir`, as
+`CLAUDE_CONFIG_DIR`, over the one that environment names), and the
+transcripts are read from that directory.
 
 A new session's id is Claude Code's session id, so `claude --resume <id>`
 opens the same conversation, and `session/load` with an id of a
