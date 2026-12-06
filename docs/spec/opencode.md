@@ -28,6 +28,8 @@ From what OpenCode advertises:
 - `session/resume` without a replay, for a v2 client that does not ask for
   the history.
 - `session/list`, OpenCode's sessions as it lists them.
+- `session/fork`, OpenCode's copy of the session, whose history it replays
+  as it loads the copy.
 - The session's model and mode as config options, and
   `session/set_config_option` to change them on OpenCode.
 
@@ -50,6 +52,5 @@ commands, and usage with cost.
 ## Not supported
 
 - OpenCode's own sign-in, which runs in its ACP connection.
-- `session/delete`, `session/fork` and additional directories, which
-  OpenCode advertises.
+- `session/delete` and additional directories, which OpenCode advertises.
 - The thought tokens OpenCode reports in a turn's answer.

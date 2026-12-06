@@ -36,6 +36,10 @@ pub struct Start {
     pub mcp_servers: Vec<McpServer>,
     /// The session to load, with its history; a new session without one.
     pub load: Option<SessionId>,
+    /// The session to fork (`session/fork`): the session opened is the
+    /// agent's copy of it, loaded for its history when the agent loads
+    /// sessions.
+    pub fork: Option<SessionId>,
     /// With `load`, whether the client is given the session's history. An
     /// agent that resumes sessions without replaying them is resumed when
     /// it is not, or when it cannot load them.
@@ -86,6 +90,7 @@ enum Sent {
     New,
     Load,
     Resume,
+    Fork,
     Authenticate,
     Prompt,
     /// A config option the client asked to change.
@@ -118,6 +123,8 @@ pub struct Translation {
     session: Option<SessionId>,
     /// The agent closes sessions (`session/close`).
     closes: bool,
+    /// The agent loads sessions (`session/load`).
+    loads: bool,
     next_id: u64,
     sent: HashMap<u64, Sent>,
     /// The agent's requests waiting on the user, by the ask they went as.
@@ -149,6 +156,7 @@ impl Translation {
             phase: Phase::Opening,
             session: None,
             closes: false,
+            loads: false,
             next_id: 0,
             sent: HashMap::new(),
             asks: HashMap::new(),
@@ -472,8 +480,18 @@ impl Translation {
                     result["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
                 let capabilities = &result["agentCapabilities"];
                 let loads = capabilities["loadSession"] == true;
+                self.loads = loads;
                 let resumes = capabilities["sessionCapabilities"]["resume"].is_object();
+                let forks = capabilities["sessionCapabilities"]["fork"].is_object();
+                if self.start.fork.is_some() && !forks {
+                    return self.refuse(
+                        crate::acp::Error::method_not_found()
+                            .data("the agent does not fork sessions"),
+                        step,
+                    );
+                }
                 let request = match self.start.load {
+                    _ if self.start.fork.is_some() => self.open_request(Sent::Fork),
                     Some(_) if loads && (self.start.replay || !resumes) => {
                         self.open_request(Sent::Load)
                     }
@@ -489,7 +507,7 @@ impl Translation {
                 };
                 step.send.push(request);
             }
-            Sent::New | Sent::Load | Sent::Resume => {
+            Sent::New | Sent::Load | Sent::Resume | Sent::Fork => {
                 if let Some(error) = error {
                     if error.code == crate::acp::Error::auth_required().code
                         && !self.signed_in_again
@@ -506,10 +524,9 @@ impl Translation {
                     }
                     return self.refuse(error, step);
                 }
-                let id = if sent != Sent::New {
-                    self.start.load.clone()
-                } else {
-                    result["sessionId"].as_str().map(SessionId::new)
+                let id = match sent {
+                    Sent::New | Sent::Fork => result["sessionId"].as_str().map(SessionId::new),
+                    _ => self.start.load.clone(),
                 };
                 let Some(id) = id else {
                     return self.refuse(
@@ -517,11 +534,20 @@ impl Translation {
                         step,
                     );
                 };
+                if sent == Sent::Fork && self.loads && self.start.replay {
+                    // The agent's fork replays nothing: its copy is loaded
+                    // for the history the client is given.
+                    self.start.fork = None;
+                    self.start.load = Some(id);
+                    let request = self.open_request(Sent::Load);
+                    step.send.push(request);
+                    return;
+                }
                 self.session = Some(id.clone());
                 self.phase = Phase::Open;
                 self.message = None;
                 let mut history = std::mem::take(&mut self.history);
-                if sent == Sent::New {
+                if matches!(sent, Sent::New | Sent::Fork) {
                     // A new session has no history: what the agent said
                     // while it opened, such as its commands, is told once
                     // the session is open.
@@ -577,11 +603,16 @@ impl Translation {
         }
     }
 
-    /// `session/new`, or `session/load` or `session/resume` of the session
-    /// to load, remembered as the request that opens the session.
+    /// `session/new`, `session/load` or `session/resume` of the session to
+    /// load, or `session/fork` of the session to fork, remembered as the
+    /// request that opens the session.
     fn open_request(&mut self, sent: Sent) -> Value {
         let mut params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
         self.opening = sent;
+        if let (Sent::Fork, Some(id)) = (sent, &self.start.fork) {
+            params["sessionId"] = json!(id.0);
+            return self.request(Sent::Fork, "session/fork", params);
+        }
         match (sent, &self.start.load) {
             (Sent::Load, Some(id)) => {
                 params["sessionId"] = json!(id.0);
@@ -701,7 +732,7 @@ pub fn describe(
         logout: capabilities["auth"]["logout"].is_object(),
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,
-        fork_session: false,
+        fork_session: capabilities["sessionCapabilities"]["fork"].is_object(),
     })
 }
 

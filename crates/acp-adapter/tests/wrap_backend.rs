@@ -55,7 +55,8 @@ impl Launch for InProcess {
 ///   mime type and data;
 /// - anything else: says it back, then how much context it used.
 ///
-/// Loading `fake-1` replays a prompt, an answer and the title `Earlier`.
+/// Loading `fake-1` replays a prompt, an answer and the title `Earlier`;
+/// forking any session gives `fake-1` as the copy.
 /// Its one config option is its model, `small` or `large`. It advertises
 /// images in prompts when `images` says so.
 async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
@@ -82,10 +83,14 @@ async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": { "image": images },
-                    "sessionCapabilities": { "list": {}, "close": {} },
+                    "sessionCapabilities": { "list": {}, "close": {}, "fork": {} },
                 },
             } })),
             Some("session/new") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "sessionId": "fake-1", "configOptions": [model("small")],
+            } })),
+            // Its copy of any session is `fake-1`.
+            Some("session/fork") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
                 "sessionId": "fake-1", "configOptions": [model("small")],
             } })),
             Some("session/set_config_option") => match params["value"].as_str() {
@@ -530,6 +535,53 @@ async fn a_loaded_session_replays_the_agent_s_history_and_title() {
     .await;
     assert_eq!(texts(&seen), ["Fix it", "Fixed.", "echo: again"]);
     assert_eq!(titles(&seen), ["Earlier"], "the agent's title stands");
+}
+
+#[cfg(feature = "session-fork")]
+#[tokio::test]
+async fn a_fork_is_the_agent_s_copy_with_the_history_it_loads() {
+    use acp_adapter::acp::v1::schema::ForkSessionRequest;
+    let (agent, heard) = hearing().await;
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async |cx| {
+            let init = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            assert!(init.agent_capabilities.session_capabilities.fork.is_some());
+            let fork = cx
+                .send_request(ForkSessionRequest::new("fake-0", "/work"))
+                .block_task()
+                .await?;
+            assert_eq!(fork.session_id.0.as_ref(), "fake-1");
+            cx.send_request(PromptRequest::new(fork.session_id, vec!["again".into()]))
+                .block_task()
+                .await?;
+            Ok(())
+        }))
+    .await;
+    assert_eq!(texts(&seen), ["Fix it", "Fixed.", "echo: again"]);
+    let heard = heard.lock().unwrap().clone();
+    let session: Vec<&str> = heard
+        .iter()
+        .map(String::as_str)
+        .filter(|method| method.starts_with("session/"))
+        .collect();
+    assert_eq!(
+        session[..3],
+        ["session/fork", "session/load", "session/prompt"],
+        "{heard:?}"
+    );
 }
 
 #[tokio::test]

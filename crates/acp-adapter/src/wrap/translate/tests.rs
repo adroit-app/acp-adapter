@@ -842,3 +842,81 @@ fn a_session_continued_on_an_agent_that_only_resumes_is_resumed_without_history(
     let (_, step) = continued(capabilities, true);
     assert_eq!(step.send[0]["method"], "session/resume");
 }
+
+/// A fork of session `s1` on an agent that advertises `capabilities`, once
+/// the agent was initialized.
+fn forked(capabilities: Value) -> (Translation, Step) {
+    let mut translation = Translation::with_ids(
+        Start {
+            cwd: "/work".into(),
+            fork: Some(SessionId::new("s1")),
+            replay: true,
+            ..Start::default()
+        },
+        "m",
+    );
+    translation.begin();
+    let step = translation.message(&initialized(capabilities));
+    (translation, step)
+}
+
+#[test]
+fn a_fork_is_asked_of_the_agent_and_its_copy_loaded_for_its_history() {
+    let capabilities = json!({ "loadSession": true, "sessionCapabilities": { "fork": {} } });
+    let (mut translation, step) = forked(capabilities);
+    assert_eq!(step.send[0]["method"], "session/fork");
+    assert_eq!(
+        step.send[0]["params"],
+        json!({ "sessionId": "s1", "cwd": "/work", "mcpServers": [] })
+    );
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "result": { "sessionId": "s2" } }));
+    assert!(step.opened.is_none());
+    assert_eq!(step.send[0]["method"], "session/load");
+    assert_eq!(step.send[0]["params"]["sessionId"], "s2");
+    translation.message(&json!({ "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s2", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done" } } } }));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 2,
+        "result": { "configOptions": [model("small")] } }));
+    let opened = step.opened.expect("opened").expect("open");
+    assert_eq!(opened.id, SessionId::new("s2"));
+    assert_eq!(opened.history.len(), 1);
+    assert_eq!(opened.history[0].0, SessionId::new("s2"));
+    assert_eq!(opened.config_options.len(), 1);
+}
+
+#[test]
+fn a_fork_on_an_agent_that_does_not_load_opens_the_copy_without_history() {
+    let (mut translation, _) = forked(json!({ "sessionCapabilities": { "fork": {} } }));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "result": { "sessionId": "s2", "configOptions": [model("small")] } }));
+    assert!(step.send.is_empty());
+    let opened = step.opened.expect("opened").expect("open");
+    assert_eq!(opened.id, SessionId::new("s2"));
+    assert!(opened.history.is_empty());
+    assert_eq!(opened.config_options.len(), 1);
+}
+
+#[test]
+fn a_fork_the_agent_does_not_advertise_is_refused_without_asking_it() {
+    let (_, step) = forked(json!({ "loadSession": true }));
+    assert!(step.send.is_empty());
+    let error = step.opened.expect("answered").expect_err("refused");
+    assert_eq!(error.code, crate::acp::Error::method_not_found().code);
+}
+
+#[test]
+fn an_agent_that_forks_is_described_as_forking() {
+    let result = |capabilities: Value| {
+        json!({ "protocolVersion": 1, "agentInfo": { "name": "fake", "version": "1" },
+            "agentCapabilities": capabilities })
+    };
+    let forks = describe(
+        &result(json!({ "sessionCapabilities": { "fork": {} } })),
+        Vec::new(),
+    );
+    assert!(forks.expect("described").fork_session);
+    let does_not = describe(&result(json!({ "loadSession": true })), Vec::new());
+    assert!(!does_not.expect("described").fork_session);
+}

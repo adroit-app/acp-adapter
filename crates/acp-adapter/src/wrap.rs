@@ -206,6 +206,7 @@ impl Backend for WrapBackend {
                 cwd: open.cwd.clone(),
                 mcp_servers: open.mcp_servers,
                 load: open.load.then(|| open.session_id.clone()),
+                fork: open.fork.clone(),
                 replay: open.replay,
                 client: open.client.clone(),
                 sign_in,
