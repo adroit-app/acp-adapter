@@ -9,8 +9,9 @@ use acp_adapter::acp::v1::schema::{
     AuthCapabilities, AuthMethod, AuthMethodTerminal, ClientCapabilities, ContentBlock,
     ContentChunk, InitializeRequest, LogoutRequest, NewSessionRequest, PermissionOption,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SessionUpdate, StopReason, ToolCallUpdate, ToolCallUpdateFields,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::ext::{QueueListRequest, QueueRemoveRequest};
@@ -220,6 +221,13 @@ impl Backend for Scripted {
                         });
                     }
                     AgentCommand::Interrupt => {}
+                    AgentCommand::SetConfigOption { change, value, .. } => {
+                        let level = value.as_value_id().map(|id| id.0.to_string());
+                        let _ = events.send(AgentEvent::ConfigOptions {
+                            options: thinking(&level.unwrap_or_default()),
+                            change: Some(change),
+                        });
+                    }
                 }
             }
         });
@@ -235,9 +243,23 @@ impl Backend for Scripted {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: named,
+                config_options: thinking("low"),
             })
         })
     }
+}
+
+/// The one config option the scripted agent offers: how hard it thinks.
+fn thinking(current: &str) -> Vec<SessionConfigOption> {
+    vec![SessionConfigOption::select(
+        "thought_level",
+        "Thinking",
+        current.to_string(),
+        vec![
+            SessionConfigSelectOption::new("low", "Low"),
+            SessionConfigSelectOption::new("high", "High"),
+        ],
+    )]
 }
 
 fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
@@ -705,4 +727,42 @@ fn an_open_call_still_waiting_lets_the_runtime_end_with_its_connection() {
     ending
         .recv_timeout(Duration::from_secs(2))
         .expect("the runtime waited on an open call after its connection ended");
+}
+
+#[tokio::test]
+async fn a_client_sets_a_config_option_the_agent_offers_and_is_told_every_option() {
+    let (backend, _) = scripted(false);
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        assert_eq!(session.config_options, Some(thinking("low")));
+        let set = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.session_id.clone(),
+                "thought_level",
+                "high",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(set.config_options, thinking("high"));
+        let refused = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.session_id,
+                "thought_level",
+                "max",
+            ))
+            .block_task()
+            .await;
+        assert!(refused.is_err(), "a value the option does not list");
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
 }

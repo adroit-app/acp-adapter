@@ -8,10 +8,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PermissionOptionKind, SessionId, SessionInfoUpdate, SessionUpdate, StopReason,
+    ConfigOptionUpdate, ContentBlock, PermissionOptionKind, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
+    SessionInfoUpdate, SessionUpdate, StopReason,
 };
 
-use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
+use crate::adapter::agent::{
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, PromptId, Question,
+};
 
 /// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
 const KEY_LIMIT: usize = 255;
@@ -120,6 +124,12 @@ pub enum Effect {
     },
     /// v2: the session's foreground state changed.
     State(Activity),
+    /// Answer a request to set a config option: with every option as it now
+    /// stands, or why it was not set.
+    Configured {
+        request: RequestId,
+        result: Result<Vec<SessionConfigOption>, String>,
+    },
 }
 
 /// A prompt held until the turn in flight ends.
@@ -176,6 +186,8 @@ pub struct Session {
     retries: HashMap<String, u32>,
     /// The session's title, and whether the user set it.
     title: Option<(String, bool)>,
+    /// The config options the agent offers, as they last stood.
+    config_options: Vec<SessionConfigOption>,
 }
 
 impl Session {
@@ -193,6 +205,7 @@ impl Session {
             paused: false,
             retries: HashMap::new(),
             title: None,
+            config_options: Vec::new(),
         }
     }
 
@@ -229,6 +242,48 @@ impl Session {
             session: self.id.clone(),
             update: SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title)),
         });
+    }
+
+    /// The config options the agent offers the session as it opens.
+    pub fn offer(&mut self, options: Vec<SessionConfigOption>) {
+        self.config_options = options;
+    }
+
+    /// The config options the agent offers, as they now stand.
+    pub fn config_options(&self) -> Vec<SessionConfigOption> {
+        self.config_options.clone()
+    }
+
+    /// The client asked to set a config option (`session/set_config_option`).
+    /// An option the agent does not offer, or a value it does not list, is
+    /// refused here; the agent is asked to make the rest.
+    pub fn set_config_option(
+        &mut self,
+        request: RequestId,
+        config: SessionConfigId,
+        value: SessionConfigOptionValue,
+    ) -> Vec<Effect> {
+        let Some(option) = self
+            .config_options
+            .iter()
+            .find(|option| option.id == config)
+        else {
+            return vec![Effect::Configured {
+                request,
+                result: Err(format!("the agent offers no config option {}", config.0)),
+            }];
+        };
+        if !offers(option, &value) {
+            return vec![Effect::Configured {
+                request,
+                result: Err(format!("{} takes no such value", config.0)),
+            }];
+        }
+        vec![Effect::Agent(AgentCommand::SetConfigOption {
+            change: ChangeId(request.0),
+            config,
+            value,
+        })]
     }
 
     /// Whether a turn is in flight.
@@ -534,6 +589,23 @@ impl Session {
             }
             AgentEvent::Asked { ask, question } => self.asked(ask, question, &mut effects),
             AgentEvent::Titled { title, by_user } => self.titled(title, by_user, &mut effects),
+            AgentEvent::ConfigOptions { options, change } => {
+                self.config_options = options.clone();
+                match change {
+                    Some(change) => effects.push(Effect::Configured {
+                        request: RequestId(change.0),
+                        result: Ok(options),
+                    }),
+                    None => effects.push(Effect::Update {
+                        session: self.id.clone(),
+                        update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+                    }),
+                }
+            }
+            AgentEvent::ConfigRefused { change, error } => effects.push(Effect::Configured {
+                request: RequestId(change.0),
+                result: Err(error),
+            }),
             AgentEvent::Exited => {
                 // The questions went with the process.
                 self.asks.clear();
@@ -699,6 +771,27 @@ impl Session {
             self.send(next, effects);
             effects.push(Effect::QueueChanged);
         }
+    }
+}
+
+/// Whether `option` takes `value`: a boolean for a boolean option, one of
+/// its listed values for a select.
+fn offers(option: &SessionConfigOption, value: &SessionConfigOptionValue) -> bool {
+    match (&option.kind, value) {
+        (SessionConfigKind::Boolean(_), SessionConfigOptionValue::Boolean { .. }) => true,
+        (SessionConfigKind::Select(select), SessionConfigOptionValue::ValueId { value }) => {
+            match &select.options {
+                SessionConfigSelectOptions::Ungrouped(options) => {
+                    options.iter().any(|option| &option.value == value)
+                }
+                SessionConfigSelectOptions::Grouped(groups) => groups
+                    .iter()
+                    .flat_map(|group| &group.options)
+                    .any(|option| &option.value == value),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 

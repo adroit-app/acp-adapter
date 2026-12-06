@@ -72,7 +72,8 @@ impl Ledger {
                 Effect::Ask { ask, .. } => {
                     assert!(self.open_asks.insert(ask), "an ask was asked twice");
                 }
-                Effect::Agent(AgentCommand::Interrupt)
+                Effect::Agent(AgentCommand::Interrupt | AgentCommand::SetConfigOption { .. })
+                | Effect::Configured { .. }
                 | Effect::Update { .. }
                 | Effect::QueueChanged
                 | Effect::Inserted { .. } => {}

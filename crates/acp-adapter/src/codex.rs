@@ -260,6 +260,7 @@ impl Backend for CodexBackend {
                 history: opened.thread.history,
                 prompts: opened.thread.prompts,
                 session_id: Some(SessionId::new(opened.thread.id)),
+                config_options: Vec::new(),
             })
         })
     }

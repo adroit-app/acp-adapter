@@ -405,6 +405,9 @@ impl Codex {
                 self.interrupting = true;
                 self.interrupt(&mut step);
             }
+            // Codex is offered no config options, so its session asks for no
+            // change.
+            AgentCommand::SetConfigOption { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A request Codex withdrew, or one of an ended server, has
                 // no one waiting on its answer.

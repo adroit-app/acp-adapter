@@ -16,7 +16,8 @@ pub mod session;
 pub mod v2;
 
 pub use agent::{
-    AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, PromptId,
+    Question,
 };
 pub use client::ClientSide;
 pub use server::{

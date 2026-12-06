@@ -15,8 +15,9 @@ use agent_client_protocol::v1::schema::{
     LoadSessionResponse, LogoutCapabilities, LogoutRequest, LogoutResponse, McpServer,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
-    SessionNotification, SessionUpdate, StopReason,
+    RequestPermissionRequest, SessionCapabilities, SessionConfigOption, SessionId, SessionInfo,
+    SessionListCapabilities, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
@@ -124,6 +125,9 @@ pub struct Opened {
     /// sessions itself; the client knows the session by it instead of
     /// [`Open::session_id`].
     pub session_id: Option<SessionId>,
+    /// The config options the agent offers the session, which the client
+    /// sets with `session/set_config_option`.
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 /// An agent behind the adapter.
@@ -313,6 +317,15 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: SetSessionConfigOptionRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::SetConfig(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .on_receive_notification(
                 {
                     let inbox = inbox.clone();
@@ -415,6 +428,7 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                     opening: HashMap::new(),
                     generation: 0,
                     prompts: HashMap::new(),
+                    configs: HashMap::new(),
                     next_request: 0,
                 };
                 loop {
@@ -446,6 +460,10 @@ enum Inbox {
     New(Box<NewSessionRequest>, Responder<NewSessionResponse>),
     Load(Box<LoadSessionRequest>, Responder<LoadSessionResponse>),
     Prompt(PromptRequest, Responder<PromptResponse>),
+    SetConfig(
+        SetSessionConfigOptionRequest,
+        Responder<SetSessionConfigOptionResponse>,
+    ),
     Cancel(CancelNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
@@ -508,6 +526,7 @@ struct State<B> {
     opening: HashMap<SessionId, Opening>,
     generation: u64,
     prompts: HashMap<RequestId, Responder<PromptResponse>>,
+    configs: HashMap<RequestId, Responder<SetSessionConfigOptionResponse>>,
     next_request: u64,
 }
 
@@ -519,6 +538,7 @@ impl<B: Backend> State<B> {
             Inbox::Load(request, responder) => self.load_session(*request, responder),
             Inbox::Opened(done) => self.opened(*done),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
+            Inbox::SetConfig(request, responder) => self.set_config_option(request, responder),
             Inbox::Cancel(notification) => {
                 self.with_session(&notification.session_id, Session::cancel);
                 Ok(())
@@ -736,6 +756,8 @@ impl<B: Backend> State<B> {
             return then.fail(already_open(&session_id));
         }
         let mut session = Session::new(session_id.clone(), self.view);
+        let config_options = opened.config_options;
+        session.offer(config_options.clone());
         session.remember(opened.prompts);
         let mut history = Vec::new();
         for (session_of, update) in opened.history {
@@ -768,13 +790,19 @@ impl<B: Backend> State<B> {
         self.sessions
             .insert(session_id.clone(), Live { session, commands });
         match then {
-            Then::New(responder) => responder.respond(NewSessionResponse::new(session_id)),
+            Then::New(responder) => responder.respond(
+                NewSessionResponse::new(session_id)
+                    .config_options((!config_options.is_empty()).then_some(config_options)),
+            ),
             Then::Load(responder) => {
                 for (session, update) in history {
                     self.cx
                         .send_notification(SessionNotification::new(session, update))?;
                 }
-                responder.respond(LoadSessionResponse::new())
+                responder.respond(
+                    LoadSessionResponse::new()
+                        .config_options((!config_options.is_empty()).then_some(config_options)),
+                )
             }
         }
     }
@@ -797,6 +825,23 @@ impl<B: Backend> State<B> {
             steer: meta.steer,
         };
         self.with_session(&request.session_id, |session| session.prompt(id, submit));
+        Ok(())
+    }
+
+    fn set_config_option(
+        &mut self,
+        request: SetSessionConfigOptionRequest,
+        responder: Responder<SetSessionConfigOptionResponse>,
+    ) -> agent_client_protocol::Result<()> {
+        if !self.sessions.contains_key(&request.session_id) {
+            return responder.respond_with_error(no_session(&request.session_id));
+        }
+        let id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.configs.insert(id, responder);
+        self.with_session(&request.session_id, |session| {
+            session.set_config_option(id, request.config_id, request.value)
+        });
         Ok(())
     }
 
@@ -837,6 +882,17 @@ impl<B: Backend> State<B> {
                     Outcome::Dropped => {
                         responder.respond(PromptResponse::new(StopReason::Cancelled))
                     }
+                }
+            }
+            Effect::Configured { request, result } => {
+                let Some(responder) = self.configs.remove(&request) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(options) => responder.respond(SetSessionConfigOptionResponse::new(options)),
+                    Err(error) => responder.respond_with_error(
+                        agent_client_protocol::Error::invalid_params().data(error),
+                    ),
                 }
             }
             // v2 only.

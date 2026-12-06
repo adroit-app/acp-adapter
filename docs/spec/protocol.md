@@ -66,6 +66,16 @@ that keeps titles, and is advertised as `sessionCapabilities.title` for
 one; from then on the user's title wins over the agent's, and the agent keeps
 it for `session/load`, `session/resume` and `session/list`.
 
+## Config options
+
+On v1, a session offers the config options its agent has, in the
+`session/new` and `session/load` responses; which an agent has is in its
+spec. `session/set_config_option` sets one through the agent and is
+answered with every option as it then stands. An option the session does
+not offer, or a value the option does not list, is refused with `-32602`,
+as is a change the agent refuses. An option the agent changes on its own is
+told as a `config_option_update`.
+
 ## Not served on v2
 
 `session/delete`, `session/set_config_option`, `auth/login` and the

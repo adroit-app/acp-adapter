@@ -206,6 +206,7 @@ impl Backend for Scripted {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: named,
+                config_options: Vec::new(),
             })
         })
     }

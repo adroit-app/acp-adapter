@@ -174,6 +174,7 @@ impl Translation {
                     error: self.unreachable().into(),
                 }),
                 AgentCommand::Interrupt | AgentCommand::Answer { .. } => {}
+                AgentCommand::SetConfigOption { .. } => {}
             }
             return step;
         };
@@ -202,6 +203,8 @@ impl Translation {
                     step.send.push(result(id, json!({ "outcome": outcome })));
                 }
             }
+            // No config options are offered, so none is set.
+            AgentCommand::SetConfigOption { .. } => {}
         }
         step
     }

@@ -5,7 +5,8 @@
 //! what the client sees beyond translating; the session does.
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PermissionOption, SessionId, SessionUpdate, StopReason, ToolCallUpdate,
+    ContentBlock, PermissionOption, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
+    SessionId, SessionUpdate, StopReason, ToolCallUpdate,
 };
 
 /// The id of one prompt, unique in its session. Agents that record the ids
@@ -30,6 +31,11 @@ impl std::fmt::Display for AskId {
     }
 }
 
+/// The id of one change to a session's config options the client asked
+/// for, unique in its session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChangeId(pub u64);
+
 /// What the session tells the agent to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
@@ -42,6 +48,14 @@ pub enum AgentCommand {
     Interrupt,
     /// The answer to a question the agent asked.
     Answer { ask: AskId, answer: Answer },
+    /// Set one of the config options the agent offers; answered with
+    /// [`AgentEvent::ConfigOptions`] or [`AgentEvent::ConfigRefused`] naming
+    /// `change`.
+    SetConfigOption {
+        change: ChangeId,
+        config: SessionConfigId,
+        value: SessionConfigOptionValue,
+    },
 }
 
 /// What the agent did, as its translation tells it.
@@ -71,6 +85,14 @@ pub enum AgentEvent {
     /// The agent's title for the session: one it generated, or, with
     /// `by_user`, one the user set, which no generated title replaces.
     Titled { title: String, by_user: bool },
+    /// The session's config options as they now stand: after the change the
+    /// client asked for, or, without one, changed by the agent on its own.
+    ConfigOptions {
+        options: Vec<SessionConfigOption>,
+        change: Option<ChangeId>,
+    },
+    /// The agent did not make a change the client asked for.
+    ConfigRefused { change: ChangeId, error: String },
 }
 
 /// A question the agent waits on.

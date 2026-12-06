@@ -48,6 +48,7 @@ impl Backend for Keeping {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: None,
+                config_options: Vec::new(),
             })
         })
     }

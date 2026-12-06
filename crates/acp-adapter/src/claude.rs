@@ -246,6 +246,7 @@ impl Backend for ClaudeBackend {
                 prompts: history.prompts,
                 // Claude Code takes the id the adapter proposes.
                 session_id: None,
+                config_options: Vec::new(),
             })
         })
     }

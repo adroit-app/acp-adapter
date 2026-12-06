@@ -794,6 +794,9 @@ impl<B: Backend> State<B> {
                     None => Ok(()),
                 }
             }
+            // v2 does not serve `session/set_config_option`, so no request
+            // waits on it.
+            Effect::Configured { .. } => Ok(()),
             Effect::State(activity) => {
                 if let Some(live) = self.sessions.get_mut(id) {
                     live.activity = activity.clone();

@@ -186,6 +186,9 @@ impl Claude {
                 vec![ToClaude::Write(message)]
             }
             AgentCommand::Interrupt => vec![ToClaude::Interrupt],
+            // Claude Code is offered no config options, so its session asks
+            // for no change.
+            AgentCommand::SetConfigOption { .. } => Vec::new(),
             AgentCommand::Answer { ask, answer } => {
                 let Some(call) = self.asks.remove(&ask) else {
                     return Vec::new();

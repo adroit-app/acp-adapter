@@ -29,6 +29,12 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::Asked { ask, .. } => json!({ "asked": ask.0 }),
         AgentEvent::Exited => json!({ "exited": true }),
         AgentEvent::Titled { title, by_user } => json!({ "titled": title, "byUser": by_user }),
+        AgentEvent::ConfigOptions { options, change } => {
+            json!({ "configOptions": options, "change": change.map(|change| change.0) })
+        }
+        AgentEvent::ConfigRefused { change, error } => {
+            json!({ "configRefused": error, "change": change.0 })
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 use super::*;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, Question};
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind, SessionId, SessionUpdate,
-    StopReason, SubagentUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
+    ConfigOptionUpdate, ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+    SessionUpdate, StopReason, SubagentUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
 use pretty_assertions::assert_eq;
 
@@ -936,4 +937,109 @@ fn v2_a_keyed_prompt_taken_then_failed_for_a_sign_in_is_answered_with_its_messag
         "it was inserted, so it is not inserted again"
     );
     assert_eq!(responses(&again), [(2, Outcome::Inserted(first))]);
+}
+
+fn thinking(current: &str) -> Vec<SessionConfigOption> {
+    vec![SessionConfigOption::select(
+        "thought_level",
+        "Thinking",
+        current.to_string(),
+        vec![
+            SessionConfigSelectOption::new("low", "Low"),
+            SessionConfigSelectOption::new("high", "High"),
+        ],
+    )]
+}
+
+fn configured(effects: &[Effect]) -> Vec<(u64, Result<Vec<SessionConfigOption>, String>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Configured { request, result } => Some((request.0, result.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_config_option_the_agent_offers_is_set_through_the_agent_and_answered_with_every_option() {
+    let mut session = session();
+    session.offer(thinking("low"));
+    let asked = session.set_config_option(RequestId(1), "thought_level".into(), "high".into());
+    let told = commands(&asked);
+    let [
+        AgentCommand::SetConfigOption {
+            change,
+            config,
+            value,
+        },
+    ] = told.as_slice()
+    else {
+        panic!("the agent is told once: {asked:?}");
+    };
+    assert_eq!(config.0.as_ref(), "thought_level");
+    assert_eq!(value, &SessionConfigOptionValue::from("high"));
+    let done = session.agent(AgentEvent::ConfigOptions {
+        options: thinking("high"),
+        change: Some(*change),
+    });
+    assert_eq!(configured(&done), [(1, Ok(thinking("high")))]);
+    assert!(
+        done.iter()
+            .all(|effect| !matches!(effect, Effect::Update { .. })),
+        "the response carries the options; no update repeats them"
+    );
+    assert_eq!(session.config_options(), thinking("high"));
+}
+
+#[test]
+fn a_config_option_the_agent_does_not_offer_is_refused_without_asking_the_agent() {
+    let mut session = session();
+    session.offer(thinking("low"));
+    let asked = session.set_config_option(RequestId(1), "model".into(), "x".into());
+    assert!(commands(&asked).is_empty());
+    assert!(matches!(configured(&asked).as_slice(), [(1, Err(_))]));
+}
+
+#[test]
+fn a_value_the_option_does_not_list_is_refused_without_asking_the_agent() {
+    let mut session = session();
+    session.offer(thinking("low"));
+    let asked = session.set_config_option(RequestId(1), "thought_level".into(), "max".into());
+    assert!(commands(&asked).is_empty());
+    assert!(matches!(configured(&asked).as_slice(), [(1, Err(_))]));
+}
+
+#[test]
+fn a_change_the_agent_refuses_is_answered_with_its_reason() {
+    let mut session = session();
+    session.offer(thinking("low"));
+    let asked = session.set_config_option(RequestId(1), "thought_level".into(), "high".into());
+    let told = commands(&asked);
+    let [AgentCommand::SetConfigOption { change, .. }] = told.as_slice() else {
+        panic!("the agent is told once");
+    };
+    let done = session.agent(AgentEvent::ConfigRefused {
+        change: *change,
+        error: "no".into(),
+    });
+    assert_eq!(configured(&done), [(1, Err("no".to_string()))]);
+    assert_eq!(session.config_options(), thinking("low"));
+}
+
+#[test]
+fn options_the_agent_changes_on_its_own_are_told_as_an_update() {
+    let mut session = session();
+    session.offer(thinking("low"));
+    let told = session.agent(AgentEvent::ConfigOptions {
+        options: thinking("high"),
+        change: None,
+    });
+    assert_eq!(
+        told,
+        [Effect::Update {
+            session: SessionId::new("s"),
+            update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(thinking("high"))),
+        }]
+    );
 }
