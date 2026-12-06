@@ -32,5 +32,18 @@ test:
 stamp-check:
     tmp=$(mktemp -d) && cp Cargo.toml Cargo.lock "$tmp" && perl scripts/stamp-version.pl 0.0.0-ci "$tmp"
 
+# The library packaged and built from its package alone, as `cargo publish`
+# verifies it on release: a file the build reads that the package leaves out
+# fails here, not after a release is out. `--allow-dirty` because under jj the
+# working copy is always ahead of git's HEAD.
+package:
+    cargo package -p acp-adapter --allow-dirty
+
+# Workflow files: syntax and expression errors, then security smells. CI runs
+# the same two in its own job, since Windows has neither.
+workflows:
+    actionlint
+    zizmor --min-severity low --config .github/zizmor.yml .
+
 # Everything CI runs.
-ci: fmt-check lint test stamp-check
+ci: fmt-check lint test stamp-check package

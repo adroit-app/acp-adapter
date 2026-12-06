@@ -1,0 +1,60 @@
+name: "Release"
+
+# Publishing a GitHub release (tag `vX.Y.Z`, notes written by hand) publishes
+# the library `acp-adapter` to crates.io at that version, and builds the flake
+# from the tag. Git holds `0.0.0` in the manifests; the tag is stamped over it
+# here, by the script `just stamp-check` runs on every pull request.
+#
+# The program `acp-adapter-cli` is not published: crates.io's trusted
+# publishing cannot create a crate, and only `acp-adapter` is registered.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  # No registry token lives in this repository. crates.io trusts this file, in
+  # the environment "release", as a trusted publisher, and the action below
+  # exchanges GitHub's OIDC claim for a token that expires with the job —
+  # which is why `id-token: write` is granted to this job alone.
+  crates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # rustup, not Nix, and no cache a pull request could have written: the
+      # toolchain is the one rust-toolchain.toml pins.
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
+      - name: Stamp the version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: perl scripts/stamp-version.pl "${TAG#v}"
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      # The verification build `cargo publish` runs is the one `just package`
+      # runs on every pull request; this one matters for the stamped version.
+      # `--allow-dirty` because the stamp deliberately leaves the tree
+      # modified.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p acp-adapter --locked --allow-dirty
+
+  # The flake as `nix profile install github:adroit-app/acp-adapter/vX.Y.Z`
+  # fetches it: from the archive GitHub serves for the tag, whose VERSION holds
+  # the tag. The run fails unless the package carries the release's version.
+  nix:
+    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
+    with:
+      ref: ${{ github.event.release.tag_name }}

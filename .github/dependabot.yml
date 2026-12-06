@@ -1,0 +1,42 @@
+# Keeps Cargo and GitHub Actions dependencies moving without a manual sweep.
+# Nix flake inputs are not covered by Dependabot; see
+# .github/workflows/update-flake-lock.yml for those.
+#
+# Minor and patch bumps are grouped into one PR per ecosystem so the review
+# cost stays flat; major bumps stay separate because each one needs its own
+# API check.
+#
+# Commit messages follow the Scoped Commits convention in AGENTS.md:
+# `deps:` for the crates, `ci:` for the workflows.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Adopt a new release only after it has been public for a week, so a
+    # compromised or yanked release is usually caught upstream first.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Pinned exactly: it serves ACP v2 behind an unstable feature, and
+      # moving it moves acp-adapter, the programs embedding it and the hosts
+      # serving it together (see the ADR on speaking ACP v2 first).
+      - dependency-name: agent-client-protocol
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        update-types: [minor, patch]

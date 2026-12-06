@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# Not on crates.io: trusted publishing cannot create a crate, and the program
+# is installed from the flake or built from this repository.
+publish = false
 
 [[bin]]
 name = "acp-adapter"

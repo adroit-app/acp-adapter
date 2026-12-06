@@ -23,10 +23,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v32.1.0
+      - uses: cachix/install-nix-action@v32
         if: runner.os != 'Windows'
         with:
           extra_nix_config: |
@@ -34,22 +34,22 @@ jobs:
       # The store the development shell comes from. Only an exact match is
       # restored, and only main saves, so pull requests cannot evict the
       # caches each other start from.
-      - uses: nix-community/cache-nix-action@v7.0.2
+      - uses: nix-community/cache-nix-action@v7
         if: runner.os != 'Windows'
         with:
           primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
           save: ${{ github.ref == 'refs/heads/main' }}
       # Load the development shell (flake.nix) into the job, so the steps
       # below run the same commands on every OS.
-      - uses: nicknovitski/nix-develop@v1.2.1
+      - uses: nicknovitski/nix-develop@v1
         if: runner.os != 'Windows'
       # Nix does not run on Windows: rustup reads rust-toolchain.toml, and
       # just runs the recipes with the runner's Git Bash.
-      - uses: taiki-e/install-action@v2.90.14
+      - uses: taiki-e/install-action@v2
         if: runner.os == 'Windows'
         with:
           tool: just
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The same gate as local development (justfile).
@@ -62,3 +62,22 @@ jobs:
   # source such an install fetches, and the only one with VERSION filled in.
   nix:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
+
+  # The workflow files themselves: syntax and expression errors (actionlint),
+  # then security smells such as template injection (zizmor). `just workflows`
+  # runs the same two locally.
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: raven-actions/actionlint@v2
+      # Policy in .github/zizmor.yml. Findings below "low" are advice, not
+      # failures.
+      - uses: zizmorcore/zizmor-action@v0.9.2
+        with:
+          advanced-security: false
+          min-severity: low
+          config: .github/zizmor.yml

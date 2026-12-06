@@ -90,6 +90,9 @@
             packages = [
               rust
               pkgs.just
+              # `just workflows`: the workflow files' lint and audit.
+              pkgs.actionlint
+              pkgs.zizmor
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
           };
