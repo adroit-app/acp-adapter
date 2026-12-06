@@ -173,8 +173,12 @@ impl Running {
 /// What a session's Claude Code runs with: a private directory, the bridge
 /// its permission prompts reach, and the MCP configuration naming both.
 fn prepare(launch: &Launch) -> Result<(tempfile::TempDir, Listener, PathBuf), String> {
-    let private = tempfile::Builder::new()
-        .prefix("acp-adapter-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("acp-adapter-");
+    // tempfile makes a directory 0o777 less the umask unless told otherwise.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let private = builder
         .tempdir()
         .map_err(|error| format!("could not make a private directory: {error}"))?;
     let listener = Listener::bind(private.path())
@@ -502,6 +506,20 @@ mod tests {
         }
         drop(commands);
         assert_eq!(told.recv().await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_user_running_the_adapter_can_enter_a_session_s_private_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (private, _listener, config) = prepare(&launch()).unwrap();
+
+        let metadata = std::fs::metadata(private.path()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        // SAFETY: geteuid reads the process's own id and cannot fail.
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(config.parent(), Some(private.path()));
     }
 
     #[test]
