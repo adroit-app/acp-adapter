@@ -28,6 +28,7 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::TurnFailed { error } => json!({ "turnFailed": error }),
         AgentEvent::SignInRequired { error } => json!({ "signInRequired": error }),
         AgentEvent::Asked { ask, .. } => json!({ "asked": ask.0 }),
+        AgentEvent::Withdrawn { ask } => json!({ "withdrawn": ask.0 }),
         AgentEvent::Exited => json!({ "exited": true }),
         AgentEvent::Titled { title, by_user } => json!({ "titled": title, "byUser": by_user }),
         AgentEvent::ConfigOptions { options, change } => {

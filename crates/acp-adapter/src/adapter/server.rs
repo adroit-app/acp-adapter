@@ -23,6 +23,7 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, BoxFuture, Client, ConnectTo};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question,
@@ -612,6 +613,8 @@ impl Then {
 struct Live {
     session: Session,
     commands: mpsc::UnboundedSender<AgentCommand>,
+    /// The tasks awaiting the client's answer to each open question.
+    asks: HashMap<AskId, AbortHandle>,
 }
 
 struct State<B> {
@@ -697,6 +700,9 @@ impl<B: Backend> State<B> {
                 Ok(())
             }
             Inbox::Answered(session, ask, answer) => {
+                if let Some(live) = self.sessions.get_mut(&session) {
+                    live.asks.remove(&ask);
+                }
                 self.with_session(&session, |live| live.answered(ask, answer));
                 Ok(())
             }
@@ -906,8 +912,14 @@ impl<B: Backend> State<B> {
                 }
             }
         });
-        self.sessions
-            .insert(session_id.clone(), Live { session, commands });
+        self.sessions.insert(
+            session_id.clone(),
+            Live {
+                session,
+                commands,
+                asks: HashMap::new(),
+            },
+        );
         match then {
             Then::New(responder) => responder.respond(
                 NewSessionResponse::new(session_id)
@@ -1063,10 +1075,26 @@ impl<B: Backend> State<B> {
                 let inbox = self.inbox.clone();
                 let session = id.clone();
                 let elicitation = self.elicitation;
-                tokio::spawn(async move {
+                let asked = ask.clone();
+                let task = tokio::spawn(async move {
                     let answer = ask_client(&cx, question, elicitation).await;
-                    let _ = inbox.send(Inbox::Answered(session, ask, answer));
+                    let _ = inbox.send(Inbox::Answered(session, asked, answer));
                 });
+                if let Some(live) = self.sessions.get_mut(id) {
+                    live.asks.insert(ask, task.abort_handle());
+                }
+                Ok(())
+            }
+            Effect::Withdraw { ask } => {
+                // Dropping the request the task awaits sends the client
+                // `$/cancel_request` for it.
+                if let Some(task) = self
+                    .sessions
+                    .get_mut(id)
+                    .and_then(|live| live.asks.remove(&ask))
+                {
+                    task.abort();
+                }
                 Ok(())
             }
         }

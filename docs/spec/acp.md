@@ -111,6 +111,11 @@ answer reaches the agent. "Always allow" is the agent's own. A cancelled
 turn answers every request still open as cancelled, so the agent never
 waits on one.
 
+A request to the client that nothing waits on any more is withdrawn with
+`$/cancel_request`: one still open when its turn is cancelled or ends, when
+the session closes or when the agent exits. An answer the client gives after
+that is dropped.
+
 The agent's requests to read and write the client's files and to run its
 terminals reach a v1 client that advertised them, and their answers reach
 the agent; the agent is told the client offers exactly those. A v2 client

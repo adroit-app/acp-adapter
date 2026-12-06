@@ -46,6 +46,7 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::Asked { ask, question } => {
             json!({ "asked": ask.0, "session": question.session().0 })
         }
+        AgentEvent::Withdrawn { ask } => json!({ "withdrawn": ask.0 }),
         AgentEvent::Exited => json!({ "exited": true }),
         AgentEvent::Titled { title, by_user } => json!({ "titled": title, "byUser": by_user }),
         AgentEvent::ConfigOptions { options, change } => {

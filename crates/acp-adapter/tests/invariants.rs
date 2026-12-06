@@ -38,6 +38,9 @@ struct Ledger {
     open_asks: HashSet<AskId>,
     /// How often the agent was answered each ask.
     closed_asks: HashMap<AskId, u32>,
+    /// Asks whose request to the client is open: neither answered by the
+    /// client nor withdrawn.
+    on_client: HashSet<AskId>,
     in_flight: Option<PromptId>,
     turns_started: u32,
     turns_ended: u32,
@@ -70,7 +73,14 @@ impl Ledger {
                     *self.closed_asks.entry(ask).or_default() += 1;
                 }
                 Effect::Ask { ask, .. } => {
-                    assert!(self.open_asks.insert(ask), "an ask was asked twice");
+                    assert!(self.open_asks.insert(ask.clone()), "an ask was asked twice");
+                    self.on_client.insert(ask);
+                }
+                Effect::Withdraw { ask } => {
+                    assert!(
+                        self.on_client.remove(&ask),
+                        "ask {ask} was withdrawn while not open on the client"
+                    );
                 }
                 Effect::Agent(AgentCommand::Interrupt | AgentCommand::SetConfigOption { .. })
                 | Effect::Configured { .. }
@@ -156,12 +166,20 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 None => Vec::new(),
             },
             6 => match ledger.open_asks.iter().next().cloned() {
-                Some(ask) => session.answered(
-                    ask,
-                    Answer::Selected {
-                        option: "allow".into(),
-                    },
-                ),
+                // Now and then the agent settles the ask itself.
+                Some(ask) if rng.next(4) == 0 => {
+                    ledger.open_asks.remove(&ask);
+                    session.agent(AgentEvent::Withdrawn { ask })
+                }
+                Some(ask) => {
+                    ledger.on_client.remove(&ask);
+                    session.answered(
+                        ask,
+                        Answer::Selected {
+                            option: "allow".into(),
+                        },
+                    )
+                }
                 None => Vec::new(),
             },
             7 => match ledger.in_flight.clone() {
@@ -210,6 +228,10 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
         assert_eq!(*count, 1, "seed {seed}: ask {ask} was answered once");
     }
     assert!(ledger.open_asks.is_empty(), "seed {seed}: every ask closes");
+    assert!(
+        ledger.on_client.is_empty(),
+        "seed {seed}: every request to the client is answered or withdrawn"
+    );
     assert!(session.held().is_empty());
     if protocol == Protocol::V2 {
         assert!(!ledger.foreground, "seed {seed}: the session ends idle");

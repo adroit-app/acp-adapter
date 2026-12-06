@@ -113,6 +113,9 @@ pub enum Effect {
     },
     /// Ask the client a question the agent waits on.
     Ask { ask: AskId, question: Question },
+    /// Withdraw a question asked of the client that nothing waits on any
+    /// more; an answer it still gives is dropped.
+    Withdraw { ask: AskId },
     /// Tell the agent.
     Agent(AgentCommand),
     /// The held prompts changed; [`Session::held`] lists them.
@@ -442,14 +445,20 @@ impl Session {
         }
         self.cancelling = true;
         effects.push(Effect::Agent(AgentCommand::Interrupt));
-        let mut asks: Vec<AskId> = self.asks.drain().map(|(ask, _)| ask).collect();
-        asks.sort();
-        for ask in asks {
+        for ask in self.withdraw_asks(effects) {
             effects.push(Effect::Agent(AgentCommand::Answer {
                 ask,
                 answer: Answer::Cancelled,
             }));
         }
+    }
+
+    /// Withdraws every open question from the client, and gives their ids.
+    fn withdraw_asks(&mut self, effects: &mut Vec<Effect>) -> Vec<AskId> {
+        let mut asks: Vec<AskId> = self.asks.drain().map(|(ask, _)| ask).collect();
+        asks.sort();
+        effects.extend(asks.iter().map(|ask| Effect::Withdraw { ask: ask.clone() }));
+        asks
     }
 
     /// Answers a prompt that never ran: its key stays unused.
@@ -588,6 +597,14 @@ impl Session {
                 }
             }
             AgentEvent::Asked { ask, question } => self.asked(ask, question, &mut effects),
+            AgentEvent::Withdrawn { ask } => {
+                if self.asks.remove(&ask).is_some() {
+                    effects.push(Effect::Withdraw { ask });
+                    if self.v2() && self.asks.is_empty() && self.turn.is_some() {
+                        effects.push(Effect::State(Activity::Running));
+                    }
+                }
+            }
             AgentEvent::Titled { title, by_user } => self.titled(title, by_user, &mut effects),
             AgentEvent::ConfigOptions { options, change } => {
                 self.config_options = options.clone();
@@ -608,7 +625,7 @@ impl Session {
             }),
             AgentEvent::Exited => {
                 // The questions went with the process.
-                self.asks.clear();
+                self.withdraw_asks(&mut effects);
                 let outcome = if self.cancelling {
                     Outcome::Stopped(StopReason::Cancelled)
                 } else {
@@ -715,7 +732,7 @@ impl Session {
             return;
         };
         self.cancelling = false;
-        self.asks.clear();
+        self.withdraw_asks(effects);
         let signed_out = matches!(outcome, Outcome::AuthRequired(_));
         let ending = match &outcome {
             Outcome::Stopped(stop) => Ending::Stopped(*stop),

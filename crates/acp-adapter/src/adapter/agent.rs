@@ -79,6 +79,9 @@ pub enum AgentEvent {
     SignInRequired { error: String },
     /// The agent asks the user something and waits for the answer.
     Asked { ask: AskId, question: Question },
+    /// The agent no longer waits on a question it asked: it was settled
+    /// another way, and the answer goes nowhere.
+    Withdrawn { ask: AskId },
     /// The agent's process ended. Its turn, if one ran, is over, and the
     /// questions it asked are gone.
     Exited,

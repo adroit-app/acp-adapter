@@ -410,6 +410,107 @@ fn cancel_closes_every_open_question() {
     );
 }
 
+fn withdrawn(effects: &[Effect]) -> Vec<AskId> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Withdraw { ask } => Some(ask.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A session whose turn runs with questions `a1` and `a2` open.
+fn asking() -> Session {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("go"));
+    for ask in ["a1", "a2"] {
+        session.agent(AgentEvent::Asked {
+            ask: AskId(ask.into()),
+            question: permission(None),
+        });
+    }
+    session
+}
+
+#[test]
+fn cancel_withdraws_every_open_question_from_the_client() {
+    let mut session = asking();
+    let effects = session.cancel();
+    assert_eq!(
+        withdrawn(&effects),
+        [AskId("a1".into()), AskId("a2".into())]
+    );
+}
+
+#[test]
+fn a_turn_that_ends_withdraws_the_questions_still_open() {
+    let mut session = asking();
+    let effects = session.agent(ended());
+    assert_eq!(
+        withdrawn(&effects),
+        [AskId("a1".into()), AskId("a2".into())]
+    );
+}
+
+#[test]
+fn an_agent_that_exits_withdraws_the_questions_it_asked() {
+    let mut session = asking();
+    let effects = session.agent(AgentEvent::Exited);
+    assert_eq!(
+        withdrawn(&effects),
+        [AskId("a1".into()), AskId("a2".into())]
+    );
+}
+
+#[test]
+fn a_question_the_agent_stops_waiting_on_is_withdrawn_and_not_answered() {
+    let mut session = asking();
+    let effects = session.agent(AgentEvent::Withdrawn {
+        ask: AskId("a1".into()),
+    });
+    assert_eq!(
+        effects,
+        [Effect::Withdraw {
+            ask: AskId("a1".into())
+        }]
+    );
+    assert!(
+        session
+            .answered(AskId("a1".into()), Answer::Cancelled)
+            .is_empty(),
+        "nothing waits on its answer"
+    );
+}
+
+#[test]
+fn a_question_withdrawn_twice_is_withdrawn_once() {
+    let mut session = asking();
+    session.agent(AgentEvent::Withdrawn {
+        ask: AskId("a1".into()),
+    });
+    assert!(
+        session
+            .agent(AgentEvent::Withdrawn {
+                ask: AskId("a1".into())
+            })
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_question_the_client_answered_is_not_withdrawn() {
+    let mut session = asking();
+    session.answered(
+        AskId("a1".into()),
+        Answer::Selected {
+            option: "allow".into(),
+        },
+    );
+    let effects = session.cancel();
+    assert_eq!(withdrawn(&effects), [AskId("a2".into())]);
+}
+
 #[test]
 fn an_always_answer_allows_the_same_rule_without_asking_again() {
     let mut session = session();
@@ -786,6 +887,32 @@ fn v2_a_question_puts_the_turn_in_requires_action_until_answered() {
         },
     );
     assert_eq!(states(&answered), [Activity::Running]);
+}
+
+#[test]
+fn v2_the_last_question_withdrawn_puts_the_turn_back_to_running() {
+    let mut session = v2();
+    let (id, _) = sent(&session.prompt(RequestId(1), submit("go")))[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.agent(AgentEvent::Asked {
+        ask: AskId("a1".into()),
+        question: permission(None),
+    });
+    let withdrawn = session.agent(AgentEvent::Withdrawn {
+        ask: AskId("a1".into()),
+    });
+    assert_eq!(states(&withdrawn), [Activity::Running]);
+}
+
+#[test]
+fn v2_close_withdraws_the_open_questions() {
+    let mut session = v2();
+    session.prompt(RequestId(1), submit("go"));
+    session.agent(AgentEvent::Asked {
+        ask: AskId("a1".into()),
+        question: permission(None),
+    });
+    assert_eq!(withdrawn(&session.close()), [AskId("a1".into())]);
 }
 
 #[test]

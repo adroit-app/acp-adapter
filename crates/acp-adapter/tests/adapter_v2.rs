@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
-    ContentBlock, ContentChunk, MessageId, SessionUpdate, StopReason,
+    ContentBlock, ContentChunk, MessageId, PermissionOption, PermissionOptionKind, SessionUpdate,
+    StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
 use acp_adapter::acp::v2::schema as v2;
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, GivenUp, Open, Opened,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, AskId, Backend, GivenUp, Open, Opened,
+    Question,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -20,7 +22,8 @@ use tokio::sync::mpsc;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An agent that takes each prompt at once and answers with its text. A
-/// prompt saying "wait" ends its turn only when `finish` is told.
+/// prompt saying "wait" ends its turn only when `finish` is told; one saying
+/// "ask" asks permission and ends its turn when answered.
 struct Scripted {
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
     /// The id the agent gives every session it opens, when it names them
@@ -168,6 +171,12 @@ impl Backend for Scripted {
                     });
                     continue;
                 }
+                if let AgentCommand::Answer { .. } = command {
+                    let _ = events.send(AgentEvent::TurnEnded {
+                        stop: StopReason::EndTurn,
+                    });
+                    continue;
+                }
                 if let AgentCommand::Prompt { id, prompt } = command {
                     let _ = events.send(AgentEvent::Taken { id: id.clone() });
                     let text = match &prompt[0] {
@@ -189,6 +198,25 @@ impl Backend for Scripted {
                                     .message_id(MessageId::new(format!("reply-{id}"))),
                             ),
                         });
+                    }
+                    if text == "ask" {
+                        let _ = events.send(AgentEvent::Asked {
+                            ask: AskId("a1".into()),
+                            question: Question::Permission {
+                                session: session.clone(),
+                                tool_call: ToolCallUpdate::new(
+                                    "t1",
+                                    ToolCallUpdateFields::new().title("Run ls".to_string()),
+                                ),
+                                options: vec![PermissionOption::new(
+                                    "allow",
+                                    "Allow",
+                                    PermissionOptionKind::AllowOnce,
+                                )],
+                                rule: None,
+                            },
+                        });
+                        continue;
                     }
                     if text == "exit" {
                         let _ = events.send(AgentEvent::Exited);
@@ -459,6 +487,59 @@ async fn a_prompt_held_behind_a_turn_is_dropped_by_cancel_as_a_cancelled_request
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_permission_open_when_the_turn_is_cancelled_is_withdrawn_from_a_v2_client() {
+    let (backend, _) = scripted();
+    // The id of the permission request as it arrived, then as it was
+    // withdrawn.
+    let (asked, mut arrived) = mpsc::unbounded_channel::<String>();
+    let (withdrawn, mut cancelled) = mpsc::unbounded_channel::<String>();
+    let client = Client
+        .v2()
+        .on_receive_request(
+            async move |_request: v2::RequestPermissionRequest, responder, _cx| {
+                let id = serde_json::to_string(responder.id()).unwrap();
+                let cancellation = responder.cancellation();
+                let withdrawn = withdrawn.clone();
+                let seen = id.clone();
+                tokio::spawn(async move {
+                    cancellation.cancelled().await;
+                    let _ = withdrawn.send(seen);
+                    // ACP answers a withdrawn permission request cancelled.
+                    let _ = responder.respond(
+                        serde_json::from_value(
+                            serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+                        )
+                        .unwrap(),
+                    );
+                });
+                let _ = asked.send(id);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(Adapter::new(backend), async move |cx| {
+            cx.send_request(initialize()).block_task().await?;
+            let session = cx
+                .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+                .block_task()
+                .await?;
+            let id = session.session_id;
+            cx.send_request(prompt(&id, "ask")).block_task().await?;
+            let request = arrived.recv().await.expect("the permission was asked");
+            cx.send_notification(v2::CancelSessionNotification::new(id.clone()))?;
+            assert_eq!(cancelled.recv().await, Some(request));
+            cx.send_request(v2::CloseSessionRequest::new(id))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
 }
 
 #[tokio::test]

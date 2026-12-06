@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
-    AuthCapabilities, AuthMethod, AuthMethodTerminal, ClientCapabilities, ContentBlock,
-    ContentChunk, InitializeRequest, LogoutRequest, NewSessionRequest, PermissionOption,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
+    AuthCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification, ClientCapabilities,
+    ContentBlock, ContentChunk, InitializeRequest, LogoutRequest, NewSessionRequest,
+    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigOption, SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
 use acp_adapter::acp::{BoxFuture, Client};
@@ -432,6 +432,58 @@ async fn a_permission_the_agent_asks_reaches_the_client_and_its_answer_the_agent
         texts(&updates.lock().unwrap()),
         ["echo: ask", "answered: allow"]
     );
+}
+
+#[tokio::test]
+async fn a_permission_open_when_the_turn_is_cancelled_is_withdrawn_from_the_client() {
+    let (backend, _) = scripted(false);
+    // The id of the permission request as it arrived, then as it was
+    // withdrawn.
+    let (asked, mut arrived) = mpsc::unbounded_channel::<String>();
+    let (withdrawn, mut cancelled) = mpsc::unbounded_channel::<String>();
+    let client = Client
+        .v1()
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _cx| {
+                let id = responder.id().to_string();
+                let cancellation = responder.cancellation();
+                let withdrawn = withdrawn.clone();
+                let seen = id.clone();
+                tokio::spawn(async move {
+                    cancellation.cancelled().await;
+                    let _ = withdrawn.send(seen);
+                    // ACP answers a withdrawn permission request cancelled.
+                    let _ = responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                });
+                let _ = asked.send(id);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_request!(),
+        )
+        .connect_with(Adapter::new(backend), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            let turn = cx.send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["ask".into()],
+            ));
+            let id = arrived.recv().await.expect("the permission was asked");
+            cx.send_notification(CancelNotification::new(session.session_id))?;
+            assert_eq!(turn.block_task().await?.stop_reason, StopReason::Cancelled);
+            assert_eq!(cancelled.recv().await, Some(id));
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
 }
 
 #[tokio::test]

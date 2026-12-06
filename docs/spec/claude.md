@@ -112,7 +112,10 @@ keeps every question in its `rawInput`; once answered, its `rawOutput` is
 content says each question and its answer on a line.
 
 A cancelled turn answers every question still open, so Claude Code never
-waits on one.
+waits on one. Its request to the client is withdrawn with
+`$/cancel_request`, as is one still open when the turn ends, the session
+closes or Claude Code exits; an answer the client gives after that is
+dropped.
 
 ## Signing in
 
