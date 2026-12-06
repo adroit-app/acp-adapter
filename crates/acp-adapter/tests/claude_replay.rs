@@ -35,6 +35,11 @@ fn record(event: &AgentEvent) -> Value {
 
 fn compare(name: &str, records: Vec<Value>) {
     let actual: String = records.iter().map(|record| format!("{record}\n")).collect();
+    // The replays run in `/work`, and a relative path is joined to it with
+    // the host's separator; the record keeps the one it was written with, so
+    // it reads the same on every OS.
+    let joined = json!(Path::new("/work").join("").to_string_lossy()).to_string();
+    let actual = actual.replace(joined.trim_matches('"'), "/work/");
     let path = fixture(&format!("{name}.expected.jsonl"));
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write(&path, &actual).unwrap();
