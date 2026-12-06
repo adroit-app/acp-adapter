@@ -57,11 +57,16 @@ jobs:
 
   # The flake as `nix profile install github:adroit-app/acp-adapter/vX.Y.Z`
   # fetches it: from the archive GitHub serves for the tag, whose VERSION holds
-  # the tag. The run fails unless the package carries the release's version.
+  # the tag, built into the cache and pinned there so retention never collects
+  # it. The run fails unless the package carries the release's version.
   nix:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
       ref: ${{ github.event.release.tag_name }}
+      cachix-cache: acp-adapter
+      cachix-pin: release
+    secrets:
+      cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   # The program, prebuilt, in an archive per target, as `just archive` builds
   # it on every pull request. Built with rustup, not Nix, so the binary never

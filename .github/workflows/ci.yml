@@ -31,6 +31,14 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      # The cache the flake names, so the development shell is fetched rather
+      # than built. Main pushes what it builds of the shell; pull requests
+      # read the cache but do not push into it.
+      - uses: cachix/cachix-action@v18
+        if: runner.os != 'Windows'
+        with:
+          name: acp-adapter
+          authToken: ${{ github.event_name != 'pull_request' && secrets.CACHIX_AUTH_TOKEN || '' }}
       # The store the development shell comes from. Only an exact match is
       # restored, and only main saves, so pull requests cannot evict the
       # caches each other start from.
@@ -66,6 +74,11 @@ jobs:
   # source such an install fetches, and the only one with VERSION filled in.
   nix:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
+    with:
+      cachix-cache: acp-adapter
+    secrets:
+      # Pull requests read the cache but do not push into it.
+      cachix-auth-token: ${{ github.event_name != 'pull_request' && secrets.CACHIX_AUTH_TOKEN || '' }}
 
   # The workflow files themselves: syntax and expression errors (actionlint),
   # then security smells such as template injection (zizmor). `just workflows`

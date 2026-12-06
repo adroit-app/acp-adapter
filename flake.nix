@@ -1,6 +1,13 @@
 {
   description = "Make coding agents speak the Agent Client Protocol, with the same capabilities whatever the agent";
 
+  nixConfig = {
+    extra-substituters = [ "https://acp-adapter.cachix.org" ];
+    extra-trusted-public-keys = [
+      "acp-adapter.cachix.org-1:0Zm6IZggT0ivR1xiy7CaZ2dlP5XPasM8gB8CxE+rwJk="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
     rust-overlay = {
