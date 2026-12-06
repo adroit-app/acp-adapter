@@ -36,6 +36,10 @@ pub struct Start {
     pub mcp_servers: Vec<McpServer>,
     /// The session to load, with its history; a new session without one.
     pub load: Option<SessionId>,
+    /// With `load`, whether the client is given the session's history. An
+    /// agent that resumes sessions without replaying them is resumed when
+    /// it is not, or when it cannot load them.
+    pub replay: bool,
     /// What the client does for the agent on its side.
     pub client: ClientSide,
 }
@@ -78,6 +82,7 @@ enum Sent {
     Initialize,
     New,
     Load,
+    Resume,
     Prompt,
     /// A config option the client asked to change.
     Configure(ChangeId),
@@ -455,16 +460,24 @@ impl Translation {
                 self.closes =
                     result["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
                 let params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
+                let capabilities = &result["agentCapabilities"];
+                let loads = capabilities["loadSession"] == true;
+                let resumes = capabilities["sessionCapabilities"]["resume"].is_object();
                 let request = match self.start.load.clone() {
-                    Some(id) if result["agentCapabilities"]["loadSession"] == true => {
+                    Some(id) if loads && (self.start.replay || !resumes) => {
                         let mut params = params;
                         params["sessionId"] = json!(id.0);
                         self.request(Sent::Load, "session/load", params)
                     }
+                    Some(id) if resumes => {
+                        let mut params = params;
+                        params["sessionId"] = json!(id.0);
+                        self.request(Sent::Resume, "session/resume", params)
+                    }
                     Some(_) => {
                         return self.refuse(
                             crate::acp::Error::method_not_found()
-                                .data("the agent does not load sessions"),
+                                .data("the agent neither loads nor resumes sessions"),
                             step,
                         );
                     }
@@ -472,11 +485,11 @@ impl Translation {
                 };
                 step.send.push(request);
             }
-            Sent::New | Sent::Load => {
+            Sent::New | Sent::Load | Sent::Resume => {
                 if let Some(error) = error {
                     return self.refuse(error, step);
                 }
-                let id = if sent == Sent::Load {
+                let id = if sent != Sent::New {
                     self.start.load.clone()
                 } else {
                     result["sessionId"].as_str().map(SessionId::new)

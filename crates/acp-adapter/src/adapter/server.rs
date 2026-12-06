@@ -65,6 +65,10 @@ pub struct Open {
     /// Whether the session continues one the agent has a history of
     /// (`session/load`), rather than starting new.
     pub load: bool,
+    /// With `load`, whether the client is given the session's history. A
+    /// backend whose agent can continue a session without replaying it may
+    /// do so when it is not.
+    pub replay: bool,
     /// Set when the opening is given up, as the session was closed or the
     /// connection ended.
     pub given_up: GivenUp,
@@ -683,6 +687,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: false,
+            replay: false,
             given_up: GivenUp::default(),
             client: self.client.clone(),
         };
@@ -699,6 +704,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: true,
+            replay: true,
             given_up: GivenUp::default(),
             client: self.client.clone(),
         };

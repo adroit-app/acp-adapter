@@ -39,6 +39,10 @@ The client is told what the agent advertised, and nothing it did not:
 
 - `session/load`, when the agent loads sessions: the agent replays the
   session's history, which reaches the client as the history of any agent.
+- When the agent resumes sessions, a session a v2 client resumes without
+  asking for its history is resumed on the agent, which replays nothing;
+  so is any session continued on an agent that resumes sessions but does
+  not load them.
 - Images and embedded context in prompts.
 - `session/list`, when the agent lists sessions: its sessions, as it lists
   them.

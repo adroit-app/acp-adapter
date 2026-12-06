@@ -622,3 +622,48 @@ fn a_session_that_never_opened_is_not_closed() {
     assert!(translation.close().send.is_empty());
     assert!(!translation.closing());
 }
+
+/// The request a session `s1` to continue is opened with, on an agent that
+/// advertises `capabilities`, when the client wants its history or not.
+fn continued(capabilities: Value, replay: bool) -> (Translation, Step) {
+    let mut translation = Translation::new(Start {
+        cwd: "/work".into(),
+        load: Some(SessionId::new("s1")),
+        replay,
+        ..Start::default()
+    });
+    translation.begin();
+    let step = translation.message(&initialized(capabilities));
+    (translation, step)
+}
+
+#[test]
+fn a_session_continued_without_its_history_is_resumed_on_an_agent_that_resumes() {
+    let capabilities = json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } });
+    let (mut translation, step) = continued(capabilities, false);
+    assert_eq!(step.send[0]["method"], "session/resume");
+    assert_eq!(
+        step.send[0]["params"],
+        json!({ "sessionId": "s1", "cwd": "/work", "mcpServers": [] })
+    );
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "result": { "configOptions": [model("small")] } }));
+    let opened = step.opened.expect("opened").expect("open");
+    assert_eq!(opened.id, SessionId::new("s1"));
+    assert!(opened.history.is_empty());
+    assert_eq!(opened.config_options.len(), 1);
+}
+
+#[test]
+fn a_session_continued_with_its_history_is_loaded_on_an_agent_that_also_resumes() {
+    let capabilities = json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } });
+    let (_, step) = continued(capabilities, true);
+    assert_eq!(step.send[0]["method"], "session/load");
+}
+
+#[test]
+fn a_session_continued_on_an_agent_that_only_resumes_is_resumed_without_history() {
+    let capabilities = json!({ "sessionCapabilities": { "resume": {} } });
+    let (_, step) = continued(capabilities, true);
+    assert_eq!(step.send[0]["method"], "session/resume");
+}

@@ -482,6 +482,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: false,
+            replay: false,
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
@@ -521,6 +522,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: true,
+            replay,
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
