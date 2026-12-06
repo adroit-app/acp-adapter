@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::acp::v1::schema::TextContent;
 use crate::adapter::PromptId;
 
 /// The bytes a PNG begins with: enough for a file to be taken as one.
@@ -32,7 +33,7 @@ fn file_uri(path: &Path) -> String {
 static UNBOUNDED: Semaphore = Semaphore::const_new(Semaphore::MAX_PERMITS);
 
 async fn read(prompt: Vec<ContentBlock>, images: Images) -> Vec<ContentBlock> {
-    read_with(prompt, images, READ_LIMIT, load, &UNBOUNDED).await
+    read_with(prompt, images, PROMPT_BUDGET, READ_LIMIT, load, &UNBOUNDED).await
 }
 
 /// A loader that blocks until the returned sender is dropped, as a read on a
@@ -367,6 +368,7 @@ async fn an_image_not_read_in_time_stays_a_link() {
     let read = read_with(
         vec![hung_link()],
         Images::Data { max: 1024 },
+        PROMPT_BUDGET,
         Duration::from_millis(20),
         stalled,
         &READS,
@@ -386,6 +388,7 @@ async fn a_stalled_read_keeps_its_permit_until_it_returns_and_starts_no_link_pas
     let read = read_with(
         vec![hung_link(), hung_link()],
         Images::Data { max: 1024 },
+        PROMPT_BUDGET,
         Duration::from_millis(20),
         stalled,
         &READS,
@@ -414,6 +417,7 @@ async fn while_every_read_is_taken_a_prompt_goes_with_its_links_unread() {
     let read = read_with(
         vec![link.clone()],
         Images::Data { max: 1024 },
+        PROMPT_BUDGET,
         READ_LIMIT,
         load,
         &READS,
@@ -492,4 +496,56 @@ async fn a_prompt_whose_session_closes_while_its_images_are_read_is_dropped_with
     assert_eq!(reached, None, "nothing reaches the agent");
     drop(release);
     freed(&READS, 1).await;
+}
+
+#[tokio::test]
+async fn a_prompt_inlines_its_images_only_up_to_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let links: Vec<ContentBlock> = (0..3)
+        .map(|n| {
+            let path = dir.path().join(format!("{n}.png"));
+            std::fs::write(&path, PNG).unwrap();
+            ContentBlock::ResourceLink(image_link(&file_uri(&path), "image/png"))
+        })
+        .collect();
+
+    // Each takes twelve bytes of base64: two fit within thirty.
+    let read = read_with(
+        links.clone(),
+        Images::Data { max: 1024 },
+        PNG_BASE64.len() * 2 + 6,
+        READ_LIMIT,
+        load,
+        &UNBOUNDED,
+    )
+    .await;
+
+    assert!(matches!(read[0], ContentBlock::Image(_)));
+    assert!(matches!(read[1], ContentBlock::Image(_)));
+    assert_eq!(read[2], links[2], "past the budget a link stays a link");
+}
+
+#[tokio::test]
+async fn a_prompt_read_as_its_session_closes_is_dropped() {
+    // Both are ready at once each time: the prompt has nothing to read, and
+    // the sender is gone before the relay runs.
+    for _ in 0..32 {
+        let (agent, mut commanded) = mpsc::unbounded_channel();
+        let commands = attaching_with(
+            agent,
+            Images::Data { max: 1024 },
+            READ_LIMIT,
+            load,
+            &UNBOUNDED,
+        );
+        commands
+            .send(AgentCommand::Prompt {
+                id: PromptId("p1".into()),
+                prompt: vec![ContentBlock::Text(TextContent::new("hi"))],
+            })
+            .unwrap();
+        drop(commands);
+
+        assert_eq!(commanded.recv().await, None);
+    }
 }

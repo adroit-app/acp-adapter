@@ -32,6 +32,11 @@ const SIGNATURE_LEN: u64 = 12;
 /// reach.
 pub(crate) const ANTHROPIC_IMAGE_MAX: usize = 5 * 1024 * 1024;
 
+/// The most base64 one prompt's images may take together: past it, a link
+/// stays a link, so a prompt of many links cannot hold more than this in
+/// memory however many images each may be.
+pub(crate) const PROMPT_BUDGET: usize = 20 * 1024 * 1024;
+
 /// How long a prompt's images may take to read before its links are given
 /// as they are.
 const READ_LIMIT: Duration = Duration::from_secs(5);
@@ -216,11 +221,13 @@ fn load(path: &Path, images: Images) -> Option<Loaded> {
 }
 
 /// `prompt` with each link to an image file turned into the image, loaded by
-/// `load` within `limit` and taken as `images` says. Everything else is left
-/// as it is, and so is every link when no read of `reads` is free.
+/// `load` within `limit` and taken as `images` says, as long as their data
+/// together stays within `budget`. Everything else is left as it is, and so
+/// is every link when no read of `reads` is free.
 async fn read_with<L>(
     mut prompt: Vec<ContentBlock>,
     images: Images,
+    budget: usize,
     limit: Duration,
     load: L,
     reads: &'static Semaphore,
@@ -247,12 +254,15 @@ where
     // permit, until it returns, and starts no file once the deadline passed.
     let loading = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let mut spent = 0;
         linked
             .into_iter()
             .map(|(index, path)| {
                 let loaded = (Instant::now() < deadline)
                     .then(|| load(&path, images))
-                    .flatten();
+                    .flatten()
+                    .filter(|loaded| spent + loaded.data.len() <= budget);
+                spent += loaded.as_ref().map_or(0, |loaded| loaded.data.len());
                 (index, loaded)
             })
             .collect::<Vec<_>>()
@@ -308,11 +318,15 @@ where
             };
             let command = match command {
                 AgentCommand::Prompt { id, prompt } => {
-                    let reading = read_with(prompt, images, limit, load.clone(), reads);
+                    let reading =
+                        read_with(prompt, images, PROMPT_BUDGET, limit, load.clone(), reads);
                     tokio::pin!(reading);
                     loop {
                         tokio::select! {
-                            prompt = &mut reading => break AgentCommand::Prompt { id, prompt },
+                            // The session is looked at first: once it closed,
+                            // a read that ended at the same moment is not
+                            // sent on to it.
+                            biased;
                             next = commanded.recv() => match next {
                                 Some(next) => waiting.push_back(next),
                                 // The session closed while the files were
@@ -320,6 +334,7 @@ where
                                 // nowhere to go.
                                 None => return,
                             },
+                            prompt = &mut reading => break AgentCommand::Prompt { id, prompt },
                         }
                     }
                 }
