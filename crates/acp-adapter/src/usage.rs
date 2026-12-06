@@ -156,15 +156,25 @@ impl std::error::Error for UsageError {}
 
 /// Whether acp-adapter can read `agent`'s usage limits.
 pub fn supported(agent: &str) -> bool {
-    let _ = agent;
-    false
+    matches!(agent, "claude")
 }
 
 /// Reads `account`'s usage limits without a session: the agent is asked
 /// through its own means, and no turn runs.
 pub async fn read(account: &Account) -> Result<AccountUsage, UsageError> {
-    let _ = account;
-    Err(UsageError::Unsupported)
+    let program = |name: &str| {
+        account
+            .program
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(name))
+    };
+    let home = account.home.as_deref();
+    match account.agent.as_str() {
+        "claude" => {
+            crate::claude::process::read_usage(&program("claude"), home, READ_TIMEOUT).await
+        }
+        _ => Err(UsageError::Unsupported),
+    }
 }
 
 #[cfg(test)]

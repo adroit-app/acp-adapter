@@ -14,6 +14,7 @@ pub mod process;
 pub mod tools;
 pub mod transcript;
 pub mod translate;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -284,6 +285,7 @@ impl Backend for ClaudeBackend {
             // What the session starts with; Claude Code's own answers
             // update it once it runs.
             let config_options = claude.config_options();
+            claude.set_account(usage::account(config_dir.as_deref()));
             tokio::spawn(process::drive(launch, claude, commanded, events));
             Ok(Opened {
                 link: AgentLink {

@@ -18,6 +18,10 @@
 # account cannot use; `apply_flag_settings` any `effortLevel` the running
 # model takes, and a model change that leaves the effort above what the new
 # model takes moves it to the highest it does.
+#
+# With `--usage FILE`, or a `usage.json` in `$CLAUDE_CONFIG_DIR`, each turn says
+# `rate_limit_event`, and a `get_usage` control request is answered with the
+# file's JSON.
 use strict;
 use warnings;
 use JSON::PP;
@@ -30,7 +34,7 @@ if (@ARGV && $ARGV[0] eq 'auth') {
     print "auth $ARGV[1]: @ARGV[2..$#ARGV]\n";
     exit 0;
 }
-my ($log, $exit_after_turn, $record, $session_id, $resumed);
+my ($log, $exit_after_turn, $record, $session_id, $resumed, $usage);
 my ($model, $mode, $effort) = ('default', 'default', 'medium');
 for (my $i = 0; $i < @ARGV; $i++) {
     if ($ARGV[$i] eq '--log') { $log = $ARGV[++$i] }
@@ -41,8 +45,12 @@ for (my $i = 0; $i < @ARGV; $i++) {
     elsif ($ARGV[$i] eq '--model') { $model = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--permission-mode') { $mode = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--effort') { $effort = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--usage') { $usage = $ARGV[++$i] }
 }
 my $session = $session_id // $resumed // '';
+if (!$usage && $ENV{CLAUDE_CONFIG_DIR} && -e "$ENV{CLAUDE_CONFIG_DIR}/usage.json") {
+    $usage = "$ENV{CLAUDE_CONFIG_DIR}/usage.json";
+}
 if ($log) {
     open my $out, '>>', $log or die "$log: $!";
     print {$out} join(' ', @ARGV), "\n";
@@ -105,6 +113,13 @@ sub control {
     }
 }
 while (my $line = <STDIN>) {
+    if ($line =~ /"subtype":"get_usage"/) {
+        open my $in, '<', $usage or die "no usage to tell";
+        my $answer = do { local $/; <$in> };
+        $answer =~ s/\s+\z//;
+        print qq({"type":"control_response","response":{"subtype":"success","request_id":"acp-adapter-usage","response":$answer}}\n);
+        next;
+    }
     if ($line =~ /"type":"control_request"/) {
         control($json->decode($line));
         next;
@@ -123,6 +138,7 @@ while (my $line = <STDIN>) {
         print {$out} qq({"type":"user","uuid":"$uuid","sessionId":"$session","message":{"role":"user","content":"$text"}}\n);
         close $out;
     }
+    print qq({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"},"session_id":"$session"}\n) if $usage;
     print qq({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}\n);
     exit 0 if $exit_after_turn;
 }

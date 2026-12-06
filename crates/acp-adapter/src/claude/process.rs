@@ -543,6 +543,88 @@ pub async fn logout(program: &Path) -> Result<(), crate::acp::Error> {
     }
 }
 
+/// The arguments that make Claude Code answer control requests and keep no
+/// session of its own.
+pub const USAGE_ARGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+];
+
+/// Asks `program`, signed in with the configuration directory `home` (its
+/// own choice without one), how much of the account's usage limits is used,
+/// in a process started for the question alone. No turn runs.
+pub async fn read_usage(
+    program: &Path,
+    home: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<crate::usage::AccountUsage, crate::usage::UsageError> {
+    use crate::usage::{AccountUsage, UsageError};
+    let command = |args: &[&str]| {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(home) = home {
+            command.env("CLAUDE_CONFIG_DIR", home);
+        }
+        command
+    };
+    let failed = |error: String| UsageError::Failed(error);
+    let asked = async {
+        let status = command(&["auth", "status", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| failed(format!("could not run {}: {error}", program.display())))?;
+        if crate::claude::auth::sign_in(&String::from_utf8_lossy(&status.stdout))
+            == crate::claude::auth::SignIn::SignedOut
+        {
+            return Err(failed("Claude Code is not signed in".into()));
+        }
+        let mut child = command(USAGE_ARGS)
+            .spawn()
+            .map_err(|error| failed(format!("could not run {}: {error}", program.display())))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+        let mut line = crate::claude::usage::request().to_string();
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| failed(format!("Claude Code stopped reading: {error}")))?;
+        stdin.flush().await.ok();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match crate::claude::usage::answer(&message) {
+                Some(Ok(limits)) => {
+                    return Ok(AccountUsage {
+                        agent: "claude".into(),
+                        account: crate::claude::usage::account(home),
+                        limits,
+                    });
+                }
+                Some(Err(error)) => return Err(failed(error)),
+                None => {}
+            }
+        }
+        Err(failed("Claude Code ended without telling its usage".into()))
+    };
+    tokio::time::timeout(timeout, asked)
+        .await
+        .unwrap_or_else(|_| Err(failed("Claude Code did not tell its usage in time".into())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

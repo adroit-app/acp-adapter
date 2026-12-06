@@ -140,6 +140,21 @@ acp-adapter uses Claude Code signed in as the user signed it in.
   open are not closed; their turns fail with `auth_required` once Claude
   Code refuses them.
 
+## Usage limits
+
+Claude Code's [usage limits](usage-limits.md) are those of the Claude plan
+it is signed in to: the five-hour window, the weekly one, and the weekly
+windows of single models or surfaces, in the order and with the severity
+Claude's service gives them. An account without plan limits, such as one
+signed in with an API key or through a cloud provider, has none.
+
+- `usage::read` asks the `claude` it is given, signed in with the
+  configuration directory given (`CLAUDE_CONFIG_DIR`), and fails for a
+  Claude Code that is not signed in.
+- A session tells them, in `_acp-adapter/usage-limits/changed`, each time
+  Claude Code says during a turn that they moved, with the configuration
+  directory the adapter is given as the account.
+
 ## Not supported
 
 - On v1, `session/resume` and `session/close`; on v2,

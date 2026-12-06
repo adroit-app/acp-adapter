@@ -1,0 +1,35 @@
+{
+  "subscription_type": "max",
+  "rate_limits_available": true,
+  "rate_limits": {
+    "limits": [
+      {
+        "kind": "weekly_all",
+        "group": "weekly",
+        "percent": 58,
+        "percent_precise": 57.4,
+        "resets_at": "2026-12-10T14:00:00.226125+00:00",
+        "severity": "normal",
+        "is_active": true,
+        "scope": null
+      },
+      {
+        "kind": "weekly_scoped",
+        "group": "weekly",
+        "percent": 0,
+        "percent_precise": 0,
+        "resets_at": "2026-12-10T14:00:00+00:00",
+        "severity": "normal",
+        "is_active": false,
+        "scope": { "model": { "display_name": "Fable", "id": null }, "surface": null }
+      }
+    ],
+    "five_hour": null,
+    "seven_day": { "utilization": 58, "utilization_precise": 57.4, "resets_at": "2026-12-10T14:00:00.226125+00:00" },
+    "seven_day_opus": null,
+    "seven_day_sonnet": null,
+    "model_scoped": [
+      { "display_name": "Fable", "utilization": 0, "utilization_precise": 0, "resets_at": "2026-12-10T14:00:00+00:00" }
+    ]
+  }
+}

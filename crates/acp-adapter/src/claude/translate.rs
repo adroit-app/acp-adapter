@@ -26,8 +26,9 @@ use crate::adapter::{
 use serde_json::{Value, json};
 
 use crate::claude::options::{self, Options};
-use crate::claude::{auth, tools};
+use crate::claude::{auth, tools, usage};
 use crate::links::file_path;
+use crate::usage::AccountUsage;
 
 /// What the translation tells the process to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +117,12 @@ pub struct Claude {
     /// The time, in milliseconds since the epoch, for a message Claude Code
     /// did not stamp.
     clock: fn() -> u64,
+    /// Which login the session's Claude Code runs under, as its usage
+    /// limits name it.
+    account: Option<String>,
+    /// Whether Claude Code was asked for the usage limits and has not
+    /// answered.
+    usage_asked: bool,
 }
 
 /// What a control request written to Claude Code asked.
@@ -181,6 +188,8 @@ impl Claude {
             controlled: 0,
             outbox: Vec::new(),
             clock,
+            account: None,
+            usage_asked: false,
         }
     }
 
@@ -354,6 +363,12 @@ impl Claude {
             }),
             None => self.retell(before, events),
         }
+    }
+
+    /// The login the session's Claude Code runs under, which the usage
+    /// limits it tells are of ([`crate::claude::usage::account`]).
+    pub fn set_account(&mut self, account: Option<String>) {
+        self.account = account;
     }
 
     /// Commands described before Claude Code ran; a name Claude Code lists
@@ -540,6 +555,7 @@ impl Claude {
         self.asks.clear();
         self.streamed.clear();
         self.thinking_tokens = 0;
+        self.usage_asked = false;
     }
 
     fn update(&self, session: SessionId, update: SessionUpdate) -> AgentEvent {
@@ -558,7 +574,6 @@ impl Claude {
     pub fn message(&mut self, message: &Value) -> Vec<AgentEvent> {
         let mut events = Vec::new();
         match message["type"].as_str() {
-            Some("control_response") => self.control_response(&message["response"], &mut events),
             Some("system") if message["subtype"] == "init" => {
                 // Each turn starts with the model and the mode it runs in.
                 let before = self.options.offered();
@@ -623,6 +638,30 @@ impl Claude {
             Some("stream_event") => self.stream(message, &mut events),
             Some("assistant") => self.assistant(message, &mut events),
             Some("result") => self.result(message, &mut events),
+            // The event tells one window, and its figures are not those
+            // `get_usage` gives; it says the limits moved, and Claude Code is
+            // asked for all of them.
+            Some("rate_limit_event") => {
+                if !self.usage_asked {
+                    self.usage_asked = true;
+                    self.outbox.push(usage::request());
+                }
+            }
+            Some("control_response") => match usage::answer(message) {
+                Some(Ok(limits)) => {
+                    self.usage_asked = false;
+                    events.push(AgentEvent::UsageLimits(AccountUsage {
+                        agent: "claude".into(),
+                        account: self.account.clone(),
+                        limits,
+                    }));
+                }
+                Some(Err(error)) => {
+                    self.usage_asked = false;
+                    tracing::debug!(%error, "Claude Code did not tell its usage limits");
+                }
+                None => self.control_response(&message["response"], &mut events),
+            },
             _ => {}
         }
         events

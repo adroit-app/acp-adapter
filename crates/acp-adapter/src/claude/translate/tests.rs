@@ -1351,3 +1351,81 @@ fn claude_code_that_cannot_say_its_models_keeps_what_the_session_offered() {
     assert_eq!(claude.message(&refusal(settings, "unknown subtype")), []);
     assert_eq!(claude.config_options(), before);
 }
+
+fn rate_limit_event() -> Value {
+    json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": { "status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.9 },
+        "session_id": "s",
+    })
+}
+
+fn usage_answer(percent: u64) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": crate::claude::usage::REQUEST_ID,
+            "response": { "rate_limits": { "limits": [
+                { "kind": "session", "percent": percent, "severity": "normal", "resets_at": null },
+            ] } },
+        },
+    })
+}
+
+#[test]
+fn a_rate_limit_event_asks_claude_code_for_every_limit_once_at_a_time() {
+    let mut claude = claude();
+    assert!(claude.message(&rate_limit_event()).is_empty());
+    assert_eq!(claude.to_write(), [crate::claude::usage::request()]);
+    assert!(claude.message(&rate_limit_event()).is_empty());
+    assert!(claude.to_write().is_empty());
+    claude.message(&usage_answer(3));
+    claude.message(&rate_limit_event());
+    assert_eq!(claude.to_write(), [crate::claude::usage::request()]);
+}
+
+#[test]
+fn claude_code_s_answer_is_the_account_s_usage_limits() {
+    let mut claude = claude();
+    claude.set_account(Some("/home/me/.claude".into()));
+    claude.message(&rate_limit_event());
+    let events = claude.message(&usage_answer(42));
+    assert_eq!(
+        events,
+        [AgentEvent::UsageLimits(crate::usage::AccountUsage {
+            agent: "claude".into(),
+            account: Some("/home/me/.claude".into()),
+            limits: vec![crate::usage::UsageLimit {
+                label: "5h".into(),
+                window: crate::usage::Window::Rolling { minutes: 300 },
+                percent: 42.0,
+                amount: None,
+                resets_at: None,
+                severity: crate::usage::Severity::Normal,
+            }],
+        })]
+    );
+}
+
+#[test]
+fn a_refused_usage_request_tells_nothing_and_a_process_that_ended_is_asked_again() {
+    let mut claude = claude();
+    claude.message(&rate_limit_event());
+    claude.to_write();
+    let refused = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": crate::claude::usage::REQUEST_ID,
+            "error": "Unknown subtype",
+        },
+    });
+    assert!(claude.message(&refused).is_empty());
+    claude.message(&rate_limit_event());
+    claude.to_write();
+    // The process ended before it answered.
+    claude.exited();
+    claude.message(&rate_limit_event());
+    assert_eq!(claude.to_write(), [crate::claude::usage::request()]);
+}
