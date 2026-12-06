@@ -54,8 +54,8 @@ as its path, as any linked file does.
 - The name the user gave the session as its title, when it opens and
   whenever it changes.
 - The model and the thinking level as the session's config options, which
-  the client may change (ACP v1). A model that does not think offers no
-  thinking level.
+  the client may change. A model that does not think offers no thinking
+  level.
 - As the session's available commands: `compact`, which compacts the
   conversation, with what the summary should keep as its input; and Pi's own
   commands — its extensions' commands, prompt templates and skills — which
