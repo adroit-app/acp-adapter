@@ -8,6 +8,7 @@
 
 pub mod auth;
 pub mod commands;
+mod options;
 pub mod permission;
 pub mod process;
 pub mod tools;
@@ -279,6 +280,10 @@ impl Backend for ClaudeBackend {
             });
             let mut claude = translate::Claude::new(open.session_id, open.cwd);
             claude.knows(known);
+            claude.configure(launch.model.clone(), launch.permission_mode.clone());
+            // What the session starts with; Claude Code's own answers
+            // update it once it runs.
+            let config_options = claude.config_options();
             tokio::spawn(process::drive(launch, claude, commanded, events));
             Ok(Opened {
                 link: AgentLink {
@@ -289,7 +294,7 @@ impl Backend for ClaudeBackend {
                 prompts: history.prompts,
                 // Claude Code takes the id the adapter proposes.
                 session_id: None,
-                config_options: Vec::new(),
+                config_options,
             })
         })
     }

@@ -4,9 +4,9 @@ What an ACP client gets from a Claude Code session behind acp-adapter.
 
 ## Running
 
-acp-adapter starts the user's own `claude` when a session's first prompt
-comes, signed in as the user signed it in, and keeps it for the session. A
-Claude Code that ended, as after a cancel, is resumed for the next prompt;
+acp-adapter starts the user's own `claude` when a session opens, signed in
+as the user signed it in, and keeps it for the session. A Claude Code that
+ended, as after a cancel, is resumed for the next prompt or config change;
 the conversation continues.
 
 A new session's id is Claude Code's session id, so `claude --resume <id>`
@@ -60,9 +60,39 @@ linked file does.
 - Claude Code's slash commands as the session's available commands: its
   built-in commands, the user's and the project's skills and commands, and
   those of its enabled plugins, each with its description and the input it
-  takes. They are offered as soon as the session opens, before Claude Code
-  runs, as found on disk; Claude Code's own list replaces them once it
-  runs.
+  takes. They are offered as soon as the session opens, as found on disk;
+  Claude Code's own list replaces them once it gives one.
+
+## Model, effort and permission mode
+
+A session offers the config options `model` (category `model`),
+`thought_level` (category `thought_level`) and `mode` (category `mode`),
+which the client may change.
+
+- As the session opens, they show the model and permission mode the adapter
+  starts Claude Code with — `default` for each it was given none of — and
+  Claude Code's model aliases. Once Claude Code answers, the models offered
+  are those Claude Code lists, and the model shown is the one it runs: the
+  user's choice, or else a listed model other than `default` that stands
+  for what Claude Code runs, or else that model under its own id. `default`
+  is named after the model it stands for. A `config_option_update` tells
+  the client each time what Claude Code says changes them, as at the start
+  of a turn.
+- The effort level is offered once Claude Code says the one it runs at,
+  with the levels the model takes as Claude Code lists them; a model that
+  takes none offers none. After a model or effort change takes, the session
+  asks Claude Code what it now runs at and shows that, with a
+  `config_option_update` when it differs, as when a model change moves the
+  effort to one the new model takes; Claude Code is restarted at that
+  effort.
+- The permission modes offered are Claude Code's `default`, `acceptEdits`,
+  `plan`, `dontAsk` and `auto`, and the mode Claude Code is in when it is
+  another.
+- A change is made by Claude Code, through its own control requests, and
+  holds when Claude Code is restarted; the mode Claude Code switches to on
+  its own, as when leaving plan mode, holds too. A change Claude Code
+  refuses is refused with `-32602` and Claude Code's reason as its `data`,
+  and changes nothing.
 
 ## Asking the user
 
@@ -110,6 +140,7 @@ acp-adapter uses Claude Code signed in as the user signed it in.
 ## Not supported
 
 - On v1, `session/resume` and `session/close`; on v2,
-  what [protocol.md](protocol.md) lists. Session modes on either.
+  what [protocol.md](protocol.md) lists. Session modes on either; the
+  permission mode is a config option.
 - `authenticate`: no login runs inside the ACP connection.
 - `auth/status` and `auth/status_update`.

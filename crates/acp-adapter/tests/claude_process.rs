@@ -133,7 +133,7 @@ async fn claude_code_that_ended_is_resumed_for_the_next_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_session_offers_claude_code_s_commands_before_claude_code_runs() {
+async fn a_new_session_offers_the_commands_found_on_disk_before_claude_code_lists_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("args.log");
     let config = config(&log, false);
@@ -195,7 +195,186 @@ async fn a_new_session_offers_claude_code_s_commands_before_claude_code_runs() {
         offered.contains(&("deploy".to_string(), "Deploy the app".to_string())),
         "{offered:?}"
     );
-    assert!(!log.exists(), "Claude Code was started");
+}
+
+/// Each select option of `options` as `(id, current value)`.
+fn currents(
+    options: &[acp_adapter::acp::v1::schema::SessionConfigOption],
+) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|option| {
+            let value = serde_json::to_value(option).unwrap();
+            (
+                value["id"].as_str().unwrap().to_string(),
+                value["currentValue"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(id, value)| (id.to_string(), value.to_string()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_offers_the_model_claude_code_runs_and_sets_it_and_the_mode_through_claude_code()
+{
+    use acp_adapter::acp::v1::schema::SetSessionConfigOptionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let mut config = config(&log, true);
+    config.model = Some("opus".into());
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    let waited = updates.clone();
+    let cwd = dir.path().to_path_buf();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
+                    seen.lock().unwrap().push(update.config_options);
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            // As the session opens: what Claude Code is started with.
+            let opened = session.config_options.expect("config options");
+            assert_eq!(
+                currents(&opened),
+                pairs(&[("model", "opus"), ("mode", "default")])
+            );
+            // Once Claude Code answers: the models it lists.
+            while waited.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let listed = serde_json::to_value(&waited.lock().unwrap()[0]).unwrap();
+            let values: Vec<&str> = listed[0]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| choice["value"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                values,
+                ["default", "opus", "sonnet", "haiku", "claude-opus-5-5"]
+            );
+            assert_eq!(listed[0]["options"][0]["name"], "Default (Opus 5.5)");
+
+            let id = session.session_id.clone();
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "thought_level",
+                    "max",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                currents(&set.config_options),
+                pairs(&[
+                    ("model", "opus"),
+                    ("thought_level", "max"),
+                    ("mode", "default")
+                ])
+            );
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "model",
+                    "sonnet",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                currents(&set.config_options)[0],
+                pairs(&[("model", "sonnet")])[0]
+            );
+            // Sonnet takes no more than high: Claude Code moved the effort,
+            // and the session says so once it has asked.
+            let moved = pairs(&[
+                ("model", "sonnet"),
+                ("thought_level", "high"),
+                ("mode", "default"),
+            ]);
+            while !waited
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|options| currents(options) == moved)
+            {
+                tokio::task::yield_now().await;
+            }
+            let set = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "mode",
+                    "plan",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                currents(&set.config_options),
+                pairs(&[
+                    ("model", "sonnet"),
+                    ("thought_level", "high"),
+                    ("mode", "plan")
+                ])
+            );
+            let refused = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "mode",
+                    "auto",
+                ))
+                .block_task()
+                .await
+                .expect_err("Claude Code refuses auto mode");
+            assert_eq!(refused.code, acp_adapter::acp::Error::invalid_params().code);
+            assert_eq!(
+                refused.data,
+                Some(serde_json::json!("Auto mode is unavailable for your plan"))
+            );
+
+            // Claude Code ends after this turn; the next starts with the
+            // choices made.
+            cx.send_request(PromptRequest::new(id.clone(), vec!["one".into()]))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(id, vec!["two".into()]))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let starts: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert!(starts[0].contains("--model opus"), "{starts:?}");
+    assert!(
+        starts[1].contains("--effort high")
+            && starts[1].contains("--model sonnet --permission-mode plan"),
+        "{starts:?}"
+    );
 }
 
 #[cfg(feature = "session-title")]
@@ -561,9 +740,13 @@ async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation
     })
     .await
     .expect("timed out");
+    // The first opening may have started Claude Code before it closed; no
+    // start resumed a copy that was never written.
     let starts = fork::starts(&log);
-    assert_eq!(starts.len(), 1, "{starts:?}");
-    assert!(starts[0].ends_with(&fork::copying(&forked.0)), "{starts:?}");
+    assert!(!starts.is_empty(), "{starts:?}");
+    for start in &starts {
+        assert!(start.ends_with(&fork::copying(&forked.0)), "{starts:?}");
+    }
 }
 
 #[cfg(feature = "session-fork")]

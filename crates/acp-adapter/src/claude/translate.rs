@@ -18,11 +18,14 @@ use crate::acp::v1::schema::{
     StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     UnstructuredCommandInput, UsageUpdate,
 };
+use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{
-    AgentCommand, AgentEvent, Answer, AskId, ChoiceOption, ChoiceQuestion, PromptId, Question,
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, PromptId,
+    Question,
 };
 use serde_json::{Value, json};
 
+use crate::claude::options::{self, Options};
 use crate::claude::{auth, tools};
 use crate::links::file_path;
 
@@ -101,9 +104,45 @@ pub struct Claude {
     /// Commands described before Claude Code ran, by name, to describe the
     /// bare names its `init` lists.
     known: HashMap<String, AvailableCommand>,
+    /// The session's model and permission mode.
+    options: Options,
+    /// Control requests written that Claude Code has not answered, by their
+    /// id.
+    controls: HashMap<String, Control>,
+    /// How many control requests were written.
+    controlled: u64,
+    /// Control requests that Claude Code's answers call for, to write next.
+    outbox: Vec<Value>,
     /// The time, in milliseconds since the epoch, for a message Claude Code
     /// did not stamp.
     clock: fn() -> u64,
+}
+
+/// What a control request written to Claude Code asked.
+#[derive(Debug)]
+enum Control {
+    /// The models it offers.
+    Initialize,
+    /// The settings it applies, its model among them.
+    Settings,
+    /// Set the model, for the client's change.
+    Model { change: ChangeId, value: String },
+    /// Set the permission mode, for the client's change.
+    Mode { change: ChangeId, value: String },
+    /// Set the effort level, for the client's change.
+    Effort { change: ChangeId, value: String },
+}
+
+impl Control {
+    /// The client's change the request makes, if it makes one.
+    fn change(&self) -> Option<ChangeId> {
+        match self {
+            Self::Model { change, .. }
+            | Self::Mode { change, .. }
+            | Self::Effort { change, .. } => Some(*change),
+            Self::Initialize | Self::Settings => None,
+        }
+    }
 }
 
 /// Milliseconds since the epoch, now.
@@ -137,7 +176,183 @@ impl Claude {
             sign_in: None,
             answers: HashMap::new(),
             known: HashMap::new(),
+            options: Options::default(),
+            controls: HashMap::new(),
+            controlled: 0,
+            outbox: Vec::new(),
             clock,
+        }
+    }
+
+    /// The model and permission mode Claude Code is first started with;
+    /// Claude Code's own default for one that is none.
+    pub fn configure(&mut self, model: Option<String>, permission_mode: Option<String>) {
+        self.options = Options::new(model, permission_mode);
+    }
+
+    /// The model Claude Code is to be started with: the one configured, or
+    /// the one the client chose since.
+    pub fn model(&self) -> Option<String> {
+        self.options.model()
+    }
+
+    /// The permission mode Claude Code is to be started with: the one
+    /// configured, or the one Claude Code was last in.
+    pub fn permission_mode(&self) -> Option<String> {
+        self.options.mode()
+    }
+
+    /// The effort level Claude Code is to be started with: the one the
+    /// client chose, if it chose one.
+    pub fn effort(&self) -> Option<String> {
+        self.options.effort()
+    }
+
+    /// The session's config options as they now stand: the model, the
+    /// effort level and the permission mode.
+    pub fn config_options(&self) -> Vec<SessionConfigOption> {
+        self.options.offered()
+    }
+
+    /// What Claude Code's answers since the last call ask to write to it.
+    pub fn to_write(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Claude Code was started: what to write to it before anything else,
+    /// to learn the models it offers and the one it runs.
+    pub fn started(&mut self) -> Vec<Value> {
+        self.outbox.clear();
+        vec![
+            self.control(Control::Initialize, json!({ "subtype": "initialize" })),
+            self.settings_request(),
+        ]
+    }
+
+    fn settings_request(&mut self) -> Value {
+        self.control(Control::Settings, json!({ "subtype": "get_settings" }))
+    }
+
+    /// Claude Code's process ended: a change it was asked for and did not
+    /// answer is refused, for the client to ask again.
+    pub fn ended(&mut self) -> Vec<AgentEvent> {
+        self.refuse_changes("Claude Code ended before it made the change")
+    }
+
+    /// Claude Code could not be started for what was written: the prompt
+    /// fails and a change is refused, each with `error`.
+    pub fn unstarted(&mut self, error: String) -> Vec<AgentEvent> {
+        let prompted = !self.pending.is_empty();
+        let _ = self.exited();
+        let mut events = self.refuse_changes(&error);
+        if prompted {
+            events.push(AgentEvent::TurnFailed { error });
+        }
+        events
+    }
+
+    fn refuse_changes(&mut self, error: &str) -> Vec<AgentEvent> {
+        let mut refused: Vec<ChangeId> = self
+            .controls
+            .drain()
+            .filter_map(|(_, control)| control.change())
+            .collect();
+        refused.sort();
+        refused
+            .into_iter()
+            .map(|change| AgentEvent::ConfigRefused {
+                change,
+                error: error.to_string(),
+            })
+            .collect()
+    }
+
+    /// A control request for Claude Code, remembered until it answers.
+    fn control(&mut self, control: Control, request: Value) -> Value {
+        self.controlled += 1;
+        let id = format!("acp-adapter-{}", self.controlled);
+        self.controls.insert(id.clone(), control);
+        json!({ "type": "control_request", "request_id": id, "request": request })
+    }
+
+    /// Tells the options when they differ from `before`.
+    fn retell(&self, before: Vec<SessionConfigOption>, events: &mut Vec<AgentEvent>) {
+        let options = self.options.offered();
+        if options != before {
+            events.push(AgentEvent::ConfigOptions {
+                options,
+                change: None,
+            });
+        }
+    }
+
+    /// Claude Code's answer to a control request.
+    fn control_response(&mut self, response: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(control) = response["request_id"]
+            .as_str()
+            .and_then(|id| self.controls.remove(id))
+        else {
+            return;
+        };
+        let error = (response["subtype"] == "error").then(|| {
+            response["error"]
+                .as_str()
+                .filter(|error| !error.is_empty())
+                .unwrap_or("Claude Code refused the change")
+                .to_string()
+        });
+        let answer = &response["response"];
+        let before = self.options.offered();
+        if let (Some(change), Some(error)) = (control.change(), &error) {
+            events.push(AgentEvent::ConfigRefused {
+                change,
+                error: error.clone(),
+            });
+            return;
+        }
+        let change = match (control, error) {
+            // Claude Code that cannot say them keeps what the session
+            // offered; a refused change was told above.
+            (_, Some(_)) => return,
+            (Control::Initialize, None) => {
+                self.options.listed(&answer["models"]);
+                None
+            }
+            (Control::Settings, None) => {
+                self.options.running(answer["applied"]["model"].as_str());
+                self.options
+                    .applied_effort(answer["applied"]["effort"].as_str());
+                self.options
+                    .settled(answer["effective"]["permissions"]["defaultMode"].as_str());
+                None
+            }
+            // What Claude Code then runs at is asked after the change took:
+            // a model change moves the effort, and an answer to a request
+            // written alongside it may come before the change took.
+            (Control::Effort { change, value }, None) => {
+                self.options.chose_effort(&value);
+                let settings = self.settings_request();
+                self.outbox.push(settings);
+                Some(change)
+            }
+            (Control::Model { change, value }, None) => {
+                self.options.chose(&value, answer["model"].as_str());
+                let settings = self.settings_request();
+                self.outbox.push(settings);
+                Some(change)
+            }
+            (Control::Mode { change, value }, None) => {
+                self.options
+                    .entered(answer["mode"].as_str().unwrap_or(&value));
+                Some(change)
+            }
+        };
+        match change {
+            Some(change) => events.push(AgentEvent::ConfigOptions {
+                options: self.options.offered(),
+                change: Some(change),
+            }),
+            None => self.retell(before, events),
         }
     }
 
@@ -187,9 +402,47 @@ impl Claude {
                 vec![ToClaude::Write(message)]
             }
             AgentCommand::Interrupt => vec![ToClaude::Interrupt],
-            // Claude Code is offered no config options, so its session asks
-            // for no change.
-            AgentCommand::SetConfigOption { .. } => Vec::new(),
+            AgentCommand::SetConfigOption {
+                change,
+                config,
+                value,
+            } => {
+                // The session refuses an option Claude Code's session does not
+                // offer, and a value its selects do not list, before asking.
+                let SessionConfigOptionValue::ValueId { value } = value else {
+                    return Vec::new();
+                };
+                let value = value.0.to_string();
+                let request = match config.0.as_ref() {
+                    options::MODEL => self.control(
+                        Control::Model {
+                            change,
+                            value: value.clone(),
+                        },
+                        json!({ "subtype": "set_model", "model": value }),
+                    ),
+                    options::MODE => self.control(
+                        Control::Mode {
+                            change,
+                            value: value.clone(),
+                        },
+                        json!({ "subtype": "set_permission_mode", "mode": value }),
+                    ),
+                    // The session's level, in Claude Code's flag settings,
+                    // as `--effort` would set it.
+                    options::THOUGHT_LEVEL => self.control(
+                        Control::Effort {
+                            change,
+                            value: value.clone(),
+                        },
+                        json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": value } }),
+                    ),
+                    _ => return Vec::new(),
+                };
+                // Written to Claude Code even when it is not running: it is
+                // started for it, and the change is its to take or refuse.
+                vec![ToClaude::Write(request)]
+            }
             AgentCommand::Answer { ask, answer } => {
                 let Some(call) = self.asks.remove(&ask) else {
                     return Vec::new();
@@ -305,7 +558,15 @@ impl Claude {
     pub fn message(&mut self, message: &Value) -> Vec<AgentEvent> {
         let mut events = Vec::new();
         match message["type"].as_str() {
+            Some("control_response") => self.control_response(&message["response"], &mut events),
             Some("system") if message["subtype"] == "init" => {
+                // Each turn starts with the model and the mode it runs in.
+                let before = self.options.offered();
+                self.options.running(message["model"].as_str());
+                if let Some(mode) = message["permissionMode"].as_str() {
+                    self.options.entered(mode);
+                }
+                self.retell(before, &mut events);
                 let commands: Vec<AvailableCommand> = message["slash_commands"]
                     .as_array()
                     .into_iter()

@@ -849,3 +849,505 @@ fn a_command_init_lists_bare_keeps_the_description_known_before_claude_code_ran(
     assert_eq!(update.available_commands[1].name, "deploy");
     assert_eq!(update.available_commands[1].description, "");
 }
+
+/// Each select option as `(id, current value, [values offered])`.
+fn selects(options: &[SessionConfigOption]) -> Vec<(String, String, Vec<String>)> {
+    options
+        .iter()
+        .map(|option| {
+            let value = serde_json::to_value(option).unwrap();
+            let offered = value["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| choice["value"].as_str().unwrap().to_string())
+                .collect();
+            (
+                value["id"].as_str().unwrap().to_string(),
+                value["currentValue"].as_str().unwrap().to_string(),
+                offered,
+            )
+        })
+        .collect()
+}
+
+/// The select option `id` as `(id, current value, [values offered])`.
+fn select(options: &[SessionConfigOption], id: &str) -> (String, String, Vec<String>) {
+    selects(options)
+        .into_iter()
+        .find(|(option, _, _)| option == id)
+        .unwrap_or_else(|| panic!("no option {id} in {options:?}"))
+}
+
+/// The name of the choice `value` of the select option `id`.
+fn choice_name(options: &[SessionConfigOption], id: &str, value: &str) -> String {
+    let options = serde_json::to_value(options).unwrap();
+    let option = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == id)
+        .unwrap();
+    option["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|choice| choice["value"] == value)
+        .unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+/// What Claude Code answers the control request `request`.
+fn answer(request: &Value, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request["request_id"], "response": response },
+    })
+}
+
+fn refusal(request: &Value, error: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": request["request_id"], "error": error },
+    })
+}
+
+/// The models a Claude Code 2.1 lists in its `initialize` answer: its
+/// aliases, then full ids; one the organization excludes.
+fn models() -> Value {
+    let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
+    json!({ "models": [
+        { "value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+          "description": "Opus 5.5 for most work", "supportsEffort": true, "supportedEffortLevels": efforts },
+        { "value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5",
+          "description": "For complex work", "supportsEffort": true, "supportedEffortLevels": efforts },
+        { "value": "fable", "resolvedModel": "claude-fable-5", "displayName": "Fable",
+          "description": "Excluded by your organization", "disabled": true },
+        { "value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet 5",
+          "description": "For everyday work", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
+        { "value": "haiku", "resolvedModel": "claude-haiku-5", "displayName": "Haiku 5",
+          "description": "For quick answers", "supportsEffort": false },
+        { "value": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "claude-opus-5-5",
+          "supportsEffort": true, "supportedEffortLevels": efforts },
+    ] })
+}
+
+fn set(claude: &mut Claude, change: u64, config: &str, value: &str) -> Value {
+    let written = claude.command(AgentCommand::SetConfigOption {
+        change: ChangeId(change),
+        config: config.to_string().into(),
+        value: SessionConfigOptionValue::value_id(value.to_string()),
+    });
+    let [ToClaude::Write(request)] = &written[..] else {
+        panic!("{written:?}");
+    };
+    request.clone()
+}
+
+#[test]
+fn a_session_offers_the_model_and_mode_it_starts_with_before_claude_code_says_them() {
+    let mut claude = claude();
+    claude.configure(Some("sonnet".into()), None);
+
+    assert_eq!(
+        selects(&claude.config_options()),
+        [
+            (
+                "model".into(),
+                "sonnet".into(),
+                strings(&["default", "opus", "sonnet", "haiku"])
+            ),
+            (
+                "mode".into(),
+                "default".into(),
+                strings(&["default", "acceptEdits", "plan", "dontAsk", "auto"])
+            ),
+        ]
+    );
+    assert_eq!(claude.model().as_deref(), Some("sonnet"));
+}
+
+#[test]
+fn each_start_asks_claude_code_for_the_models_it_offers_and_the_settings_it_applies() {
+    let mut claude = claude();
+    let written = claude.started();
+    let subtypes: Vec<&str> = written
+        .iter()
+        .map(|request| {
+            assert_eq!(request["type"], "control_request");
+            request["request"]["subtype"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(subtypes, ["initialize", "get_settings"]);
+    assert_ne!(written[0]["request_id"], written[1]["request_id"]);
+}
+
+#[test]
+fn the_models_claude_code_offers_and_the_one_it_runs_are_told_as_the_model_option() {
+    let mut claude = claude();
+    let [initialize, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+
+    let listed = claude.message(&answer(initialize, models()));
+    let applied = claude.message(&answer(
+        settings,
+        json!({ "applied": { "model": "claude-opus-5-5", "effort": "medium" }, "effective": {} }),
+    ));
+
+    let [AgentEvent::ConfigOptions { change: None, .. }] = &listed[..] else {
+        panic!("{listed:?}");
+    };
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: None,
+        },
+    ] = &applied[..]
+    else {
+        panic!("{applied:?}");
+    };
+    // The alias that stands for the model names it, rather than `default`;
+    // a model the user may not pick is not offered.
+    assert_eq!(
+        select(options, "model"),
+        (
+            "model".into(),
+            "opus".into(),
+            strings(&["default", "opus", "sonnet", "haiku", "claude-opus-5-5"])
+        )
+    );
+    assert_eq!(choice_name(options, "model", "opus"), "Opus 5.5");
+    assert_eq!(
+        select(options, "thought_level"),
+        (
+            "thought_level".into(),
+            "medium".into(),
+            strings(&["low", "medium", "high", "xhigh", "max"])
+        )
+    );
+}
+
+#[test]
+fn the_default_model_is_named_after_the_model_it_stands_for() {
+    let mut claude = claude();
+    let [initialize, _] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    let events = claude.message(&answer(initialize, models()));
+    let [AgentEvent::ConfigOptions { options, .. }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        choice_name(options, "model", "default"),
+        "Default (Opus 5.5)"
+    );
+}
+
+#[test]
+fn a_model_that_takes_no_effort_offers_none() {
+    let mut claude = claude();
+    claude.configure(Some("haiku".into()), None);
+    let [initialize, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    claude.message(&answer(initialize, models()));
+    claude.message(&answer(
+        settings,
+        json!({ "applied": { "model": "claude-haiku-5", "effort": null } }),
+    ));
+    let ids: Vec<String> = selects(&claude.config_options())
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(ids, ["model", "mode"]);
+}
+
+#[test]
+fn an_effort_the_client_picks_is_set_in_claude_code_s_flag_settings_and_kept_for_a_restart() {
+    let mut claude = claude();
+    let [initialize, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    claude.message(&answer(initialize, models()));
+    claude.message(&answer(
+        settings,
+        json!({ "applied": { "model": "claude-opus-5-5", "effort": "medium" } }),
+    ));
+
+    let request = set(&mut claude, 8, "thought_level", "xhigh");
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "xhigh" } })
+    );
+    let events = claude.message(&answer(&request, json!({})));
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: Some(ChangeId(8)),
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(select(options, "thought_level").1, "xhigh");
+    assert_eq!(claude.effort().as_deref(), Some("xhigh"));
+}
+
+#[test]
+fn an_effort_claude_code_refuses_is_refused_with_its_reason() {
+    let mut claude = claude();
+    let request = set(&mut claude, 9, "thought_level", "max");
+    let events = claude.message(&refusal(&request, "max is above maxEffortLevel"));
+    assert_eq!(
+        events,
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(9),
+            error: "max is above maxEffortLevel".into(),
+        }]
+    );
+    assert_eq!(claude.effort(), None);
+}
+
+#[test]
+fn a_model_claude_code_runs_that_it_does_not_list_is_offered_under_its_own_id() {
+    let mut claude = claude();
+    let events = claude.message(&json!({
+        "type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "plan",
+    }));
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: None,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    let (model, mode) = (select(options, "model"), select(options, "mode"));
+    assert_eq!(model.1, "claude-opus-5-5");
+    assert!(model.2.contains(&"claude-opus-5-5".to_string()));
+    assert_eq!(mode.1, "plan");
+}
+
+#[test]
+fn a_turn_s_init_naming_what_the_session_already_offers_tells_nothing_new() {
+    let mut claude = claude();
+    let init = json!({
+        "type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "default",
+    });
+    claude.message(&init);
+    assert_eq!(claude.message(&init), []);
+}
+
+#[test]
+fn the_permission_mode_claude_code_switched_to_is_the_one_it_restarts_in() {
+    let mut claude = claude();
+    claude.configure(None, Some("plan".into()));
+    claude.message(&json!({
+        "type": "system", "subtype": "init", "model": "claude-opus-5-5", "permissionMode": "acceptEdits",
+    }));
+    assert_eq!(claude.permission_mode().as_deref(), Some("acceptEdits"));
+}
+
+#[test]
+fn the_permission_mode_the_user_s_settings_give_is_shown_when_none_was_chosen() {
+    let mut claude = claude();
+    let [_, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    let events = claude.message(&answer(
+        settings,
+        json!({ "applied": { "model": "claude-opus-5-5" }, "effective": { "permissions": { "defaultMode": "acceptEdits" } } }),
+    ));
+    let [AgentEvent::ConfigOptions { options, .. }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(select(options, "mode").1, "acceptEdits");
+}
+
+#[test]
+fn a_model_the_client_picks_is_set_through_claude_code_and_answered_with_every_option() {
+    let mut claude = claude();
+    let [initialize, _] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    claude.message(&answer(initialize, models()));
+
+    let request = set(&mut claude, 7, "model", "sonnet");
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "set_model", "model": "sonnet" })
+    );
+    let events = claude.message(&answer(&request, json!({ "model": "claude-sonnet-5" })));
+
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: Some(ChangeId(7)),
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(select(options, "model").1, "sonnet");
+    assert_eq!(claude.model().as_deref(), Some("sonnet"));
+}
+
+#[test]
+fn once_a_model_or_effort_change_took_claude_code_is_asked_what_it_now_runs_at() {
+    let mut claude = claude();
+    let [initialize, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    claude.message(&answer(initialize, models()));
+    claude.message(&answer(
+        settings,
+        json!({ "applied": { "model": "claude-opus-5-5", "effort": "xhigh" } }),
+    ));
+    let effort = set(&mut claude, 1, "thought_level", "max");
+    let model = set(&mut claude, 2, "model", "sonnet");
+    assert!(
+        claude.to_write().is_empty(),
+        "nothing asked before a change took"
+    );
+
+    claude.message(&answer(&effort, json!({})));
+    let [asked] = &claude.to_write()[..] else {
+        panic!("get_settings after the effort");
+    };
+    assert_eq!(asked["request"]["subtype"], "get_settings");
+    claude.message(&answer(&model, json!({ "model": "claude-sonnet-5" })));
+    let [asked_again] = &claude.to_write()[..] else {
+        panic!("get_settings after the model");
+    };
+
+    // The earlier answer, about the effort before the model changed, comes
+    // first; the later one says where the model change moved it.
+    claude.message(&answer(
+        asked,
+        json!({ "applied": { "model": "claude-opus-5-5", "effort": "max" } }),
+    ));
+    let events = claude.message(&answer(
+        asked_again,
+        json!({ "applied": { "model": "claude-sonnet-5", "effort": "high" } }),
+    ));
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: None,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(select(options, "model").1, "sonnet");
+    assert_eq!(
+        select(options, "thought_level"),
+        (
+            "thought_level".into(),
+            "high".into(),
+            strings(&["low", "medium", "high"])
+        )
+    );
+    assert_eq!(claude.effort().as_deref(), Some("high"), "restarts at it");
+}
+
+#[test]
+fn picking_the_default_model_restarts_claude_code_with_none() {
+    let mut claude = claude();
+    claude.configure(Some("opus".into()), None);
+    let request = set(&mut claude, 1, "model", "default");
+    claude.message(&answer(&request, json!({ "model": "claude-opus-5-5" })));
+    assert_eq!(claude.model(), None);
+}
+
+#[test]
+fn a_permission_mode_the_client_picks_is_set_through_claude_code() {
+    let mut claude = claude();
+    let request = set(&mut claude, 2, "mode", "plan");
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "set_permission_mode", "mode": "plan" })
+    );
+    let events = claude.message(&answer(&request, json!({ "mode": "plan" })));
+    let [
+        AgentEvent::ConfigOptions {
+            options,
+            change: Some(ChangeId(2)),
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(select(options, "mode").1, "plan");
+    assert_eq!(claude.permission_mode().as_deref(), Some("plan"));
+}
+
+#[test]
+fn a_change_claude_code_refuses_is_refused_with_its_reason_and_changes_nothing() {
+    let mut claude = claude();
+    let before = claude.config_options();
+    let request = set(&mut claude, 3, "mode", "auto");
+    let events = claude.message(&refusal(&request, "Auto mode is unavailable for your plan"));
+    assert_eq!(
+        events,
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(3),
+            error: "Auto mode is unavailable for your plan".into(),
+        }]
+    );
+    assert_eq!(claude.config_options(), before);
+}
+
+#[test]
+fn a_change_claude_code_ended_before_answering_is_refused() {
+    let mut claude = claude();
+    claude.started();
+    set(&mut claude, 4, "model", "opus");
+    assert_eq!(
+        claude.ended(),
+        [AgentEvent::ConfigRefused {
+            change: ChangeId(4),
+            error: "Claude Code ended before it made the change".into(),
+        }]
+    );
+    assert_eq!(claude.ended(), [], "refused once");
+}
+
+#[test]
+fn claude_code_that_cannot_start_fails_the_prompt_and_refuses_the_change() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    set(&mut claude, 5, "mode", "plan");
+    assert_eq!(
+        claude.unstarted("could not start claude".into()),
+        [
+            AgentEvent::ConfigRefused {
+                change: ChangeId(5),
+                error: "could not start claude".into(),
+            },
+            AgentEvent::TurnFailed {
+                error: "could not start claude".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn claude_code_that_cannot_say_its_models_keeps_what_the_session_offered() {
+    let mut claude = claude();
+    let before = claude.config_options();
+    let [initialize, settings] = &claude.started()[..] else {
+        panic!("two requests");
+    };
+    assert_eq!(claude.message(&refusal(initialize, "unknown subtype")), []);
+    assert_eq!(claude.message(&refusal(settings, "unknown subtype")), []);
+    assert_eq!(claude.config_options(), before);
+}

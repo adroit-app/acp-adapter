@@ -1,6 +1,6 @@
-//! Claude Code's process for one session: started when the first prompt
-//! comes, resumed by the session's id when it ended, and fed what the
-//! translation says.
+//! Claude Code's process for one session: started when the session opens,
+//! resumed by the session's id for the next prompt or change when it ended,
+//! and fed what the translation says.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -142,9 +142,22 @@ struct Running {
     lines: Lines<BufReader<ChildStdout>>,
     /// Whether this process took a prompt.
     took: bool,
+    /// Whether a prompt was written to this process, so that its
+    /// conversation may exist.
+    prompted: bool,
 }
 
 impl Running {
+    /// Writes one message as a line.
+    async fn write(&mut self, message: &Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        if self.stdin.write_all(line.as_bytes()).await.is_err() || self.stdin.flush().await.is_err()
+        {
+            tracing::warn!("Claude Code stopped reading");
+        }
+    }
+
     fn start(launch: &Launch, config: &Path, resume: bool) -> std::io::Result<Self> {
         let mut child = Command::new(&launch.program)
             .args(arguments(launch, config, resume))
@@ -167,6 +180,7 @@ impl Running {
             lines: BufReader::new(child.stdout.take().expect("piped")).lines(),
             child,
             took: false,
+            prompted: false,
         })
     }
 
@@ -245,18 +259,23 @@ pub async fn drive(
     // The title last read from the transcript.
     let mut title: Option<String> = None;
     let (calls, mut called) = mpsc::unbounded_channel::<(Value, Writer)>();
+    // Claude Code runs from the moment the session opens, so that it says
+    // its model before the first prompt. One that cannot start is tried
+    // again for the first prompt, which fails if it still cannot.
+    start(&launch, &config, &mut resume, &mut running, &mut claude).await;
     loop {
         let told = tokio::select! {
             command = commands.recv() => match command {
                 Some(command) => {
                     for out in claude.command(command) {
-                        let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting).await;
+                        let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
                         if failed {
-                            // Nothing was written; the prompt fails as it is.
-                            let _ = claude.exited();
-                            let _ = events.send(AgentEvent::TurnFailed {
-                                error: format!("could not start {}", launch.program.display()),
-                            });
+                            // Nothing was written; the prompt fails, or the
+                            // change is refused, as it is.
+                            let error = format!("could not start {}", launch.program.display());
+                            for event in claude.unstarted(error) {
+                                let _ = events.send(event);
+                            }
                         }
                     }
                     Vec::new()
@@ -272,25 +291,29 @@ pub async fn drive(
                 Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
                     Ok(message) => {
                         let events = claude.message(&message);
-                        if events.iter().any(|event| matches!(event, AgentEvent::Taken { .. }))
-                            && let Some(running) = running.as_mut()
-                        {
-                            running.took = true;
+                        if let Some(running) = running.as_mut() {
+                            running.took |= events.iter().any(|event| matches!(event, AgentEvent::Taken { .. }));
+                            for message in claude.to_write() {
+                                running.write(&message).await;
+                            }
                         }
                         events
                     }
                     Err(_) => Vec::new(),
                 },
                 _ => {
-                    let mut took = false;
+                    let (mut took, mut prompted) = (false, false);
                     if let Some(mut ended) = running.take() {
                         let _ = ended.child.wait().await;
                         took = ended.took;
+                        prompted = ended.prompted;
                     }
-                    // The conversation exists now; the next start resumes it.
-                    // A fork's copy is looked for before each start instead.
-                    resume |= launch.fork.is_none();
+                    // The conversation exists once a prompt was written; the
+                    // next start resumes it. A fork's copy is looked for
+                    // before each start instead.
+                    resume |= prompted && launch.fork.is_none();
                     waiting.clear();
+                    let mut told = claude.ended();
                     if took && claude.untaken() {
                         // It ended between turns, as after an interrupt, with
                         // a prompt it never read: a new one reads it. One
@@ -298,12 +321,15 @@ pub async fn drive(
                         // a Claude Code that cannot start fails the turn.
                         let mut failed = false;
                         for out in claude.restarted() {
-                            failed |= carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting).await;
+                            failed |= carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
                         }
-                        if failed { claude.exited() } else { Vec::new() }
+                        if failed {
+                            told.extend(claude.exited());
+                        }
                     } else {
-                        claude.exited()
+                        told.extend(claude.exited());
                     }
+                    told
                 }
             },
             accepted = listener.accept() => {
@@ -408,6 +434,42 @@ async fn copied(launch: &Launch) -> bool {
         .is_some()
 }
 
+/// Starts Claude Code with the model and permission mode the translation
+/// holds, and writes what the translation asks of each new start. True when
+/// it could not be started.
+async fn start(
+    launch: &Launch,
+    config: &Path,
+    resume: &mut bool,
+    running: &mut Option<Running>,
+    claude: &mut Claude,
+) -> bool {
+    if !*resume && launch.fork.is_some() {
+        *resume = copied(launch).await;
+    }
+    let mut launch = Launch {
+        model: claude.model(),
+        permission_mode: claude.permission_mode(),
+        ..launch.clone()
+    };
+    if let Some(effort) = claude.effort() {
+        launch.args.extend(["--effort".into(), effort.into()]);
+    }
+    match Running::start(&launch, config, *resume) {
+        Ok(mut started) => {
+            for message in claude.started() {
+                started.write(&message).await;
+            }
+            *running = Some(started);
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not start Claude Code");
+            true
+        }
+    }
+}
+
 /// Carries out one thing the translation said. True when Claude Code could
 /// not be started for it.
 async fn carry_out(
@@ -417,32 +479,16 @@ async fn carry_out(
     resume: &mut bool,
     running: &mut Option<Running>,
     waiting: &mut HashMap<AskId, Writer>,
+    claude: &mut Claude,
 ) -> bool {
     match out {
         ToClaude::Write(message) => {
-            if running.is_none() {
-                if !*resume && launch.fork.is_some() {
-                    *resume = copied(launch).await;
-                }
-                match Running::start(launch, config, *resume) {
-                    Ok(started) => {
-                        *running = Some(started);
-                        *resume |= launch.fork.is_none();
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "could not start Claude Code");
-                        return true;
-                    }
-                }
+            if running.is_none() && start(launch, config, resume, running, claude).await {
+                return true;
             }
             if let Some(process) = running.as_mut() {
-                let mut line = message.to_string();
-                line.push('\n');
-                if process.stdin.write_all(line.as_bytes()).await.is_err()
-                    || process.stdin.flush().await.is_err()
-                {
-                    tracing::warn!("Claude Code stopped reading");
-                }
+                process.prompted |= message["type"] == "user";
+                process.write(&message).await;
             }
         }
         ToClaude::Interrupt => {

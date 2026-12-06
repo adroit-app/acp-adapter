@@ -15,6 +15,12 @@ if (@ARGV && $ARGV[0] eq 'auth') {
     exit 0;
 }
 while (my $line = <STDIN>) {
+    # A control request is refused, so the session keeps what it offered.
+    if (my ($id) = $line =~ /"type":"control_request".*"request_id":"([^"]*)"|"request_id":"([^"]*)".*"type":"control_request"/) {
+        $id //= $2;
+        print qq({"type":"control_response","response":{"subtype":"error","request_id":"$id","error":"not signed in"}}\n);
+        next;
+    }
     my ($uuid) = $line =~ /"uuid":"([^"]*)"/;
     $uuid //= '';
     print qq({"type":"command_lifecycle","command_uuid":"$uuid","state":"started"}\n);

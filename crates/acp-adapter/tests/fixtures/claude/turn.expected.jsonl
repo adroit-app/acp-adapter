@@ -1,3 +1,4 @@
+{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-opus-5-5","options":[{"value":"default","name":"Default"},{"value":"opus","name":"Opus"},{"value":"sonnet","name":"Sonnet"},{"value":"haiku","name":"Haiku"},{"value":"claude-opus-5-5","name":"claude-opus-5-5"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"acceptEdits","name":"Accept edits"},{"value":"plan","name":"Plan"},{"value":"dontAsk","name":"Don't ask"},{"value":"auto","name":"Auto"}]}],"change":null}
 {"session":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":""},{"name":"compact","description":""}]}}
 {"taken":"p1"}
 {"session":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The test probably fails on the off-by-one."},"messageId":"msg_1/thinking"}}

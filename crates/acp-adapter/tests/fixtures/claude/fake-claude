@@ -2,17 +2,28 @@
 # A stand-in for `claude -p` in stream-json mode, for tests that drive the
 # adapter's process end to end without Claude Code. It answers each prompt
 # with "echo: <text>", followed by "[image <data>]" for each image it was
-# given. `--log FILE` appends its arguments to FILE, and
-# `--exit-after-turn` makes it end after each turn, as an interrupted Claude
-# Code does. `--record DIR` appends each turn to `DIR/<session>.jsonl`, the
-# session being the one `--session-id` names or else the one `--resume`
-# does, as Claude Code writes its transcript. `claude auth status` reports a
-# login; `auth login` and `auth logout` print what they were asked and
-# succeed.
+# given, after an `init` naming its model and permission mode. `--log FILE`
+# appends its arguments to FILE, and `--exit-after-turn` makes it end after
+# each turn, as an interrupted Claude Code does. `--record DIR` appends each
+# turn to `DIR/<session>.jsonl`, the session being the one `--session-id`
+# names or else the one `--resume` does, as Claude Code writes its
+# transcript. `claude auth status` reports a login; `auth login` and `auth
+# logout` print what they were asked and succeed.
+#
+# Control requests: `initialize` lists models as Claude Code 2.1 does —
+# default, opus, an excluded fable, sonnet, haiku, then a full id;
+# `get_settings` gives the model and effort it runs at (medium unless
+# `--effort` says); `set_model` takes any model but `gone`;
+# `set_permission_mode` any mode but `auto`, as Claude Code refuses what the
+# account cannot use; `apply_flag_settings` any `effortLevel` the running
+# model takes, and a model change that leaves the effort above what the new
+# model takes moves it to the highest it does.
 use strict;
 use warnings;
+use JSON::PP;
 
 $| = 1;
+my $json = JSON::PP->new->canonical;
 # `claude auth …`: signed in; logout and login succeed.
 if (@ARGV && $ARGV[0] eq 'auth') {
     if ($ARGV[1] eq 'status') { print qq({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n); exit 0 }
@@ -20,12 +31,16 @@ if (@ARGV && $ARGV[0] eq 'auth') {
     exit 0;
 }
 my ($log, $exit_after_turn, $record, $session_id, $resumed);
+my ($model, $mode, $effort) = ('default', 'default', 'medium');
 for (my $i = 0; $i < @ARGV; $i++) {
     if ($ARGV[$i] eq '--log') { $log = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--exit-after-turn') { $exit_after_turn = 1 }
     elsif ($ARGV[$i] eq '--record') { $record = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--session-id') { $session_id = $ARGV[++$i] }
     elsif ($ARGV[$i] eq '--resume') { $resumed = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--model') { $model = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--permission-mode') { $mode = $ARGV[++$i] }
+    elsif ($ARGV[$i] eq '--effort') { $effort = $ARGV[++$i] }
 }
 my $session = $session_id // $resumed // '';
 if ($log) {
@@ -33,12 +48,74 @@ if ($log) {
     print {$out} join(' ', @ARGV), "\n";
     close $out;
 }
+my %resolved = (default => 'claude-opus-5-5', opus => 'claude-opus-5-5', sonnet => 'claude-sonnet-5',
+    haiku => 'claude-haiku-5');
+my @efforts = qw(low medium high xhigh max);
+sub running { $resolved{$model} // $model }
+sub levels { running() eq 'claude-sonnet-5' ? qw(low medium high) : @efforts }
+sub answer {
+    my ($id, $response) = @_;
+    print $json->encode({ type => 'control_response',
+        response => { subtype => 'success', request_id => $id, response => $response } }), "\n";
+}
+sub refuse {
+    my ($id, $error) = @_;
+    print $json->encode({ type => 'control_response',
+        response => { subtype => 'error', request_id => $id, error => $error } }), "\n";
+}
+sub control {
+    my ($message) = @_;
+    my ($id, $request) = ($message->{request_id}, $message->{request});
+    my $subtype = $request->{subtype};
+    if ($subtype eq 'initialize') {
+        my $yes = JSON::PP::true;
+        answer($id, { commands => [], models => [
+            { value => 'default', resolvedModel => 'claude-opus-5-5', displayName => 'Default (recommended)',
+              description => 'Opus 5.5 for most work', supportsEffort => $yes, supportedEffortLevels => \@efforts },
+            { value => 'opus', resolvedModel => 'claude-opus-5-5', displayName => 'Opus 5.5',
+              description => 'For complex work', supportsEffort => $yes, supportedEffortLevels => \@efforts },
+            { value => 'fable', resolvedModel => 'claude-fable-5', displayName => 'Fable',
+              description => 'Excluded by your organization', disabled => $yes },
+            { value => 'sonnet', resolvedModel => 'claude-sonnet-5', displayName => 'Sonnet 5',
+              description => 'For everyday work', supportsEffort => $yes, supportedEffortLevels => [qw(low medium high)] },
+            { value => 'haiku', resolvedModel => 'claude-haiku-5', displayName => 'Haiku 5',
+              description => 'For quick answers', supportsEffort => JSON::PP::false },
+            { value => 'claude-opus-5-5', displayName => 'Opus 5.5', description => 'claude-opus-5-5',
+              supportsEffort => $yes, supportedEffortLevels => \@efforts },
+        ] });
+    } elsif ($subtype eq 'get_settings') {
+        answer($id, { effective => {}, sources => [], applied => { model => running(), effort => $effort } });
+    } elsif ($subtype eq 'apply_flag_settings') {
+        my $level = $request->{settings}{effortLevel};
+        if (!grep { $_ eq $level } levels()) { refuse($id, "$level is above the maximum effort level") }
+        else { $effort = $level; answer($id, {}) }
+    } elsif ($subtype eq 'set_model') {
+        if ($request->{model} eq 'gone') { refuse($id, 'Model gone is not available') }
+        else {
+            $model = $request->{model};
+            my @levels = levels();
+            $effort = $levels[-1] if !grep { $_ eq $effort } @levels;
+            answer($id, { model => running() });
+        }
+    } elsif ($subtype eq 'set_permission_mode') {
+        if ($request->{mode} eq 'auto') { refuse($id, 'Auto mode is unavailable for your plan') }
+        else { $mode = $request->{mode}; answer($id, { mode => $mode }) }
+    } else {
+        refuse($id, "unknown control request $subtype");
+    }
+}
 while (my $line = <STDIN>) {
+    if ($line =~ /"type":"control_request"/) {
+        control($json->decode($line));
+        next;
+    }
     my ($uuid) = $line =~ /"uuid":"([^"]*)"/;
     my ($text) = $line =~ /"text":"([^"]*)"/;
     $uuid //= '';
     $text //= '';
     while ($line =~ /"data":"([^"]*)"/g) { $text .= " [image $1]" }
+    print $json->encode({ type => 'system', subtype => 'init', session_id => $session,
+        model => running(), permissionMode => $mode, slash_commands => [] }), "\n";
     print qq({"type":"command_lifecycle","command_uuid":"$uuid","state":"started"}\n);
     print qq({"type":"assistant","message":{"id":"m-$uuid","content":[{"type":"text","text":"echo: $text"}]},"parent_tool_use_id":null}\n);
     if ($record) {
