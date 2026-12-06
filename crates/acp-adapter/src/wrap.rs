@@ -84,11 +84,22 @@ pub async fn adapter_with(
     launch: impl Launch,
     login_methods: Vec<AuthMethodTerminal>,
 ) -> Result<Adapter<WrapBackend>, crate::acp::Error> {
-    let launch: Arc<dyn Launch> = Arc::new(launch);
-    let described =
-        process::call(launch.as_ref(), &std::env::temp_dir(), None, json!(null)).await?;
-    let info = translate::describe(&described, login_methods)?;
-    Ok(Adapter::new(WrapBackend { launch, info }))
+    Ok(Adapter::new(WrapBackend::new(launch, login_methods).await?))
+}
+
+impl WrapBackend {
+    /// The backend for the agent `launch` reaches, started once to learn
+    /// what it advertises. A backend of an agent's own builds on it.
+    pub async fn new(
+        launch: impl Launch,
+        login_methods: Vec<AuthMethodTerminal>,
+    ) -> Result<Self, crate::acp::Error> {
+        let launch: Arc<dyn Launch> = Arc::new(launch);
+        let described =
+            process::call(launch.as_ref(), &std::env::temp_dir(), None, json!(null)).await?;
+        let info = translate::describe(&described, login_methods)?;
+        Ok(Self { launch, info })
+    }
 }
 
 impl Backend for WrapBackend {
