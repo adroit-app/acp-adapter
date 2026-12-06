@@ -85,6 +85,7 @@ Scoped Commits:
 | `pi` | `crates/acp-adapter/src/pi/`, Pi |
 | `wrap` | `crates/acp-adapter/src/wrap/`, agents that already speak ACP |
 | `opencode` | `crates/acp-adapter/src/opencode.rs`, OpenCode |
+| `qwen` | `crates/acp-adapter/src/qwen.rs`, Qwen Code |
 | `lib` | the rest of `crates/acp-adapter/` |
 | `cli` | `crates/acp-adapter-cli/` |
 | `docs` | `docs/concept.md`, `README.md`, `AGENTS.md`, `LICENSE` |

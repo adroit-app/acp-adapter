@@ -1,0 +1,31 @@
+#!/usr/bin/env perl
+# Stands in for `qwen`, not signed in, in tests that run it as a program.
+#
+# - `--acp`: speaks ACP v1 as Qwen Code 0.28.7 does signed out. Its
+#   `initialize` answer and its refusal of `session/new` are the ones it
+#   gave; it lists no sessions.
+# - otherwise: prints its arguments and `OPENAI_API_KEY`'s presence, as a
+#   sign-in run in a terminal would start, and exits 0.
+use strict;
+use warnings;
+
+$| = 1;
+if (!grep { $_ eq '--acp' } @ARGV) {
+    print join(' ', @ARGV), "\n";
+    exit 0;
+}
+my $methods = q([{"id":"openai","name":"Use OpenAI API key","description":"Requires setting the `OPENAI_API_KEY` environment variable","_meta":{"type":"terminal","args":["--auth-type=openai"]}}]);
+while (my $line = <STDIN>) {
+    my ($id) = $line =~ /"id"\s*:\s*(\d+|"[^"]*")/;
+    next unless defined $id;
+    if ($line =~ /"method"\s*:\s*"initialize"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"result":{"protocolVersion":1,"agentInfo":{"name":"qwen-code","title":"Qwen Code","version":"0.28.7"},"authMethods":$methods,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"list":{},"resume":{}},"mcpCapabilities":{"sse":true,"http":true},"_meta":{"imageCapability":{"autoHandlesWrongModel":true,"maxBytes":10380902,"maxImagesPerTurn":4}}}}}\n);
+    } elsif ($line =~ /"method"\s*:\s*"session\/new"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"error":{"code":-32000,"message":"Authentication required: Use /auth to sign in or configure a model first.","data":{"authMethods":$methods}}}\n);
+    } elsif ($line =~ /"method"\s*:\s*"session\/list"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"result":{"sessions":[]}}\n);
+    } elsif ($line =~ /"method"\s*:\s*"/) {
+        my ($method) = $line =~ /"method"\s*:\s*"([^"]*)"/;
+        print qq({"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"\\"Method not found\\": $method","data":{"method":"$method"}}}\n);
+    }
+}

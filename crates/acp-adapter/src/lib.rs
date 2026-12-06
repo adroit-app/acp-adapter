@@ -12,6 +12,7 @@
 //! - [`gemini`] puts Gemini CLI behind it.
 //! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
 //!   its ACP through.
+//! - [`qwen`] puts Qwen Code behind it, through [`wrap`].
 //!
 //! ```no_run
 //! use acp_adapter::acp::{Agent, Client, ConnectTo};
@@ -39,6 +40,7 @@ pub mod gemini;
 pub mod goose;
 pub mod opencode;
 pub mod pi;
+pub mod qwen;
 pub mod revision;
 pub mod wrap;
 

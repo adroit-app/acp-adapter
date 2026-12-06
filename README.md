@@ -65,6 +65,7 @@ acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
 acp-adapter gemini [--gemini <program>] [-- <gemini args>…]
 acp-adapter goose [-- <goose args>…]
 acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]
+acp-adapter qwen [--qwen <program>] [-- <qwen args>…]
 acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --acp
 acp-adapter pi [--model <model>] [--thinking <level>] [--session-dir <dir>] [-- <pi args>…]
 acp-adapter --wrap -- <agent that already speaks ACP>…

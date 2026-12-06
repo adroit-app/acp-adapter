@@ -150,6 +150,20 @@ enum Agent {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
+    /// Qwen Code, run in its ACP mode (`qwen --acp`).
+    Qwen {
+        /// The `qwen` program.
+        #[arg(long, default_value = "qwen")]
+        qwen: PathBuf,
+        /// Sign Qwen Code in with its terminal method of this id, in this
+        /// terminal, and exit, instead of serving ACP. ACP clients run this
+        /// for the login methods the adapter offers.
+        #[arg(long, value_name = "METHOD")]
+        login: Option<String>,
+        /// More arguments for Qwen Code, after `--acp`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Serves Claude Code's permission prompt tool, relaying to the adapter
     /// at the address given. Claude Code starts this itself.
     #[command(name = PERMISSION_TOOL, hide = true)]
@@ -188,6 +202,16 @@ async fn main() -> ExitCode {
     }) = &cli.agent
     {
         return login(goose::auth::login_command(program)).await;
+    }
+    if let Some(Agent::Qwen {
+        login: Some(method),
+        qwen: program,
+        args,
+    }) = &cli.agent
+    {
+        let mut config = acp_adapter::qwen::config(args.iter().cloned());
+        config.program = program.clone();
+        return agent_login(&config, method).await;
     }
     if let Some(Agent::Acp {
         login: Some(method),
@@ -324,8 +348,14 @@ async fn main() -> ExitCode {
                 .await
                 .map_or_else(ended, Ok)
         }
+        (false, Some(Agent::Qwen { qwen, args, .. })) => {
+            let mut config = acp_adapter::qwen::config(args);
+            config.program = qwen;
+            config.login_prefix = Some(Vec::new());
+            serve_wrapped(config).await
+        }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter gemini`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter gemini`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter qwen`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -415,7 +445,10 @@ async fn run_login(
 /// with `--wrap` offers its own login methods, so its arguments stay as they are.
 /// An agent that speaks ACP behind the adapter signs in with `--login=<id>`.
 fn login_first(mut args: Vec<OsString>) -> Vec<OsString> {
-    if args.get(1).is_some_and(|agent| agent == "acp") {
+    if args
+        .get(1)
+        .is_some_and(|agent| agent == "acp" || agent == "qwen")
+    {
         if let Some(dash) = args.iter().position(|arg| arg == "--")
             && args
                 .last()
@@ -502,8 +535,46 @@ mod tests {
     }
 
     #[test]
+    fn qwen_takes_its_program_and_its_own_arguments_after_a_double_dash() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "qwen",
+            "--qwen",
+            "/opt/qwen",
+            "--",
+            "--model",
+            "qwen3-coder-plus",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Qwen { qwen, login: None, args })
+                if qwen.as_os_str() == "/opt/qwen" && args == ["--model", "qwen3-coder-plus"]
+        ));
+        let cli = Cli::try_parse_from(["acp-adapter", "qwen"]).unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Qwen { qwen, args, .. }) if qwen.as_os_str() == "qwen" && args.is_empty()
+        ));
+    }
+
+    #[test]
     fn an_agent_s_own_sign_in_appended_after_its_arguments_still_signs_in() {
         let args = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let cli = Cli::try_parse_from(login_first(args(&[
+            "acp-adapter",
+            "qwen",
+            "--",
+            "--model",
+            "m",
+            "--login=openai",
+        ])))
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Qwen { login: Some(login), args, .. })
+                if login == "openai" && args == ["--model", "m"]
+        ));
         let cli = Cli::try_parse_from(login_first(args(&[
             "acp-adapter",
             "acp",

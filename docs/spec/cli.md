@@ -51,6 +51,11 @@ as it starts any ACP agent.
   its RPC mode. `--model` and `--thinking` are the model and thinking level
   Pi starts with, as Pi takes them; `--session-dir` is where Pi keeps its
   sessions. Arguments after `--` go to Pi.
+- `acp-adapter qwen [--qwen <program>] [-- <qwen args>…]` serves Qwen Code
+  in its ACP mode, as [qwen.md](qwen.md) describes. Arguments after `--`
+  go to Qwen Code, after `--acp`.
+- `acp-adapter qwen --login=<method>` runs Qwen Code's own terminal
+  sign-in `<method>`, as `acp-adapter acp --login` does.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 
