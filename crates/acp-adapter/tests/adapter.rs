@@ -38,6 +38,11 @@ struct Scripted {
     stalled: Arc<std::sync::atomic::AtomicUsize>,
     /// The folder whose `open` call itself blocks until told.
     block: Option<(&'static str, Arc<Mutex<std::sync::mpsc::Receiver<()>>>)>,
+    /// The folder whose `open` call itself waits until its opening is given
+    /// up.
+    hang: Option<&'static str>,
+    /// How many `open` calls are waiting so, so a test sees them return.
+    hung: Arc<std::sync::atomic::AtomicUsize>,
     /// The folder whose opening finishes only when told.
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
 }
@@ -114,6 +119,14 @@ impl Backend for Scripted {
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(15));
+        }
+        if self
+            .hang
+            .is_some_and(|hang| open.cwd == std::path::Path::new(hang))
+        {
+            let _waiting = Stalled::new(self.hung.clone());
+            open.given_up.wait_timeout(Duration::from_secs(15));
+            return Box::pin(std::future::pending());
         }
         if self
             .stall
@@ -238,6 +251,8 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             stall: None,
             stalled: Arc::default(),
             block: None,
+            hang: None,
+            hung: Arc::default(),
             gate: None,
         },
         finish,
@@ -656,4 +671,38 @@ async fn a_session_still_opening_ends_with_its_connection() {
     })
     .await
     .expect("an opening outlived its connection");
+}
+
+#[test]
+fn an_open_call_still_waiting_lets_the_runtime_end_with_its_connection() {
+    let (mut backend, _) = scripted(false);
+    backend.hang = Some("/hang");
+    let hung = backend.hung.clone();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async move {
+        let client = Client
+            .v1()
+            .connect_with(Adapter::new(backend), async move |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let _opening = cx.send_request(NewSessionRequest::new("/hang"));
+                while hung.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+    });
+    let (ended, ending) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        let _ = ended.send(());
+    });
+    ending
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the runtime waited on an open call after its connection ended");
 }

@@ -275,6 +275,7 @@ mod tests {
             cwd: "/work".into(),
             mcp_servers: Vec::new(),
             load: false,
+            given_up: crate::adapter::GivenUp::default(),
         }
     }
 

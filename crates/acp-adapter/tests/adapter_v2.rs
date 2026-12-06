@@ -12,7 +12,7 @@ use acp_adapter::acp::v1::schema::{
 use acp_adapter::acp::v2::schema as v2;
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, GivenUp, Open, Opened,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -32,6 +32,13 @@ struct Scripted {
     stalled: Arc<std::sync::atomic::AtomicUsize>,
     /// The folder whose `open` call itself blocks until told.
     block: Option<(&'static str, Arc<Mutex<std::sync::mpsc::Receiver<()>>>)>,
+    /// The folder whose `open` call itself waits until its opening is given
+    /// up.
+    hang: Option<&'static str>,
+    /// How many `open` calls are waiting so, so a test sees them return.
+    hung: Arc<std::sync::atomic::AtomicUsize>,
+    /// The signal the last `open` call was given.
+    given_up: Arc<Mutex<Option<GivenUp>>>,
     /// The folder whose opening finishes only when told.
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
 }
@@ -103,6 +110,7 @@ impl Backend for Scripted {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
+        *self.given_up.lock().unwrap() = Some(open.given_up.clone());
         if let Some((cwd, release)) = &self.block
             && open.cwd == std::path::Path::new(cwd)
         {
@@ -110,6 +118,14 @@ impl Backend for Scripted {
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(15));
+        }
+        if self
+            .hang
+            .is_some_and(|hang| open.cwd == std::path::Path::new(hang))
+        {
+            let _waiting = Stalled::new(self.hung.clone());
+            open.given_up.wait_timeout(Duration::from_secs(15));
+            return Box::pin(std::future::pending());
         }
         if self
             .stall
@@ -204,6 +220,9 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             stall: None,
             stalled: Arc::default(),
             block: None,
+            hang: None,
+            hung: Arc::default(),
+            given_up: Arc::default(),
             gate: None,
         },
         finish,
@@ -757,6 +776,86 @@ async fn a_session_still_opening_ends_with_its_connection_on_v2() {
     })
     .await;
     all_dropped(&stalled).await;
+}
+
+/// Waits until `count` is above zero.
+async fn some_alive(count: &std::sync::atomic::AtomicUsize) {
+    while count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_closed_while_its_open_call_waits_stops_the_call() {
+    let (mut backend, _) = scripted();
+    backend.hang = Some("/hang");
+    let hung = backend.hung.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request: v2::ResumeSessionRequest =
+            serde_json::from_value(serde_json::json!({ "sessionId": "late", "cwd": "/hang" }))
+                .unwrap();
+        let resuming = cx.send_request(request);
+        some_alive(&hung).await;
+        cx.send_request(v2::CloseSessionRequest::new(v2::SessionId::new("late")))
+            .block_task()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hung.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an open call outlived the close of its session");
+        resuming
+            .block_task()
+            .await
+            .expect_err("a session closed while opening is not resumed");
+        Ok(())
+    })
+    .await;
+}
+
+#[test]
+fn an_open_call_still_waiting_lets_the_runtime_end_with_its_connection_on_v2() {
+    let (mut backend, _) = scripted();
+    backend.hang = Some("/hang");
+    let hung = backend.hung.clone();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let _opening = cx.send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/hang")));
+        some_alive(&hung).await;
+        Ok(())
+    }));
+    let (ended, ending) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        let _ = ended.send(());
+    });
+    ending
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the runtime waited on an open call after its connection ended");
+}
+
+#[tokio::test]
+async fn an_opening_that_finished_is_not_given_up_when_its_session_closes() {
+    let (backend, _) = scripted();
+    let given_up = backend.given_up.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let given_up = given_up.lock().unwrap().clone().expect("no session opened");
+    assert!(!given_up.is_given_up());
 }
 
 #[tokio::test]

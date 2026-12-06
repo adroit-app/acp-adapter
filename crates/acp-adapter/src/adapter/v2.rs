@@ -25,7 +25,8 @@ use crate::adapter::ext::{
     QueueRemoveRequest, QueueRemoveResponse,
 };
 use crate::adapter::server::{
-    Aborting, AgentLink, Backend, Done, Open, choice_elicitation, revision_meta, spawn_open,
+    Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, revision_meta,
+    spawn_open,
 };
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
@@ -80,7 +81,7 @@ struct Opening {
     cwd: PathBuf,
     then: Then,
     /// The task opening it, which ends with the connection or a close.
-    _task: Aborting,
+    task: Aborting,
 }
 
 /// The request an opening session answers once open.
@@ -468,6 +469,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: false,
+            given_up: GivenUp::default(),
         };
         self.open(open, Then::New(responder))
     }
@@ -502,6 +504,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd.into_inner(),
             mcp_servers: mcp_servers(&request.mcp_servers),
             load: true,
+            given_up: GivenUp::default(),
         };
         self.open(open, Then::Resume { responder, replay })
     }
@@ -590,7 +593,7 @@ impl<B: Backend> State<B> {
             generation: self.generation,
             cwd,
             then,
-            _task: task,
+            task,
         };
         self.opening.insert(proposed, opening);
         Ok(())
@@ -615,7 +618,10 @@ impl<B: Backend> State<B> {
             // with it.
             return Ok(());
         }
-        let Opening { cwd, then, .. } = self.opening.remove(&proposed).expect("just found");
+        let Opening {
+            cwd, then, task, ..
+        } = self.opening.remove(&proposed).expect("just found");
+        task.finished();
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => return then.fail(error),

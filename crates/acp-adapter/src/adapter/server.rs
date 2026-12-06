@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -62,6 +63,41 @@ pub struct Open {
     /// Whether the session continues one the agent has a history of
     /// (`session/load`), rather than starting new.
     pub load: bool,
+    /// Set when the opening is given up, as the session was closed or the
+    /// connection ended.
+    pub given_up: GivenUp,
+}
+
+/// Tells [`Backend::open`] that the session it opens is no longer wanted:
+/// the session was closed while it opened, or the connection ended. An
+/// opening that finished is never given up.
+#[derive(Clone, Debug, Default)]
+pub struct GivenUp(Arc<(Mutex<bool>, Condvar)>);
+
+impl GivenUp {
+    /// Whether the opening was given up.
+    pub fn is_given_up(&self) -> bool {
+        *self.flag()
+    }
+
+    /// Blocks until the opening is given up or `timeout` passes, and tells
+    /// whether it was given up.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (_, given_up) = &*self.0;
+        let (flag, _) = given_up
+            .wait_timeout_while(self.flag(), timeout, |given_up| !*given_up)
+            .unwrap_or_else(PoisonError::into_inner);
+        *flag
+    }
+
+    pub(crate) fn give_up(&self) {
+        *self.flag() = true;
+        self.0.1.notify_all();
+    }
+
+    fn flag(&self) -> MutexGuard<'_, bool> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The two ends of the link to an agent for one session. Dropping
@@ -99,7 +135,10 @@ pub trait Backend: Send + Sync + 'static {
     /// Opens the agent for a session.
     ///
     /// The adapter calls this on the blocking pool, so the call may do
-    /// blocking work before it returns the future. The future runs on the
+    /// blocking work before it returns the future. Work that may wait long
+    /// returns once [`Open::given_up`] is set: the session was closed or the
+    /// connection ended, and a call still running holds up the runtime's
+    /// shutdown, as Tokio waits for the blocking pool. The future runs on the
     /// async runtime with the connection's other tasks and must not block:
     /// it does blocking IO with `tokio::task::spawn_blocking` or async IO.
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, agent_client_protocol::Error>>;
@@ -410,7 +449,7 @@ struct Opening {
     generation: u64,
     then: Then,
     /// The task opening it, which ends with the connection.
-    _task: Aborting,
+    task: Aborting,
 }
 
 /// The request an opening session answers once open.
@@ -594,6 +633,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: false,
+            given_up: GivenUp::default(),
         };
         self.open(open, Then::New(responder))
     }
@@ -608,6 +648,7 @@ impl<B: Backend> State<B> {
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
             load: true,
+            given_up: GivenUp::default(),
         };
         self.open(open, Then::Load(responder))
     }
@@ -628,7 +669,7 @@ impl<B: Backend> State<B> {
         let opening = Opening {
             generation: self.generation,
             then,
-            _task: task,
+            task,
         };
         self.opening.insert(proposed, opening);
         Ok(())
@@ -652,7 +693,8 @@ impl<B: Backend> State<B> {
             // Its request was given up; the agent it opened ends with it.
             return Ok(());
         }
-        let then = self.opening.remove(&proposed).expect("just found").then;
+        let Opening { then, task, .. } = self.opening.remove(&proposed).expect("just found");
+        task.finished();
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => return then.fail(error),
@@ -856,13 +898,29 @@ pub(crate) struct Done {
     pub(crate) opened: Result<Opened, agent_client_protocol::Error>,
 }
 
-/// A task that is aborted when dropped, so that an opening ends with the
-/// connection that asked for it.
-pub(crate) struct Aborting(tokio::task::AbortHandle);
+/// An opening's task, which is aborted when dropped, so that an opening ends
+/// with the close or the connection that gave it up. Aborting stops only the
+/// task: the backend's call, on the blocking pool, runs on until it returns,
+/// so dropping also gives the opening up, which tells the call to return.
+pub(crate) struct Aborting {
+    task: tokio::task::AbortHandle,
+    /// `None` once the opening finished, which is then not given up.
+    given_up: Option<GivenUp>,
+}
+
+impl Aborting {
+    /// Drops the task of an opening that finished, without giving it up.
+    pub(crate) fn finished(mut self) {
+        self.given_up = None;
+    }
+}
 
 impl Drop for Aborting {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(given_up) = &self.given_up {
+            given_up.give_up();
+        }
+        self.task.abort();
     }
 }
 
@@ -879,6 +937,7 @@ pub(crate) fn spawn_open<B: Backend>(
 ) -> Aborting {
     let backend = backend.clone();
     let proposed = open.session_id.clone();
+    let given_up = open.given_up.clone();
     let task = tokio::spawn(async move {
         let opened = match tokio::task::spawn_blocking(move || backend.open(open)).await {
             Ok(opening) => opening.await,
@@ -892,7 +951,10 @@ pub(crate) fn spawn_open<B: Backend>(
             opened,
         });
     });
-    Aborting(task.abort_handle())
+    Aborting {
+        task: task.abort_handle(),
+        given_up: Some(given_up),
+    }
 }
 
 fn already_open(id: &SessionId) -> agent_client_protocol::Error {
