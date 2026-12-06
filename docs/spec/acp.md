@@ -46,7 +46,8 @@ What is read from `initialize` decides; the agent's name never does.
 ## What the client sees
 
 - The agent's updates as it sends them: its text and thoughts, tool calls
-  with their kinds and titles, plans, available commands, usage.
+  with their kinds and titles, plans, available commands, usage. What the
+  agent says while a new session opens is told once the session is open.
 - Every message chunk under a message id: the agent's own, or, where it
   gives none, one acp-adapter assigns, shared by the chunks of one message.
 - The prompt as acp-adapter tells it, not as the agent repeats it during the

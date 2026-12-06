@@ -404,10 +404,18 @@ impl Translation {
                 self.session = Some(id.clone());
                 self.phase = Phase::Open;
                 self.message = None;
-                step.opened = Some(Ok(Opened {
-                    id,
-                    history: std::mem::take(&mut self.history),
-                }));
+                let mut history = std::mem::take(&mut self.history);
+                if sent == Sent::New {
+                    // A new session has no history: what the agent said
+                    // while it opened, such as its commands, is told once
+                    // the session is open.
+                    step.events.extend(
+                        history
+                            .drain(..)
+                            .map(|(session, update)| AgentEvent::Update { session, update }),
+                    );
+                }
+                step.opened = Some(Ok(Opened { id, history }));
             }
             Sent::Prompt => {
                 self.message = None;

@@ -92,6 +92,26 @@ fn a_new_session_is_known_by_the_id_the_agent_gives_it() {
 }
 
 #[test]
+fn what_the_agent_says_while_a_new_session_opens_reaches_the_client_once_it_is_open() {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let commands = json!({ "sessionUpdate": "available_commands_update",
+        "availableCommands": [{ "name": "init", "description": "create AGENTS.md" }] });
+    let early = translation.message(&update(commands.clone()));
+    assert!(early.events.is_empty(), "nothing is told before it is open");
+    let step =
+        translation.message(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }));
+    let opened = step.opened.expect("opened").expect("open");
+    assert!(opened.history.is_empty(), "a new session has no history");
+    let [AgentEvent::Update { session, update }] = &step.events[..] else {
+        panic!("one update: {:?}", step.events);
+    };
+    assert_eq!(session, &SessionId::new("s1"));
+    assert_eq!(serde_json::to_value(update).unwrap(), commands);
+}
+
+#[test]
 fn an_agent_that_answers_another_protocol_version_is_refused() {
     let mut translation = Translation::new(Start::default());
     translation.begin();
