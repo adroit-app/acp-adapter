@@ -81,12 +81,15 @@ enum Sent {
     Prompt,
     /// A config option the client asked to change.
     Configure(ChangeId),
+    Close,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Opening,
     Open,
+    /// Closed on the agent, waiting on its answer.
+    Closing,
     Ended,
 }
 
@@ -104,6 +107,8 @@ pub struct Translation {
     start: Start,
     phase: Phase,
     session: Option<SessionId>,
+    /// The agent closes sessions (`session/close`).
+    closes: bool,
     next_id: u64,
     sent: HashMap<u64, Sent>,
     /// The agent's requests waiting on the user, by the ask they went as.
@@ -129,6 +134,7 @@ impl Translation {
             start,
             phase: Phase::Opening,
             session: None,
+            closes: false,
             next_id: 0,
             sent: HashMap::new(),
             asks: HashMap::new(),
@@ -249,11 +255,36 @@ impl Translation {
         }
     }
 
+    /// The session ends: an agent that closes sessions is asked to close it,
+    /// and [`Translation::closing`] holds until it answers.
+    pub fn close(&mut self) -> Step {
+        let mut step = Step::default();
+        let Some(session) = self.session.clone().filter(|_| self.phase == Phase::Open) else {
+            return step;
+        };
+        if self.closes {
+            self.phase = Phase::Closing;
+            step.send.push(self.request(
+                Sent::Close,
+                "session/close",
+                json!({ "sessionId": session.0 }),
+            ));
+        } else {
+            self.phase = Phase::Ended;
+        }
+        step
+    }
+
+    /// Whether the session waits on the agent to answer its close.
+    pub fn closing(&self) -> bool {
+        self.phase == Phase::Closing
+    }
+
     /// Why a command cannot reach the agent outside an open session.
     fn unreachable(&self) -> &'static str {
         match self.phase {
             Phase::Ended => "the agent has ended",
-            Phase::Opening | Phase::Open => "the session is not open",
+            Phase::Opening | Phase::Open | Phase::Closing => "the session is not open",
         }
     }
 
@@ -282,7 +313,7 @@ impl Translation {
                     .data("the agent ended before the session opened")));
             }
             Phase::Open => step.events.push(AgentEvent::Exited),
-            Phase::Ended => {}
+            Phase::Closing | Phase::Ended => {}
         }
         self.phase = Phase::Ended;
         step
@@ -421,6 +452,8 @@ impl Translation {
                         step,
                     );
                 }
+                self.closes =
+                    result["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
                 let params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
                 let request = match self.start.load.clone() {
                     Some(id) if result["agentCapabilities"]["loadSession"] == true => {
@@ -475,6 +508,7 @@ impl Translation {
                     config_options,
                 }));
             }
+            Sent::Close => self.phase = Phase::Ended,
             Sent::Configure(change) => step.events.push(match error {
                 Some(error) => AgentEvent::ConfigRefused {
                     change,

@@ -20,13 +20,20 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Starts [`scripted`] in-process for each launch.
-struct InProcess;
+/// Starts [`scripted`] in-process for each launch, and keeps the methods
+/// every launch was sent.
+#[derive(Default)]
+struct InProcess {
+    heard: Heard,
+}
+
+/// The methods the agent was sent, in order.
+type Heard = Arc<Mutex<Vec<String>>>;
 
 impl Launch for InProcess {
     fn launch(&self, _cwd: &Path) -> std::io::Result<Pipe> {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        tokio::spawn(scripted(theirs));
+        tokio::spawn(scripted(theirs, self.heard.clone()));
         let (reader, writer) = tokio::io::split(ours);
         Ok(Pipe {
             reader: Box::new(reader),
@@ -46,7 +53,7 @@ impl Launch for InProcess {
 ///
 /// Loading `fake-1` replays a prompt, an answer and the title `Earlier`.
 /// Its one config option is its model, `small` or `large`.
-async fn scripted(pipe: DuplexStream) {
+async fn scripted(pipe: DuplexStream, heard: Heard) {
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut lines = BufReader::new(reader).lines();
     let mut turn: Option<Value> = None;
@@ -58,6 +65,9 @@ async fn scripted(pipe: DuplexStream) {
     let end = |id: &Value, stop: &str| json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": stop } });
     while let Ok(Some(line)) = lines.next_line().await {
         let message: Value = serde_json::from_str(&line).unwrap();
+        if let Some(method) = message["method"].as_str() {
+            heard.lock().unwrap().push(method.to_string());
+        }
         let id = message["id"].clone();
         let params = &message["params"];
         match message["method"].as_str() {
@@ -67,7 +77,7 @@ async fn scripted(pipe: DuplexStream) {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": { "image": true },
-                    "sessionCapabilities": { "list": {} },
+                    "sessionCapabilities": { "list": {}, "close": {} },
                 },
             } })),
             Some("session/new") => out.push(json!({ "jsonrpc": "2.0", "id": id, "result": {
@@ -178,9 +188,17 @@ async fn flush(writer: &mut tokio::io::WriteHalf<DuplexStream>, out: &mut Vec<Va
 }
 
 async fn adapter() -> impl ConnectTo<Client> {
-    acp_adapter::wrap::adapter_with(InProcess, Vec::new())
+    hearing().await.0
+}
+
+/// The adapter, and what its agent was sent.
+async fn hearing() -> (impl ConnectTo<Client>, Heard) {
+    let launch = InProcess::default();
+    let heard = launch.heard.clone();
+    let agent = acp_adapter::wrap::adapter_with(launch, Vec::new())
         .await
-        .expect("the agent described itself")
+        .expect("the agent described itself");
+    (agent, heard)
 }
 
 fn initialize(capabilities: Value) -> InitializeRequest {
@@ -592,4 +610,41 @@ async fn the_agent_s_config_options_reach_the_client_and_its_choice_the_agent() 
         Ok(())
     }))
     .await;
+}
+
+#[cfg(feature = "v2")]
+#[tokio::test]
+async fn a_session_the_client_closes_is_closed_on_the_agent() {
+    use acp_adapter::acp::v2::schema as v2;
+    let (agent, heard) = hearing().await;
+    run(Client.v2().connect_with(agent, async |cx| {
+        cx.send_request(v2::InitializeRequest::new(
+            ProtocolVersion::V2,
+            v2::Implementation::new("test", "0"),
+        ))
+        .block_task()
+        .await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/work")))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    }))
+    .await;
+    let closed = async {
+        while !heard
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "session/close")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(TIMEOUT, closed)
+        .await
+        .expect("the agent was not asked to close the session");
 }

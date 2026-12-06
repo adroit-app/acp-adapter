@@ -20,6 +20,10 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a one-off request may take, the agent's start included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long an agent that closes sessions may take to close one before its
+/// process is ended anyway.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How the agent is reached: a fresh connection to it each time.
 pub trait Launch: Send + Sync + 'static {
     /// Starts the agent in `cwd`.
@@ -204,7 +208,12 @@ async fn drive(
         step = tokio::select! {
             command = commands.recv() => match command {
                 Some(command) => translation.command(command),
-                None => break,
+                None => {
+                    if alive {
+                        close(&mut agent, &mut translation).await;
+                    }
+                    break;
+                }
             },
             Some((id, answer)) = replied.recv() => translation.replied(id, answer),
             message = async {
@@ -219,6 +228,21 @@ async fn drive(
         };
     }
     agent.stop().await;
+}
+
+/// Closes the session on the agent, for an agent that closes sessions, and
+/// waits a while for it to answer. What it says meanwhile is for no one.
+async fn close(agent: &mut Agent, translation: &mut Translation) {
+    agent.write(&translation.close().send).await;
+    let closing = async {
+        while translation.closing() {
+            let Some(message) = agent.read().await else {
+                return;
+            };
+            agent.write(&translation.message(&message).send).await;
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, closing).await;
 }
 
 /// Starts the agent outside any session, initializes it, sends it `method`

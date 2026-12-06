@@ -25,6 +25,9 @@ acp-adapter speaks ACP v1 to the agent and tells it the client's name as
 A session's id is the id the agent gives it, so the agent's own tools find
 the same conversation.
 
+When a session ends, an agent that closes sessions is asked to close it
+(`session/close`) and given a few seconds to answer before its process ends.
+
 When the agent's process ends while its session is open, the turn in flight
 fails. Every prompt held behind it or sent afterwards fails too, with the
 error "the agent has ended". A config change the agent had not answered yet

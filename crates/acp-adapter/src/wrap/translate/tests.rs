@@ -582,3 +582,43 @@ fn the_agent_is_described_from_what_it_advertises() {
 fn an_agent_that_speaks_another_version_is_not_described() {
     assert!(describe(&json!({ "protocolVersion": 2 }), Vec::new()).is_err());
 }
+
+/// A translation with session `s1` open, made new on an agent that
+/// advertises `capabilities`.
+fn open_on(capabilities: Value) -> Translation {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    translation.message(&initialized(capabilities));
+    translation.message(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }));
+    translation
+}
+
+#[test]
+fn a_session_that_ends_is_closed_on_an_agent_that_closes_sessions() {
+    let mut translation = open_on(json!({ "sessionCapabilities": { "close": {} } }));
+    let step = translation.close();
+    assert_eq!(step.send[0]["method"], "session/close");
+    assert_eq!(step.send[0]["params"], json!({ "sessionId": "s1" }));
+    assert!(translation.closing(), "the close waits on its answer");
+    let id = step.send[0]["id"].clone();
+    translation.message(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+    assert!(!translation.closing());
+}
+
+#[test]
+fn an_agent_that_does_not_close_sessions_is_not_asked_to() {
+    let mut translation = open_on(json!({}));
+    assert!(translation.close().send.is_empty());
+    assert!(!translation.closing());
+}
+
+#[test]
+fn a_session_that_never_opened_is_not_closed() {
+    let mut translation = Translation::new(Start::default());
+    translation.begin();
+    translation.message(&initialized(
+        json!({ "sessionCapabilities": { "close": {} } }),
+    ));
+    assert!(translation.close().send.is_empty());
+    assert!(!translation.closing());
+}
