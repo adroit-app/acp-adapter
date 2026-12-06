@@ -27,6 +27,7 @@ binary named `acp-adapter`.
 ```console
 $ acp-adapter claude --model opus
 $ acp-adapter codex --model gpt-5.5
+$ acp-adapter pi --model anthropic/claude-sonnet-4-5
 ```
 
 An ACP client — Zed, for example — starts one of those commands as its
@@ -52,6 +53,8 @@ prebuilt, with a `.sha256` per archive, for Linux (x86_64, aarch64), macOS
 installed and signed in. `acp-adapter codex` needs
 [Codex](https://github.com/openai/codex) 0.163.0 or newer, installed and
 signed in.
+`acp-adapter pi` needs [Pi](https://pi.dev) installed, with a model
+provider set up.
 
 ## Usage
 
@@ -60,6 +63,7 @@ acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mo
 acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
 acp-adapter goose [-- <goose args>…]
 acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --experimental-acp
+acp-adapter pi [--model <model>] [--thinking <level>] [--session-dir <dir>] [-- <pi args>…]
 acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
 
@@ -93,6 +97,8 @@ use acp_adapter::codex::{self, CodexConfig};
 
 let agent = codex::adapter(CodexConfig::new());
 ```
+
+Pi too, with `acp_adapter::pi::adapter(PiConfig::new())`.
 
 An agent that speaks ACP is started once to read what it advertises, so its
 adapter is awaited:

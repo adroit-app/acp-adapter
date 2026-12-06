@@ -35,6 +35,11 @@ as it starts any ACP agent.
 - `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
   itself behind the adapter, as [acp.md](acp.md) describes, such as
   `acp-adapter acp -- gemini --experimental-acp`.
+- `acp-adapter pi [--model <model>] [--thinking <level>]
+  [--session-dir <dir>] [--pi <program>] [-- <pi args>…]` serves Pi through
+  its RPC mode. `--model` and `--thinking` are the model and thinking level
+  Pi starts with, as Pi takes them; `--session-dir` is where Pi keeps its
+  sessions. Arguments after `--` go to Pi.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 

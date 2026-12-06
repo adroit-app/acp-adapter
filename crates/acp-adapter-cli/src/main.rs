@@ -8,6 +8,7 @@ use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
 use acp_adapter::codex::{self, CodexConfig};
 use acp_adapter::goose::{self, GooseConfig};
+use acp_adapter::pi::{self, PiConfig};
 use clap::{Parser, Subcommand};
 
 /// The hidden subcommand Claude Code starts as its permission prompt tool.
@@ -101,6 +102,25 @@ enum Agent {
         #[arg(long)]
         login: bool,
         /// More arguments for Goose, after `acp`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Pi, driven through its RPC mode.
+    Pi {
+        /// The model Pi uses, as `pi --model` takes it; its settings decide
+        /// without one.
+        #[arg(long)]
+        model: Option<String>,
+        /// The thinking level Pi starts with, as `pi --thinking` takes it.
+        #[arg(long)]
+        thinking: Option<String>,
+        /// Where Pi keeps its sessions; Pi's own default without one.
+        #[arg(long)]
+        session_dir: Option<PathBuf>,
+        /// The `pi` program.
+        #[arg(long, default_value = "pi")]
+        pi: PathBuf,
+        /// More arguments for Pi.
         #[arg(last = true)]
         args: Vec<OsString>,
     },
@@ -227,8 +247,29 @@ async fn main() -> ExitCode {
                 Err(error) => Err(error.to_string()),
             }
         }
+        (
+            false,
+            Some(Agent::Pi {
+                model,
+                thinking,
+                session_dir,
+                pi: program,
+                args,
+            }),
+        ) => {
+            let mut config = PiConfig::new();
+            config.program = program;
+            config.model = model;
+            config.thinking = thinking;
+            config.session_dir = session_dir;
+            config.args = args;
+            pi::adapter(config)
+                .connect_to(Stdio::new())
+                .await
+                .map_or_else(ended, Ok)
+        }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -433,6 +474,29 @@ mod tests {
             cli.agent,
             Some(Agent::Codex { model: Some(model), resume: Some(resume), args, .. })
                 if model == "gpt-5.5" && resume == "thr-1" && args.len() == 2
+        ));
+    }
+
+    #[test]
+    fn pi_takes_a_model_a_thinking_level_a_session_directory_and_its_own_arguments() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "pi",
+            "--model",
+            "anthropic/claude-sonnet-4-5",
+            "--thinking",
+            "high",
+            "--session-dir",
+            "/sessions",
+            "--",
+            "--no-skills",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::Pi { model: Some(model), thinking: Some(thinking), session_dir: Some(dir), args, .. })
+                if model == "anthropic/claude-sonnet-4-5" && thinking == "high"
+                    && dir == std::path::Path::new("/sessions") && args == ["--no-skills"]
         ));
     }
 

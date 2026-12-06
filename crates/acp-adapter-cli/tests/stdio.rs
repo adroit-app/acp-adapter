@@ -70,6 +70,19 @@ async fn acp_adapter_codex_serves_codex_as_an_acp_agent_on_stdio() {
     assert_eq!(name.as_deref(), Some("acp-adapter"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_adapter_pi_serves_pi_as_an_acp_agent_on_stdio() {
+    let agent = AcpAgent::new(
+        AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-adapter")).args([
+            "pi".to_string(),
+            "--pi".to_string(),
+            library_fixture("pi/fake-pi").display().to_string(),
+        ]),
+    );
+    let name = initialize_and_prompt(agent, std::env::temp_dir()).await;
+    assert_eq!(name.as_deref(), Some("acp-adapter"));
+}
+
 #[test]
 fn acp_adapter_codex_login_runs_codex_login_in_the_terminal_and_exits() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
