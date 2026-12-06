@@ -147,6 +147,50 @@ for limit in usage.limits {
 What a client can rely on is in [docs/spec/](docs/spec/), including the ACP
 extensions acp-adapter defines.
 
+## Agents
+
+What a client gets from each agent; each heading links to the agent's spec.
+
+| | [Claude Code](docs/spec/claude.md) | [Codex](docs/spec/codex.md) | [Pi](docs/spec/pi.md) | [Gemini CLI](docs/spec/gemini.md) | [Qwen Code](docs/spec/qwen.md) | [OpenCode](docs/spec/opencode.md) | [Goose](docs/spec/goose.md) | [Other ACP agents](docs/spec/acp.md) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| List sessions¹ | yes | yes | yes | — | yes | yes | yes | if advertised |
+| Load a session, replaying it | yes | yes | yes | yes | yes | yes | yes | if advertised |
+| Fork a session | yes | yes | yes | — | — | yes | — | if advertised |
+| Title from the agent | yes | yes | yes | — | yes | — | yes | if it gives one |
+| Title set by the client | yes | yes | — | — | — | — | — | — |
+| Config options | model, effort, mode | model, effort | model, thinking | — | the agent's² | model, mode | the agent's² | the agent's² |
+| Images in prompts | yes | yes | yes | yes | yes | yes | yes | if advertised |
+| Sign-in³ | terminal | terminal | — | in ACP | terminal | — | terminal⁴ | the agent's |
+| Sign-out | yes | yes | — | — | — | — | — | if advertised |
+| Context usage | yes | yes | yes | — | if sent | yes | yes | if sent |
+| Usage limits⁵ | yes | yes | — | — | — | — | — | — |
+| Subagents⁶ | yes | yes | — | — | — | — | — | — |
+| Elicitation forms⁷ | yes | yes | — | — | — | — | — | — |
+
+1. On ACP v2, `session/list` also lists the sessions open on the connection,
+   whatever the agent.
+2. The options the agent opens a session with, set on the agent.
+3. "terminal": offered to a client that advertises
+   `clientCapabilities.auth.terminal`, which reruns the adapter with the
+   method's arguments in a terminal. "in ACP": the agent's own methods,
+   through `authenticate` (`auth/login` on v2). "the agent's": both, as the
+   agent advertises them.
+4. Goose has no account; its method runs `goose configure` to set up a
+   provider.
+5. Read without a session with `usage::read`, and told during one as
+   `_acp-adapter/usage-limits/changed` ([usage-limits.md](docs/spec/usage-limits.md)).
+6. A subagent's work in a child session of its own, for a client that
+   advertises `subagents`; otherwise its tool calls show on the session.
+7. A question with options as an `elicitation/create` form, for a client that
+   advertises form elicitation; otherwise as a permission request with one
+   option per answer.
+
+Whatever the agent, the adapter holds prompts sent during a turn, which the
+client can list and withdraw, runs a resent prompt once, lets a turn be
+steered, closes every permission request, titles a session from its first
+prompt until the agent titles it, and runs the agent with the environment
+it is given (`--env`, or `env` in the library's configuration).
+
 ## Development
 
 Enter the development shell with `nix develop` (or copy `.envrc.sample` to
