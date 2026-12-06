@@ -9,6 +9,7 @@
 //! - [`goose`] puts Goose behind it.
 //! - [`pi`] puts Pi behind it.
 //! - [`opencode`] puts OpenCode behind it.
+//! - [`gemini`] puts Gemini CLI behind it.
 //! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
 //!   its ACP through.
 //!
@@ -34,6 +35,7 @@
 pub mod adapter;
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 pub mod goose;
 pub mod opencode;
 pub mod pi;
@@ -47,6 +49,7 @@ pub use agent_client_protocol as acp;
 pub use adapter::{Adapter, Backend};
 pub use claude::ClaudeConfig;
 pub use codex::CodexConfig;
+pub use gemini::GeminiConfig;
 pub use goose::GooseConfig;
 pub use opencode::OpenCodeConfig;
 pub use pi::PiConfig;
