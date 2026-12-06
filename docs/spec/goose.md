@@ -21,7 +21,8 @@ Goose advertises, and the client is offered:
 - `session/load`: a session Goose has, replayed with Goose's own message
   ids, then continued.
 - `session/list`: Goose's sessions.
-- Images and embedded context in prompts.
+- Images and embedded context in prompts, so a prompt's link to an image
+  file reaches Goose as the image ([acp.md](acp.md)).
 
 Goose does not advertise signing out, so `logout` is not offered. Goose's
 session deletion and closing are not offered either.

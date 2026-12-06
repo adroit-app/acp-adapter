@@ -10,7 +10,7 @@ use acp_adapter::acp::Client;
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, StopReason,
+    ResourceLink, SessionNotification, SessionUpdate, StopReason,
 };
 use acp_adapter::pi::{PiConfig, adapter};
 
@@ -103,6 +103,53 @@ async fn a_new_session_is_a_pi_session_of_the_same_id_and_each_prompt_a_run() {
         "{log}"
     );
     assert_eq!(log.lines().filter(|line| *line == "prompt").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pi_is_given_the_image_a_prompt_links_to_and_the_path_of_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pi.log");
+    let shot = dir.path().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+    let gone = dir.path().join("gone.png");
+    let link = |path: &Path| {
+        ContentBlock::ResourceLink(
+            ResourceLink::new("shot.png", format!("file://{}", path.display()))
+                .mime_type("image/png".to_string()),
+        )
+    };
+    let prompts = vec![
+        vec!["look".into(), link(&shot)],
+        vec!["look".into(), link(&gone)],
+    ];
+    let told = Told::default();
+    let cwd = dir.path().to_path_buf();
+    let client = client!(told).connect_with(adapter(config(&log, dir.path())), async move |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        for prompt in prompts {
+            cx.send_request(PromptRequest::new(session.session_id.clone(), prompt))
+                .block_task()
+                .await?;
+        }
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert_eq!(
+        *told.lock().unwrap(),
+        [
+            "echo: look [image image/png iVBORw0KGgo=]".to_string(),
+            format!("echo: look\n{}", gone.display()),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

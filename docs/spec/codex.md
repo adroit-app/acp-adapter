@@ -29,6 +29,14 @@ Codex as an `@path` mention in the text, which it reads itself; an embedded
 file reaches it as its text under its path; an image as an image, a local
 one by its path. A link that is not a file reaches it as a link.
 
+A link with a PNG, JPEG, GIF or WebP mime type to a regular file whose bytes
+begin as an image of one of those types reaches Codex as a local image by
+its path, of the type its bytes show, which Codex reads itself; the adapter
+reads only the bytes that show the type and does not bound the image. A
+linked file that is not there, is not such an image or cannot be read
+within a few seconds reaches Codex as an `@path` mention, as any linked
+file does.
+
 Steering stops the turn in flight and runs the steering prompt next, as for
 every agent behind acp-adapter; Codex's own injection into a running turn
 is not used.

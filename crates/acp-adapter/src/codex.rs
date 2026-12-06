@@ -23,7 +23,12 @@ use crate::acp::v1::schema::{AuthMethod, AuthMethodTerminal, SessionId};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::links::{self, Images};
 use tokio::sync::mpsc;
+
+/// How Codex is given the image a prompt links to: by its path, as a local
+/// image the app server reads itself.
+const IMAGES: Images = Images::Path;
 
 /// How Codex is run.
 #[derive(Clone, Debug)]
@@ -260,7 +265,7 @@ impl Backend for CodexBackend {
             ));
             Ok(Opened {
                 link: AgentLink {
-                    commands,
+                    commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
                 history: opened.thread.history,

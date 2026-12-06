@@ -10,7 +10,7 @@ use acp_adapter::acp::Client;
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, StopReason,
+    ResourceLink, SessionNotification, SessionUpdate, StopReason,
 };
 use acp_adapter::codex::{CodexConfig, adapter};
 
@@ -109,6 +109,42 @@ async fn a_session_is_its_codex_thread_and_each_prompt_is_a_turn_of_one_app_serv
         log.lines().filter(|line| *line == "turn/start").count(),
         2,
         "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_is_given_the_image_a_prompt_links_to_by_its_path_and_a_mention_for_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("codex.log");
+    let shot = dir.path().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+    let gone = dir.path().join("gone.png");
+    let link = |path: &Path| {
+        ContentBlock::ResourceLink(
+            ResourceLink::new("shot.png", format!("file://{}", path.display()))
+                .mime_type("image/png".to_string()),
+        )
+    };
+    let prompts = vec![
+        vec!["look".into(), link(&shot)],
+        vec!["look".into(), link(&gone)],
+    ];
+    let said = session_with(config(&log), dir.path(), async move |cx, session| {
+        for prompt in prompts {
+            cx.send_request(PromptRequest::new(session.clone(), prompt))
+                .block_task()
+                .await?;
+        }
+        Ok(())
+    })
+    .await;
+    let said: Vec<String> = said.into_iter().map(|(_, text)| text).collect();
+    assert_eq!(
+        said,
+        [
+            format!("echo: look [localImage {}]", shot.display()),
+            format!("echo: look@{}", gone.display()),
+        ]
     );
 }
 

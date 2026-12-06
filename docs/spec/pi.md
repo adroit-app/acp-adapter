@@ -27,6 +27,14 @@ as its path in the text, which Pi reads itself; an embedded file reaches it
 as its text under its path; an image as an image. A link that is not a file
 reaches it as a link.
 
+A link with a PNG, JPEG, GIF or WebP mime type to a regular file whose bytes
+are an image of one of those types reaches Pi as an image of the prompt, of
+the type its bytes show, read when the prompt is sent, up to 5 MB of
+base64, the most the Anthropic API takes, as Pi's model may be one of
+Anthropic's; it is never resized or re-encoded. A linked file that is not
+such an image, cannot be read within a few seconds or is larger reaches Pi
+as its path, as any linked file does.
+
 ## What the client sees
 
 - The agent's text and its thinking, as they stream; the tokens a turn spent

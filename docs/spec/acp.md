@@ -52,6 +52,30 @@ The client is told what the agent advertised, and nothing it did not:
 The agent is named by its own title or name, followed by `(acp-adapter)`.
 What is read from `initialize` decides; the agent's name never does.
 
+## Prompts
+
+A prompt reaches the agent as the client sent it, but for links to image
+files. When the agent advertises images, a link with a PNG, JPEG, GIF or
+WebP mime type to a file on this machine (a `file:` URI with no host or
+`localhost`; on Windows, a path on a drive) reaches it as an image: the
+file's data, read when the prompt is sent, with the link's URI. A network
+or device path — a Windows share, `\\?\` or `\\.\`, a Unix path starting
+`//` — is never read, nor is a path whose escapes hide a separator. A
+file's bytes are sent only when they are an image of one of those types,
+whatever the link claims, and the image carries the type its bytes show.
+Only a regular file is read. An image is given up to 5 MB of base64, the
+most the Anthropic API takes, as the model behind the agent may be one of
+Anthropic's; it is never resized or re-encoded. A link to a file that
+cannot be read within a few seconds, that is not an image of those types or
+that is larger than that reaches the agent as the link the client sent, and
+so does every link to an agent that does not advertise images. A prompt
+whose session closes while its files are read is dropped, with whatever
+was sent after it.
+
+A read that stalls, as on a hung network mount, leaves a thread behind
+until it returns. Only a few reads run at once across the adapter: while
+they are all taken, a prompt's links reach the agent unread.
+
 ## What the client sees
 
 - The agent's updates as it sends them: its text and thoughts, tool calls

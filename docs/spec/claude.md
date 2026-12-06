@@ -24,6 +24,14 @@ Claude Code as its own `@path` mention, which it reads itself; an embedded
 file reaches it as its text under its path. A link that is not a file
 reaches it as a link.
 
+A link with a PNG, JPEG, GIF or WebP mime type to a regular file whose bytes
+are an image of one of those types reaches Claude Code as the image itself,
+of the type its bytes show, read when the prompt is sent, up to 5 MB of
+base64, the most the Anthropic API takes; it is never resized or
+re-encoded. A linked file that is not such an image, cannot be read within a
+few seconds or is larger reaches Claude Code as an `@path` mention, as any
+linked file does.
+
 ## What the client sees
 
 - The agent's text and the thinking it writes out, as they stream. Thinking

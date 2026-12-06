@@ -24,8 +24,15 @@ use crate::acp::{AcpAgent, AcpAgentConfig, BoxFuture};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::links::{self, Images};
 use crate::wrap::process::Launch;
 use crate::wrap::translate::{Start, Translation};
+
+/// How an agent that advertises images is given the image a prompt links
+/// to: its bytes, up to what the strictest model API behind it may take.
+const IMAGES: Images = Images::Data {
+    max: links::ANTHROPIC_IMAGE_MAX,
+};
 
 /// The ACP Agent that runs `program` with `args` and passes its ACP through.
 /// Connect it to a client like any other ACP agent.
@@ -193,6 +200,7 @@ impl Backend for WrapBackend {
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let launch = self.launch.clone();
         let sign_in = self.signed_in.lock().ok().and_then(|kept| kept.clone());
+        let image = self.info.image;
         Box::pin(async move {
             let start = Start {
                 cwd: open.cwd.clone(),
@@ -211,7 +219,13 @@ impl Backend for WrapBackend {
             .await?;
             Ok(Opened {
                 link: AgentLink {
-                    commands: session.commands,
+                    // An agent that takes no images keeps the link, which
+                    // it can still follow to the file.
+                    commands: if image {
+                        links::attaching(session.commands, IMAGES)
+                    } else {
+                        session.commands
+                    },
                     events: session.events,
                 },
                 history: session.opened.history,

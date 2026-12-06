@@ -2,7 +2,8 @@
 # A stand-in for `codex`, for tests that drive the adapter's process end to
 # end without Codex. `--version` names a release the adapter drives.
 # `app-server` speaks the app-server protocol on stdio: it answers each turn
-# with "echo: <text>"; a prompt "wait" runs until interrupted, and a prompt
+# with "echo: <text>", followed by "[localImage <path>]" for each local image
+# it was given; a prompt "wait" runs until interrupted, and a prompt
 # "ask" asks to run a command and echoes the decision. `--log FILE` before
 # `app-server` appends the arguments and every method received to FILE.
 use strict;
@@ -76,6 +77,8 @@ while (my $line = <STDIN>) {
         $turns++;
         my $turn = "turn-$turns";
         my $text = join '', map { $_->{text} // '' } @{ $params->{input} // [] };
+        $text .= join '', map { " [localImage $_->{path}]" }
+            grep { $_->{type} eq 'localImage' } @{ $params->{input} // [] };
         send_message({ id => $id, result => { turn => { id => $turn, status => 'inProgress', items => [] } } });
         notify('turn/started', { threadId => $thread, turn => { id => $turn, status => 'inProgress', items => [] } });
         if ($text eq 'wait') {

@@ -18,8 +18,10 @@ once for each session. A session's id is Gemini CLI's own.
 
 - `session/load`: Gemini CLI replays a session's history, which reaches the
   client as its history.
-- Images and embedded context in prompts. Gemini CLI also advertises audio,
-  and MCP servers over HTTP and SSE, which acp-adapter does not pass on.
+- Images and embedded context in prompts, so a prompt's link to an image
+  file reaches Gemini CLI as the image ([acp.md](acp.md)). Gemini CLI also
+  advertises audio, and MCP servers over HTTP and SSE, which acp-adapter
+  does not pass on.
 - Its sign-in methods: Google login, a Gemini API key, Vertex AI and an API
   gateway, with the `_meta` Gemini CLI describes them with.
 

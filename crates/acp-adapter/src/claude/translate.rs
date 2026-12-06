@@ -24,6 +24,7 @@ use crate::adapter::{
 use serde_json::{Value, json};
 
 use crate::claude::{auth, tools};
+use crate::links::file_path;
 
 /// What the translation tells the process to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -739,28 +740,6 @@ fn user_content(prompt: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .collect()
-}
-
-/// The path a `file:` URI names, with its escapes undone.
-pub(crate) fn file_path(uri: &str) -> Option<String> {
-    let path = uri.strip_prefix("file://")?;
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = path
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 /// Claude Code's own mention of a file: `@path`, quoted when the path has

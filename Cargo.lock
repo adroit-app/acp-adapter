@@ -7,6 +7,7 @@ name = "acp-adapter"
 version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
+ "base64",
  "futures",
  "libc",
  "pretty_assertions",

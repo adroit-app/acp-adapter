@@ -1,7 +1,8 @@
 #!/usr/bin/env perl
 # A stand-in for `claude -p` in stream-json mode, for tests that drive the
 # adapter's process end to end without Claude Code. It answers each prompt
-# with "echo: <text>". `--log FILE` appends its arguments to FILE, and
+# with "echo: <text>", followed by "[image <data>]" for each image it was
+# given. `--log FILE` appends its arguments to FILE, and
 # `--exit-after-turn` makes it end after each turn, as an interrupted Claude
 # Code does. `claude auth status` reports a login; `auth login` and
 # `auth logout` print what they were asked and succeed.
@@ -30,6 +31,7 @@ while (my $line = <STDIN>) {
     my ($text) = $line =~ /"text":"([^"]*)"/;
     $uuid //= '';
     $text //= '';
+    while ($line =~ /"data":"([^"]*)"/g) { $text .= " [image $1]" }
     print qq({"type":"command_lifecycle","command_uuid":"$uuid","state":"started"}\n);
     print qq({"type":"assistant","message":{"id":"m-$uuid","content":[{"type":"text","text":"echo: $text"}]},"parent_tool_use_id":null}\n);
     print qq({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}\n);

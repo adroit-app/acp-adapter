@@ -21,9 +21,10 @@ use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
 use serde_json::{Value, json};
 
 use crate::acp::v1::schema::EmbeddedResourceResource;
-use crate::claude::translate::{file_path, mention};
+use crate::claude::translate::mention;
 use crate::codex::commands::{self, Run, Skill};
 use crate::codex::{asks, auth, items};
+use crate::links::file_path;
 
 /// A question's id, from the JSON-RPC id of the server request it answers.
 fn ask_id(id: &Value) -> AskId {

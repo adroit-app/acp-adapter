@@ -25,7 +25,14 @@ use crate::acp::v1::schema::{
 use crate::adapter::{
     Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::links::{self, Images};
 use tokio::sync::mpsc;
+
+/// How Claude Code is given the image a prompt links to: its bytes, up to
+/// what the Anthropic API it sends them to takes.
+const IMAGES: Images = Images::Data {
+    max: links::ANTHROPIC_IMAGE_MAX,
+};
 
 /// How Claude Code is run.
 #[derive(Clone, Debug)]
@@ -245,7 +252,7 @@ impl Backend for ClaudeBackend {
             tokio::spawn(process::drive(launch, claude, commanded, events));
             Ok(Opened {
                 link: AgentLink {
-                    commands,
+                    commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
                 history: history.updates,

@@ -9,6 +9,7 @@ readme = "../../README.md"
 
 [dependencies]
 agent-client-protocol = { workspace = true, features = ["process"] }
+base64.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

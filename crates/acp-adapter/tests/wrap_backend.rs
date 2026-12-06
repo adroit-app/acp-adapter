@@ -25,6 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct InProcess {
     heard: Heard,
+    /// Whether the agent leaves images out of what it advertises.
+    no_images: bool,
 }
 
 /// The methods the agent was sent, in order.
@@ -33,7 +35,7 @@ type Heard = Arc<Mutex<Vec<String>>>;
 impl Launch for InProcess {
     fn launch(&self, _cwd: &Path) -> std::io::Result<Pipe> {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        tokio::spawn(scripted(theirs, self.heard.clone()));
+        tokio::spawn(scripted(theirs, self.heard.clone(), !self.no_images));
         let (reader, writer) = tokio::io::split(ours);
         Ok(Pipe {
             reader: Box::new(reader),
@@ -49,11 +51,14 @@ impl Launch for InProcess {
 /// - `ask`: asks permission to run `ls` and says the option picked;
 /// - `wait`: runs until cancelled;
 /// - `exit`: ends the agent without answering;
+/// - `blocks`: says the type of each block of the prompt, an image's with its
+///   mime type and data;
 /// - anything else: says it back, then how much context it used.
 ///
 /// Loading `fake-1` replays a prompt, an answer and the title `Earlier`.
-/// Its one config option is its model, `small` or `large`.
-async fn scripted(pipe: DuplexStream, heard: Heard) {
+/// Its one config option is its model, `small` or `large`. It advertises
+/// images in prompts when `images` says so.
+async fn scripted(pipe: DuplexStream, heard: Heard, images: bool) {
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut lines = BufReader::new(reader).lines();
     let mut turn: Option<Value> = None;
@@ -76,7 +81,7 @@ async fn scripted(pipe: DuplexStream, heard: Heard) {
                 "agentInfo": { "name": "fake-agent", "title": "Fake Agent", "version": "1" },
                 "agentCapabilities": {
                     "loadSession": true,
-                    "promptCapabilities": { "image": true },
+                    "promptCapabilities": { "image": images },
                     "sessionCapabilities": { "list": {}, "close": {} },
                 },
             } })),
@@ -129,6 +134,25 @@ async fn scripted(pipe: DuplexStream, heard: Heard) {
                         } })),
                     "wait" => {}
                     "exit" => return,
+                    "blocks" => {
+                        let blocks: Vec<String> = params["prompt"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|block| match block["type"].as_str() {
+                                Some("image") => format!(
+                                    "image {} {}",
+                                    block["mimeType"].as_str().unwrap_or("?"),
+                                    block["data"].as_str().unwrap_or("?")
+                                ),
+                                kind => kind.unwrap_or("?").to_string(),
+                            })
+                            .collect();
+                        out.push(say(&format!("blocks: {}", blocks.join(", "))));
+                        out.push(end(&id, "end_turn"));
+                        flush(&mut writer, &mut out).await;
+                        continue;
+                    }
                     _ => {
                         out.push(say(&format!("echo: {text}")));
                         out.push(json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
@@ -647,4 +671,72 @@ async fn a_session_the_client_closes_is_closed_on_the_agent() {
     tokio::time::timeout(TIMEOUT, closed)
         .await
         .expect("the agent was not asked to close the session");
+}
+
+/// What the agent, advertising images or not, says of a prompt that links
+/// to an image file holding the bytes a PNG begins with.
+async fn blocks_of_a_prompt_linking_an_image(no_images: bool) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    // A file URI names a Windows path by its drive: `file:///C:/…`.
+    let path = path.to_str().unwrap().replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let link: ContentBlock = serde_json::from_value(json!({
+        "type": "resource_link", "name": "shot.png",
+        "uri": format!("file://{slash}{path}"), "mimeType": "image/png",
+    }))
+    .unwrap();
+    let launch = InProcess {
+        no_images,
+        ..InProcess::default()
+    };
+    let agent = acp_adapter::wrap::adapter_with(launch, Vec::new())
+        .await
+        .expect("the agent described itself");
+    let seen: Seen = Arc::default();
+    let updates = seen.clone();
+    run(Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                updates.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(agent, async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/work"))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(
+                session.session_id,
+                vec!["blocks".into(), link],
+            ))
+            .block_task()
+            .await?;
+            Ok(())
+        }))
+    .await;
+    texts(&seen)
+}
+
+#[tokio::test]
+async fn an_agent_that_takes_images_is_given_the_image_a_prompt_links_to() {
+    assert_eq!(
+        blocks_of_a_prompt_linking_an_image(false).await,
+        ["blocks: text, image image/png iVBORw0KGgo="]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_takes_no_images_keeps_the_link_to_the_image() {
+    assert_eq!(
+        blocks_of_a_prompt_linking_an_image(true).await,
+        ["blocks: text, resource_link"]
+    );
 }

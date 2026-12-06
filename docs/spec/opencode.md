@@ -21,7 +21,8 @@ same conversation.
 
 From what OpenCode advertises:
 
-- Images and embedded context in prompts.
+- Images and embedded context in prompts, so a prompt's link to an image
+  file reaches OpenCode as the image ([acp.md](acp.md)).
 - `session/load`, which replays the session's history with OpenCode's own
   message ids.
 - `session/resume` without a replay, for a v2 client that does not ask for

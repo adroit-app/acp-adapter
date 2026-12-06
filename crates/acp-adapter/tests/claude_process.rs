@@ -9,8 +9,8 @@ use std::time::Duration;
 use acp_adapter::acp::Client;
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
-    SessionUpdate, StopReason,
+    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, ResourceLink,
+    SessionNotification, SessionUpdate, StopReason,
 };
 use acp_adapter::claude::{ClaudeConfig, adapter};
 
@@ -33,6 +33,11 @@ fn config(log: &Path, exit_after_turn: bool) -> ClaudeConfig {
 }
 
 async fn two_prompts(config: ClaudeConfig, cwd: &Path) -> Vec<String> {
+    answers(config, cwd, vec![vec!["one".into()], vec!["two".into()]]).await
+}
+
+/// What Claude Code says to each of `prompts`, sent in turn on one session.
+async fn answers(config: ClaudeConfig, cwd: &Path, prompts: Vec<Vec<ContentBlock>>) -> Vec<String> {
     let said = Arc::new(Mutex::new(Vec::new()));
     let seen = said.clone();
     let cwd = cwd.to_path_buf();
@@ -57,12 +62,9 @@ async fn two_prompts(config: ClaudeConfig, cwd: &Path) -> Vec<String> {
                 .send_request(NewSessionRequest::new(cwd))
                 .block_task()
                 .await?;
-            for text in ["one", "two"] {
+            for prompt in prompts {
                 let response = cx
-                    .send_request(PromptRequest::new(
-                        session.session_id.clone(),
-                        vec![text.into()],
-                    ))
+                    .send_request(PromptRequest::new(session.session_id.clone(), prompt))
                     .block_task()
                     .await?;
                 assert_eq!(response.stop_reason, StopReason::EndTurn);
@@ -85,6 +87,33 @@ async fn claude_code_is_started_once_for_a_session_and_answers_each_prompt() {
     let starts = std::fs::read_to_string(&log).unwrap();
     assert_eq!(starts.lines().count(), 1, "{starts}");
     assert!(starts.contains("--session-id"), "{starts}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_is_given_the_image_a_prompt_links_to_and_a_path_for_an_unreadable_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let shot = dir.path().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+    let link = |path: &Path| {
+        ContentBlock::ResourceLink(
+            ResourceLink::new("shot.png", format!("file://{}", path.display()))
+                .mime_type("image/png".to_string()),
+        )
+    };
+    let gone = dir.path().join("gone.png");
+
+    let said = answers(
+        config(&log, false),
+        dir.path(),
+        vec![
+            vec!["look".into(), link(&shot)],
+            vec!["look".into(), link(&gone)],
+        ],
+    )
+    .await;
+
+    assert_eq!(said, ["echo: look [image iVBORw0KGgo=]", "echo: look"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

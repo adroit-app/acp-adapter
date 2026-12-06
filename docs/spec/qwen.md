@@ -20,7 +20,8 @@ Arguments after `--` reach Qwen Code after `--acp`, such as `--model`.
   Qwen Code also advertises `session/resume`; as it loads sessions, a v2
   client's `session/resume` goes through `session/load`.
 - `session/list`: Qwen Code's sessions, as it lists them.
-- Images and embedded context in prompts.
+- Images and embedded context in prompts, so a prompt's link to an image
+  file reaches Qwen Code as the image ([acp.md](acp.md)).
 
 Qwen Code does not advertise `logout`, so acp-adapter does not either.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env perl
 # A stand-in for `pi --mode rpc`, for tests that drive the adapter's process
-# end to end without Pi. It answers each prompt with "echo: <text>"; a
+# end to end without Pi. It answers each prompt with "echo: <text>",
+# followed by "[image <mimeType> <data>]" for each image it was given; a
 # prompt "wait" runs until aborted, and a prompt "ask" asks acp-adapter's
 # permission gate to run a command and echoes the answer. `--log FILE`
 # appends the arguments and every command type received to FILE.
@@ -80,7 +81,10 @@ while (my $line = <STDIN>) {
                 title => 'acp-adapter permission gate',
                 message => $json->encode({ toolCallId => 'call-1', toolName => 'bash',
                     input => { command => 'ls' } }) });
-        } else { reply("echo: $text") }
+        } else {
+            $text .= join '', map { " [image $_->{mimeType} $_->{data}]" } @{ $message->{images} // [] };
+            reply("echo: $text");
+        }
     } elsif ($type eq 'extension_ui_response' && defined $asking && $message->{id} eq $asking) {
         undef $asking;
         my $allowed = $message->{confirmed} ? 'allowed' : 'rejected';

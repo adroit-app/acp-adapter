@@ -19,7 +19,14 @@ use crate::acp::v1::schema::SessionId;
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
+use crate::links::{self, Images};
 use tokio::sync::mpsc;
+
+/// How Pi is given the image a prompt links to: its bytes, up to what the
+/// strictest model API Pi may send them to takes.
+const IMAGES: Images = Images::Data {
+    max: links::ANTHROPIC_IMAGE_MAX,
+};
 
 /// The permission gate's source, loaded into Pi as an extension.
 const GATE: &str = include_str!("pi/gate.ts");
@@ -206,7 +213,7 @@ impl Backend for PiBackend {
             });
             Ok(Opened {
                 link: AgentLink {
-                    commands,
+                    commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
                 history: history.map(|history| history.updates).unwrap_or_default(),

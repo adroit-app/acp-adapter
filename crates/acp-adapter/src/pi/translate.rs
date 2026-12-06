@@ -22,7 +22,7 @@ use crate::adapter::{
     Question,
 };
 use crate::claude::commands::command;
-use crate::claude::translate::file_path;
+use crate::links::file_path;
 use crate::pi::tools;
 use serde_json::{Value, json};
 
