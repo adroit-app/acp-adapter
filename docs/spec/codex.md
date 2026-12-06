@@ -90,8 +90,9 @@ one option per answer, as for Claude Code.
 
 A cancelled turn answers every approval still open, so Codex never waits on
 one. Its request to the client is withdrawn with `$/cancel_request`, as is
-one still open when the turn ends, the session closes or Codex exits; an
-answer the client gives after that is dropped. An approval a session's own app server was asking ends with the
+one still open when Codex settles the approval itself, the turn ends, the
+session closes or Codex exits; an answer the client gives after that is
+dropped. An approval a session's own app server was asking ends with the
 session; it is not asked again in another.
 
 ## Signing in

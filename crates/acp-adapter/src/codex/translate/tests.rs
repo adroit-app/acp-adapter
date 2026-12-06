@@ -461,6 +461,35 @@ fn a_request_codex_settled_itself_is_not_answered_again() {
 }
 
 #[test]
+fn a_request_codex_settled_itself_is_withdrawn() {
+    let (mut codex, _) = opened(start());
+    let asked = codex.message(&approval("srv-8"));
+    let [AgentEvent::Asked { ask, .. }] = &asked.events[..] else {
+        panic!("{:?}", asked.events);
+    };
+    let resolved = codex.message(&json!({ "method": "serverRequest/resolved", "params": { "threadId": "thr-1", "requestId": "srv-8" } }));
+    assert_eq!(
+        resolved.events,
+        [AgentEvent::Withdrawn { ask: ask.clone() }]
+    );
+}
+
+#[test]
+fn a_request_settled_by_the_answer_given_is_not_withdrawn() {
+    let (mut codex, _) = opened(start());
+    let asked = codex.message(&approval("srv-9"));
+    let [AgentEvent::Asked { ask, .. }] = &asked.events[..] else {
+        panic!("{:?}", asked.events);
+    };
+    codex.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: crate::adapter::Answer::Cancelled,
+    });
+    let resolved = codex.message(&json!({ "method": "serverRequest/resolved", "params": { "threadId": "thr-1", "requestId": "srv-9" } }));
+    assert!(resolved.events.is_empty());
+}
+
+#[test]
 fn the_thread_s_skills_are_listed_and_offered_with_the_built_in_commands() {
     let mut codex = Codex::new(start());
     codex.begin();

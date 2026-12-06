@@ -834,8 +834,12 @@ impl Codex {
                 }
             }
             "serverRequest/resolved" => {
-                // Codex settled the request itself, as when its turn ended.
-                self.asks.remove(&ask_id(&params["requestId"]));
+                // A request still open was settled by Codex itself, as when
+                // its turn ended, not by the answer given.
+                let ask = ask_id(&params["requestId"]);
+                if self.asks.remove(&ask).is_some() {
+                    step.events.push(AgentEvent::Withdrawn { ask });
+                }
             }
             "item/started" => {
                 let at = params["startedAtMs"].as_u64().unwrap_or_else(self.clock);
