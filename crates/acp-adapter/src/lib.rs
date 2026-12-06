@@ -7,6 +7,7 @@
 //! - [`claude`] puts Claude Code behind it.
 //! - [`codex`] puts Codex behind it.
 //! - [`goose`] puts Goose behind it.
+//! - [`pi`] puts Pi behind it.
 //! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
 //!   its ACP through.
 //!
@@ -33,6 +34,7 @@ pub mod adapter;
 pub mod claude;
 pub mod codex;
 pub mod goose;
+pub mod pi;
 pub mod revision;
 pub mod wrap;
 
@@ -44,5 +46,6 @@ pub use adapter::{Adapter, Backend};
 pub use claude::ClaudeConfig;
 pub use codex::CodexConfig;
 pub use goose::GooseConfig;
+pub use pi::PiConfig;
 pub use revision::{AcpRevision, acp_revision};
 pub use wrap::WrapConfig;

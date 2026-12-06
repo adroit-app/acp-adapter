@@ -1,0 +1,95 @@
+#!/usr/bin/env perl
+# A stand-in for `pi --mode rpc`, for tests that drive the adapter's process
+# end to end without Pi. It answers each prompt with "echo: <text>"; a
+# prompt "wait" runs until aborted, and a prompt "ask" asks acp-adapter's
+# permission gate to run a command and echoes the answer. `--log FILE`
+# appends the arguments and every command type received to FILE.
+use strict;
+use warnings;
+use JSON::PP;
+
+$| = 1;
+my $json = JSON::PP->new->canonical;
+my ($log, $session, $file);
+my @args = @ARGV;
+for (my $i = 0; $i < @args; $i++) {
+    if ($args[$i] eq '--log') { $log = $args[++$i] }
+    elsif ($args[$i] eq '--session-id') { $session = $args[++$i] }
+    elsif ($args[$i] eq '--session') { $file = $args[++$i] }
+}
+if (defined $file) {
+    open my $in, '<', $file or die "$file: $!";
+    my $header = $json->decode(scalar <$in>);
+    $session = $header->{id};
+}
+sub note {
+    return unless $log;
+    open my $out, '>>', $log or die "$log: $!";
+    print {$out} "@_\n";
+    close $out;
+}
+note(join ' ', @ARGV);
+sub send_message { print $json->encode($_[0]), "\n" }
+sub respond {
+    my ($message, $data) = @_;
+    send_message({ id => $message->{id}, type => 'response', command => $message->{type},
+        success => JSON::PP::true, defined $data ? (data => $data) : () });
+}
+sub reply {
+    my ($text) = @_;
+    send_message({ type => 'message_start', message => { role => 'assistant', content => [] } });
+    send_message({ type => 'message_update', assistantMessageEvent => { type => 'text_delta', delta => $text } });
+    send_message({ type => 'message_end', message => { role => 'assistant',
+        content => [{ type => 'text', text => $text }], stopReason => 'stop' } });
+    settle(0);
+}
+sub settle {
+    my ($aborted) = @_;
+    send_message({ type => 'agent_end', messages => [] });
+    send_message({ type => 'agent_settled', aborted => $aborted ? JSON::PP::true : JSON::PP::false });
+}
+
+my $model = { provider => 'fake', id => 'fake-1', name => 'Fake One', reasoning => JSON::PP::true };
+my $waiting;    # a run that goes on until aborted
+my $asking;     # the gate's question that waits on its answer
+while (my $line = <STDIN>) {
+    my $message = eval { $json->decode($line) } or next;
+    my $type = $message->{type} // '';
+    note($type);
+    if ($type eq 'get_state') {
+        respond($message, { sessionId => $session, model => $model, thinkingLevel => 'medium',
+            isStreaming => JSON::PP::false });
+    } elsif ($type eq 'get_available_models') {
+        respond($message, { models => [$model] });
+    } elsif ($type eq 'get_available_thinking_levels') {
+        respond($message, { levels => ['off', 'low', 'medium', 'high'] });
+    } elsif ($type eq 'get_commands') {
+        respond($message, { commands => [] });
+    } elsif ($type eq 'get_session_stats') {
+        respond($message, { cost => 0, contextUsage => { tokens => 10, contextWindow => 1000 } });
+    } elsif ($type eq 'prompt') {
+        respond($message, { disposition => 'started' });
+        send_message({ type => 'agent_start' });
+        my $text = $message->{message};
+        if ($text eq 'wait') { $waiting = 1 }
+        elsif ($text eq 'ask') {
+            send_message({ type => 'tool_execution_start', toolCallId => 'call-1', toolName => 'bash',
+                args => { command => 'ls' } });
+            $asking = 'ui-1';
+            send_message({ type => 'extension_ui_request', id => $asking, method => 'confirm',
+                title => 'acp-adapter permission gate',
+                message => $json->encode({ toolCallId => 'call-1', toolName => 'bash',
+                    input => { command => 'ls' } }) });
+        } else { reply("echo: $text") }
+    } elsif ($type eq 'extension_ui_response' && defined $asking && $message->{id} eq $asking) {
+        undef $asking;
+        my $allowed = $message->{confirmed} ? 'allowed' : 'rejected';
+        send_message({ type => 'tool_execution_end', toolCallId => 'call-1', toolName => 'bash',
+            result => { content => [{ type => 'text', text => $allowed }] },
+            isError => $message->{confirmed} ? JSON::PP::false : JSON::PP::true });
+        reply("echo: $allowed");
+    } elsif ($type eq 'abort') {
+        if ($waiting) { undef $waiting; settle(1) }
+        respond($message);
+    }
+}

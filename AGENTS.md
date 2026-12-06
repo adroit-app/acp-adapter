@@ -46,7 +46,7 @@ Run `just ci` before reporting a change as done. CI runs the same recipe.
 
 | Path | What lives there |
 | --- | --- |
-| `crates/acp-adapter/` | the library: the ACP Agent side every agent shares (`adapter`), each agent's translation and process (`claude`, `codex`, …); everything a program embedding the adapter needs, and nothing of a command line |
+| `crates/acp-adapter/` | the library: the ACP Agent side every agent shares (`adapter`), each agent's translation and process (`claude`, `codex`, `pi`, …); everything a program embedding the adapter needs, and nothing of a command line |
 | `crates/acp-adapter-cli/` | the program, whose binary is `acp-adapter`: arguments, stdio, the permission tool's entry point |
 | `docs/` | concept, ADRs, specs, and references on the agents driven |
 | `scripts/` | the release's version stamp |
@@ -81,6 +81,7 @@ Scoped Commits:
 | `claude` | `crates/acp-adapter/src/claude/`, Claude Code |
 | `codex` | `crates/acp-adapter/src/codex/`, Codex |
 | `goose` | `crates/acp-adapter/src/goose/`, Goose |
+| `pi` | `crates/acp-adapter/src/pi/`, Pi |
 | `wrap` | `crates/acp-adapter/src/wrap/`, agents that already speak ACP |
 | `lib` | the rest of `crates/acp-adapter/` |
 | `cli` | `crates/acp-adapter-cli/` |
