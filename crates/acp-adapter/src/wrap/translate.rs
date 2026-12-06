@@ -42,6 +42,9 @@ pub struct Start {
     pub replay: bool,
     /// What the client does for the agent on its side.
     pub client: ClientSide,
+    /// The `authenticate` parameters of the client's last sign-in, sent
+    /// again when the agent refuses to open the session as not signed in.
+    pub sign_in: Option<Value>,
 }
 
 /// A request of the agent's for the client, to be forwarded.
@@ -83,6 +86,7 @@ enum Sent {
     New,
     Load,
     Resume,
+    Authenticate,
     Prompt,
     /// A config option the client asked to change.
     Configure(ChangeId),
@@ -125,6 +129,11 @@ pub struct Translation {
     /// translation.
     ids: String,
     filled: u64,
+    /// Whether the client's sign-in was sent again while the session
+    /// opened; it is sent once at most.
+    signed_in_again: bool,
+    /// The request that opens the session, sent again after a sign-in.
+    opening: Sent,
 }
 
 impl Translation {
@@ -147,6 +156,8 @@ impl Translation {
             message: None,
             ids: prefix.into(),
             filled: 0,
+            signed_in_again: false,
+            opening: Sent::New,
         }
     }
 
@@ -459,21 +470,14 @@ impl Translation {
                 }
                 self.closes =
                     result["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
-                let params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
                 let capabilities = &result["agentCapabilities"];
                 let loads = capabilities["loadSession"] == true;
                 let resumes = capabilities["sessionCapabilities"]["resume"].is_object();
-                let request = match self.start.load.clone() {
-                    Some(id) if loads && (self.start.replay || !resumes) => {
-                        let mut params = params;
-                        params["sessionId"] = json!(id.0);
-                        self.request(Sent::Load, "session/load", params)
+                let request = match self.start.load {
+                    Some(_) if loads && (self.start.replay || !resumes) => {
+                        self.open_request(Sent::Load)
                     }
-                    Some(id) if resumes => {
-                        let mut params = params;
-                        params["sessionId"] = json!(id.0);
-                        self.request(Sent::Resume, "session/resume", params)
-                    }
+                    Some(_) if resumes => self.open_request(Sent::Resume),
                     Some(_) => {
                         return self.refuse(
                             crate::acp::Error::method_not_found()
@@ -481,12 +485,25 @@ impl Translation {
                             step,
                         );
                     }
-                    None => self.request(Sent::New, "session/new", params),
+                    None => self.open_request(Sent::New),
                 };
                 step.send.push(request);
             }
             Sent::New | Sent::Load | Sent::Resume => {
                 if let Some(error) = error {
+                    if error.code == crate::acp::Error::auth_required().code
+                        && !self.signed_in_again
+                        && let Some(sign_in) = self.start.sign_in.clone()
+                    {
+                        // Signed in on a connection of its own, the agent
+                        // may keep part of the sign-in, such as a key the
+                        // client gave, only for that connection.
+                        self.signed_in_again = true;
+                        self.history.clear();
+                        step.send
+                            .push(self.request(Sent::Authenticate, "authenticate", sign_in));
+                        return;
+                    }
                     return self.refuse(error, step);
                 }
                 let id = if sent != Sent::New {
@@ -532,6 +549,13 @@ impl Translation {
                     change: Some(change),
                 },
             }),
+            Sent::Authenticate => {
+                if let Some(error) = error {
+                    return self.refuse(error, step);
+                }
+                let request = self.open_request(self.opening);
+                step.send.push(request);
+            }
             Sent::Prompt => {
                 self.message = None;
                 let event = match error {
@@ -549,6 +573,27 @@ impl Translation {
                     },
                 };
                 step.events.push(event);
+            }
+        }
+    }
+
+    /// `session/new`, or `session/load` or `session/resume` of the session
+    /// to load, remembered as the request that opens the session.
+    fn open_request(&mut self, sent: Sent) -> Value {
+        let mut params = json!({ "cwd": self.start.cwd, "mcpServers": self.start.mcp_servers });
+        self.opening = sent;
+        match (sent, &self.start.load) {
+            (Sent::Load, Some(id)) => {
+                params["sessionId"] = json!(id.0);
+                self.request(Sent::Load, "session/load", params)
+            }
+            (Sent::Resume, Some(id)) => {
+                params["sessionId"] = json!(id.0);
+                self.request(Sent::Resume, "session/resume", params)
+            }
+            _ => {
+                self.opening = Sent::New;
+                self.request(Sent::New, "session/new", params)
             }
         }
     }
@@ -613,9 +658,10 @@ pub fn initialize_params(client: &ClientSide) -> Value {
 }
 
 /// What the adapter tells clients about the agent, from the agent's
-/// `initialize` result: what it can do, as it advertised it. `login` are
-/// the terminal methods that sign it in, which the agent's own methods do
-/// not give.
+/// `initialize` result: what it can do, as it advertised it, and the
+/// sign-in methods it runs itself. `login` are terminal methods that sign it
+/// in besides; the agent's own terminal methods are left out, as a client
+/// would run them with acp-adapter's program rather than the agent's.
 pub fn describe(
     result: &Value,
     login: Vec<AuthMethodTerminal>,
@@ -632,6 +678,12 @@ pub fn describe(
         .as_str()
         .or_else(|| agent["name"].as_str())
         .unwrap_or("ACP agent");
+    let own = result["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|method| serde_json::from_value::<AuthMethod>(method.clone()).ok())
+        .filter(|method| matches!(method, AuthMethod::Agent(_)));
     Ok(AgentInfo {
         name: CLIENT_NAME.into(),
         title: Some(format!("{named} (acp-adapter)")),
@@ -639,7 +691,9 @@ pub fn describe(
         load_session: capabilities["loadSession"] == true,
         image: capabilities["promptCapabilities"]["image"] == true,
         embedded_context: capabilities["promptCapabilities"]["embeddedContext"] == true,
-        auth_methods: login.into_iter().map(AuthMethod::Terminal).collect(),
+        auth_methods: own
+            .chain(login.into_iter().map(AuthMethod::Terminal))
+            .collect(),
         logout: capabilities["auth"]["logout"].is_object(),
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,

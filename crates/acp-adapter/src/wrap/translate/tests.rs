@@ -253,6 +253,87 @@ fn an_agent_that_refuses_the_session_refuses_it_with_its_own_error() {
     assert_eq!(error.code, crate::acp::Error::auth_required().code);
 }
 
+fn signed_in(load: Option<&str>) -> Translation {
+    Translation::new(Start {
+        load: load.map(SessionId::new),
+        sign_in: Some(json!({ "methodId": "gemini-api-key", "_meta": { "api-key": "k" } })),
+        ..Start::default()
+    })
+}
+
+const NOT_SIGNED_IN: &str =
+    r#"{"code":-32000,"message":"Gemini API key is missing or not configured."}"#;
+
+#[test]
+fn a_session_refused_as_not_signed_in_gets_the_client_s_sign_in_and_is_asked_again() {
+    for (load, method) in [(None, "session/new"), (Some("s1"), "session/load")] {
+        let mut translation = signed_in(load);
+        translation.begin();
+        let asked = translation.message(&initialized(json!({ "loadSession": true })));
+        assert_eq!(asked.send[0]["method"], method);
+        let refused = asked.send[0]["id"].clone();
+        let step = translation.message(&json!({ "jsonrpc": "2.0", "id": refused,
+            "error": serde_json::from_str::<Value>(NOT_SIGNED_IN).unwrap() }));
+        assert!(step.opened.is_none(), "{method}: not refused yet");
+        assert_eq!(step.send[0]["method"], "authenticate");
+        assert_eq!(
+            step.send[0]["params"],
+            json!({ "methodId": "gemini-api-key", "_meta": { "api-key": "k" } })
+        );
+        let signing_in = step.send[0]["id"].clone();
+        let step =
+            translation.message(&json!({ "jsonrpc": "2.0", "id": signing_in, "result": {} }));
+        assert_eq!(step.send[0]["method"], method, "asked again");
+        let again = step.send[0]["id"].clone();
+        let result = if load.is_some() {
+            json!(null)
+        } else {
+            json!({ "sessionId": "s1" })
+        };
+        let step = translation.message(&json!({ "jsonrpc": "2.0", "id": again, "result": result }));
+        assert!(matches!(step.opened, Some(Ok(_))), "{method}");
+    }
+}
+
+#[test]
+fn the_sign_in_is_sent_again_once_and_its_failure_refuses_the_session() {
+    let mut translation = signed_in(None);
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "error": serde_json::from_str::<Value>(NOT_SIGNED_IN).unwrap() }));
+    let signing_in = step.send[0]["id"].clone();
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": signing_in,
+        "error": { "code": -32000, "message": "API key not valid" } }));
+    let error = step.opened.expect("answered").expect_err("refused");
+    assert_eq!(error.message, "API key not valid");
+
+    let mut translation = signed_in(None);
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "error": serde_json::from_str::<Value>(NOT_SIGNED_IN).unwrap() }));
+    let signing_in = step.send[0]["id"].clone();
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": signing_in, "result": {} }));
+    let again = step.send[0]["id"].clone();
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": again,
+        "error": serde_json::from_str::<Value>(NOT_SIGNED_IN).unwrap() }));
+    assert!(step.send.is_empty(), "not signed in a second time");
+    let error = step.opened.expect("answered").expect_err("refused");
+    assert_eq!(error.code, crate::acp::Error::auth_required().code);
+}
+
+#[test]
+fn a_session_refused_for_another_reason_is_not_signed_in_again() {
+    let mut translation = signed_in(None);
+    translation.begin();
+    translation.message(&initialized(json!({})));
+    let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 1,
+        "error": { "code": -32603, "message": "Internal error" } }));
+    assert!(step.send.is_empty());
+    assert!(matches!(step.opened, Some(Err(_))));
+}
+
 #[test]
 fn a_loaded_session_keeps_what_the_agent_replayed_as_its_history_with_message_ids() {
     let mut translation = Translation::with_ids(
@@ -576,6 +657,31 @@ fn the_agent_is_described_from_what_it_advertises() {
     let info = describe(&goose, Vec::new()).expect("described");
     assert_eq!(info.title.as_deref(), Some("goose (acp-adapter)"));
     assert!(info.list_sessions && !info.logout && !info.image);
+}
+
+#[test]
+fn the_agent_s_own_sign_in_methods_are_described_before_the_given_logins_and_its_terminal_ones_left_out()
+ {
+    let agent = json!({
+        "protocolVersion": 1,
+        "authMethods": [
+            { "id": "oauth-personal", "name": "Log in with Google" },
+            { "id": "own", "name": "Own terminal", "type": "terminal", "args": ["--login"] },
+            { "id": "gemini-api-key", "name": "Gemini API key",
+              "_meta": { "api-key": { "provider": "google" } } },
+        ],
+        "agentCapabilities": {},
+    });
+    let login = AuthMethodTerminal::new("login", "Log in");
+    let info = describe(&agent, vec![login]).expect("described");
+    let ids: Vec<&str> = info
+        .auth_methods
+        .iter()
+        .map(|method| method.id().0.as_ref())
+        .collect();
+    assert_eq!(ids, ["oauth-personal", "gemini-api-key", "login"]);
+    assert!(matches!(&info.auth_methods[1], AuthMethod::Agent(method)
+        if method.meta.as_ref().is_some_and(|meta| meta.contains_key("api-key"))));
 }
 
 #[test]

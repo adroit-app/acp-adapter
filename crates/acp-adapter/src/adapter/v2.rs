@@ -480,7 +480,8 @@ impl<B: Backend> State<B> {
                 )),
                 v1::AuthMethod::Agent(method) => Some(v2::AuthMethod::Agent(
                     v2::AuthMethodAgent::new(method.id.0.to_string(), method.name)
-                        .description(method.description),
+                        .description(method.description)
+                        .meta(method.meta),
                 )),
                 _ => None,
             })

@@ -102,9 +102,15 @@ fn opencode_is_described_from_what_it_advertises() {
     assert_eq!(info.title.as_deref(), Some("OpenCode (acp-adapter)"));
     assert!(info.load_session && info.list_sessions && info.image && info.embedded_context);
     assert!(!info.logout && !info.set_title);
-    assert!(
-        info.auth_methods.is_empty(),
-        "its own sign-in is not offered"
+    let own: Vec<_> = info
+        .auth_methods
+        .iter()
+        .map(|method| method.id().0.to_string())
+        .collect();
+    assert_eq!(
+        own,
+        ["opencode-login"],
+        "the backend for OpenCode leaves it out"
     );
 }
 

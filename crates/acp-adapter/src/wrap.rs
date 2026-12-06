@@ -14,11 +14,11 @@ pub mod translate;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::acp::v1::schema::{AuthMethodTerminal, SessionInfo};
+use crate::acp::v1::schema::{AuthMethod, AuthMethodId, AuthMethodTerminal, Meta, SessionInfo};
 use crate::acp::{AcpAgent, AcpAgentConfig, BoxFuture};
 use crate::adapter::{
     Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
@@ -43,9 +43,8 @@ pub struct WrapConfig {
     pub program: PathBuf,
     /// The arguments that make it speak ACP on its stdio.
     pub args: Vec<OsString>,
-    /// The terminal methods that sign the agent in, offered to clients that
-    /// run them. None by default: the agent's own sign-in methods run inside
-    /// its ACP connection, which the adapter does not pass on.
+    /// Terminal methods that sign the agent in, offered to clients that run
+    /// them beside the methods the agent runs itself. None by default.
     pub login_methods: Vec<AuthMethodTerminal>,
 }
 
@@ -67,6 +66,9 @@ impl WrapConfig {
 pub struct WrapBackend {
     launch: Arc<dyn Launch>,
     info: AgentInfo,
+    /// The `authenticate` parameters of the last sign-in that succeeded,
+    /// until a sign-out.
+    signed_in: Arc<Mutex<Option<Value>>>,
 }
 
 /// The ACP Agent for the agent `config` runs. The agent is started once
@@ -98,7 +100,20 @@ impl WrapBackend {
         let described =
             process::call(launch.as_ref(), &std::env::temp_dir(), None, json!(null)).await?;
         let info = translate::describe(&described, login_methods)?;
-        Ok(Self { launch, info })
+        Ok(Self {
+            launch,
+            info,
+            signed_in: Arc::default(),
+        })
+    }
+
+    /// The backend without the sign-in methods the agent runs itself, for
+    /// an agent whose methods only tell the user to sign in elsewhere.
+    pub fn without_own_sign_in(mut self) -> Self {
+        self.info
+            .auth_methods
+            .retain(|method| matches!(method, AuthMethod::Terminal(_)));
+        self
     }
 }
 
@@ -109,6 +124,7 @@ impl Backend for WrapBackend {
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let launch = self.launch.clone();
+        let sign_in = self.signed_in.lock().ok().and_then(|kept| kept.clone());
         Box::pin(async move {
             let start = Start {
                 cwd: open.cwd.clone(),
@@ -116,6 +132,7 @@ impl Backend for WrapBackend {
                 load: open.load.then(|| open.session_id.clone()),
                 replay: open.replay,
                 client: open.client.clone(),
+                sign_in,
             };
             let session = process::open(
                 launch.as_ref(),
@@ -139,6 +156,7 @@ impl Backend for WrapBackend {
 
     fn logout(&self) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
         let launch = self.launch.clone();
+        let signed_in = self.signed_in.clone();
         Box::pin(async move {
             process::call(
                 launch.as_ref(),
@@ -146,8 +164,41 @@ impl Backend for WrapBackend {
                 Some("logout"),
                 json!({}),
             )
-            .await
-            .map(|_| ())
+            .await?;
+            if let Ok(mut kept) = signed_in.lock() {
+                *kept = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn authenticate(
+        &self,
+        method: AuthMethodId,
+        meta: Option<Meta>,
+    ) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
+        let launch = self.launch.clone();
+        let signed_in = self.signed_in.clone();
+        Box::pin(async move {
+            let mut params = json!({ "methodId": method.0 });
+            if let Some(meta) = meta {
+                params["_meta"] = meta.into();
+            }
+            // Signing in runs once, on a connection of its own; a session's
+            // process gets it again only when it refuses as not signed in,
+            // since running it anyway may ask the user again.
+            process::call_within(
+                launch.as_ref(),
+                &std::env::temp_dir(),
+                Some("authenticate"),
+                params.clone(),
+                process::SIGN_IN_TIMEOUT,
+            )
+            .await?;
+            if let Ok(mut kept) = signed_in.lock() {
+                *kept = Some(params);
+            }
+            Ok(())
         })
     }
 

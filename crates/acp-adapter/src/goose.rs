@@ -75,7 +75,11 @@ pub async fn adapter_with(
     launch: impl Launch,
     login_methods: Vec<AuthMethodTerminal>,
 ) -> Result<Adapter<GooseBackend>, crate::acp::Error> {
-    let wrapped = WrapBackend::new(launch, login_methods).await?;
+    // Goose's own method only tells the user to run `goose configure`,
+    // which the terminal login runs.
+    let wrapped = WrapBackend::new(launch, login_methods)
+        .await?
+        .without_own_sign_in();
     Ok(Adapter::new(GooseBackend { wrapped }))
 }
 

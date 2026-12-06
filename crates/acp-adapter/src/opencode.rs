@@ -40,7 +40,19 @@ impl OpenCodeConfig {
 /// The ACP Agent for OpenCode. OpenCode is started once first, to learn
 /// what it advertises; each session then runs it anew.
 pub async fn adapter(config: OpenCodeConfig) -> Result<Adapter<WrapBackend>, crate::acp::Error> {
-    wrap::adapter(config.wrap_config()).await
+    let config = config.wrap_config();
+    // OpenCode's own method only tells the user to run `opencode auth
+    // login` in a terminal.
+    let backend = WrapBackend::new(
+        wrap::process::Command {
+            program: config.program,
+            args: config.args,
+        },
+        config.login_methods,
+    )
+    .await?
+    .without_own_sign_in();
+    Ok(Adapter::new(backend))
 }
 
 #[cfg(test)]

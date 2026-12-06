@@ -39,7 +39,8 @@ impl Backend for SigningIn {
             auth_methods: vec![
                 AuthMethod::Agent(
                     AuthMethodAgent::new("google", "Log in with Google")
-                        .description("A browser opens".to_string()),
+                        .description("A browser opens".to_string())
+                        .meta(json!({ "browser": true }).as_object().cloned().unwrap()),
                 ),
                 AuthMethod::Agent(AuthMethodAgent::new("broken", "Broken")),
                 AuthMethod::Terminal(
@@ -237,6 +238,11 @@ async fn a_v2_client_is_offered_the_agent_s_methods_and_signs_in_through_auth_lo
             .map(|method| method.method_id().0.to_string())
             .collect();
         assert_eq!(offered, ["google", "broken"]);
+        assert_eq!(
+            serde_json::to_value(&init.auth_methods[0]).unwrap()["_meta"],
+            json!({ "browser": true }),
+            "described as the agent describes it"
+        );
         cx.send_request(v2::LoginAuthRequest::new("google"))
             .block_task()
             .await?;

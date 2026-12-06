@@ -24,6 +24,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// process is ended anyway.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long signing in may take: the user finishes it in a browser or
+/// elsewhere the adapter cannot see.
+pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// How the agent is reached: a fresh connection to it each time.
 pub trait Launch: Send + Sync + 'static {
     /// Starts the agent in `cwd`.
@@ -254,6 +258,17 @@ pub async fn call(
     method: Option<&str>,
     params: Value,
 ) -> Result<Value, crate::acp::Error> {
+    call_within(launch, cwd, method, params, CALL_TIMEOUT).await
+}
+
+/// [`call`], given `timeout` to answer in.
+pub async fn call_within(
+    launch: &dyn Launch,
+    cwd: &Path,
+    method: Option<&str>,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, crate::acp::Error> {
     let mut agent = Agent::new(launch.launch(cwd).map_err(not_started)?);
     let calling = async {
         agent
@@ -291,7 +306,7 @@ pub async fn call(
             }
         }
     };
-    let answered = tokio::time::timeout(CALL_TIMEOUT, calling).await;
+    let answered = tokio::time::timeout(timeout, calling).await;
     agent.stop().await;
     let message = match answered {
         Ok(Some(message)) => message,

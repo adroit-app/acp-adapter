@@ -47,6 +47,7 @@ The client is told what the agent advertised, and nothing it did not:
 - `session/list`, when the agent lists sessions: its sessions, as it lists
   them.
 - `logout`, when the agent signs out.
+- The sign-in methods the agent runs itself, as it describes them.
 
 The agent is named by its own title or name, followed by `(acp-adapter)`.
 What is read from `initialize` decides; the agent's name never does.
@@ -92,12 +93,18 @@ is refused as not found.
 - An agent that refuses to open a session, or to run a turn, because it is
   not signed in is answered with its own error: `auth_required` (`-32000`)
   for an agent that says so.
-- The agent's own sign-in methods are not offered to the client. A program
-  embedding the adapter may offer terminal login methods of its own.
+- The sign-in methods the agent runs itself are offered to every client.
+  `authenticate` (`auth/login` on v2) with one of them runs it on the agent,
+  with the `_meta` the client sent, and is answered as the agent answered.
+  The agent's own terminal methods are not offered; a program embedding the
+  adapter may offer terminal login methods of its own.
+- A session opened after a sign-in uses it as the agent kept it. When the
+  agent still refuses to open the session as not signed in, the client's
+  last sign-in is run again for that session once, so what the client sent
+  with it, such as an API key, reaches it. Signing out forgets the sign-in.
 
 ## Not supported
 
-- `authenticate`, and the agent's own sign-in methods.
 - Session modes and models apart from config options, including updates
   the agent sends about them, which pass through untouched.
 - `session/set_title`; the agent's title still reaches the client.
