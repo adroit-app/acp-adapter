@@ -32,6 +32,9 @@ as it starts any ACP agent.
   terminal it runs in and exits as the configuration did. These are the
   arguments of the login method `acp-adapter goose` offers clients, and
   set Goose up even when appended after `-- <goose args>…`.
+- `acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]`
+  serves OpenCode through `opencode acp`, as [opencode.md](opencode.md)
+  describes. Arguments after `--` go to `opencode acp`.
 - `acp-adapter acp -- <command> <args>…` runs an agent that speaks ACP
   itself behind the adapter, as [acp.md](acp.md) describes, such as
   `acp-adapter acp -- gemini --experimental-acp`.

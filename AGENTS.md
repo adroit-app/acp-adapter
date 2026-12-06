@@ -83,6 +83,7 @@ Scoped Commits:
 | `goose` | `crates/acp-adapter/src/goose/`, Goose |
 | `pi` | `crates/acp-adapter/src/pi/`, Pi |
 | `wrap` | `crates/acp-adapter/src/wrap/`, agents that already speak ACP |
+| `opencode` | `crates/acp-adapter/src/opencode.rs`, OpenCode |
 | `lib` | the rest of `crates/acp-adapter/` |
 | `cli` | `crates/acp-adapter-cli/` |
 | `docs` | `docs/concept.md`, `README.md`, `AGENTS.md`, `LICENSE` |

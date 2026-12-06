@@ -8,6 +8,7 @@ use acp_adapter::acp::{Client, ConnectTo, Stdio};
 use acp_adapter::claude::{self, ClaudeConfig};
 use acp_adapter::codex::{self, CodexConfig};
 use acp_adapter::goose::{self, GooseConfig};
+use acp_adapter::opencode::OpenCodeConfig;
 use acp_adapter::pi::{self, PiConfig};
 use clap::{Parser, Subcommand};
 
@@ -81,6 +82,16 @@ enum Agent {
         #[arg(long, requires = "login")]
         device_auth: bool,
         /// More arguments for Codex, before `app-server`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// OpenCode, which speaks ACP itself (`opencode acp`).
+    #[command(name = "opencode")]
+    OpenCode {
+        /// The `opencode` program.
+        #[arg(long, default_value = "opencode")]
+        opencode: PathBuf,
+        /// More arguments for `opencode acp`.
         #[arg(last = true)]
         args: Vec<OsString>,
     },
@@ -223,6 +234,13 @@ async fn main() -> ExitCode {
                 .await
                 .map_or_else(ended, Ok)
         }
+        (false, Some(Agent::OpenCode { opencode: program, args })) => {
+            let config = OpenCodeConfig { program, args };
+            match acp_adapter::opencode::adapter(config).await {
+                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         (false, Some(Agent::Acp { command })) => {
             let (program, args) = command.split_first().expect("required by clap");
             match acp_adapter::wrap::adapter(acp_adapter::WrapConfig::new(program, args.iter().cloned())).await {
@@ -269,7 +287,7 @@ async fn main() -> ExitCode {
                 .map_or_else(ended, Ok)
         }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -437,6 +455,30 @@ mod tests {
         assert!(matches!(
             cli.agent,
             Some(Agent::Goose { login: true, args, .. }) if args == ["--with-builtin", "developer"]
+        ));
+    }
+
+    #[test]
+    fn opencode_takes_its_program_and_the_arguments_after_a_double_dash() {
+        let cli = Cli::try_parse_from([
+            "acp-adapter",
+            "opencode",
+            "--opencode",
+            "/opt/opencode",
+            "--",
+            "--print-logs",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.agent,
+            Some(Agent::OpenCode { opencode, args })
+                if opencode == std::path::Path::new("/opt/opencode") && args == ["--print-logs"]
+        ));
+        let bare = Cli::try_parse_from(["acp-adapter", "opencode"]).unwrap();
+        assert!(matches!(
+            bare.agent,
+            Some(Agent::OpenCode { opencode, args })
+                if opencode == std::path::Path::new("opencode") && args.is_empty()
         ));
     }
 

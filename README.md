@@ -54,7 +54,8 @@ installed and signed in. `acp-adapter codex` needs
 [Codex](https://github.com/openai/codex) 0.163.0 or newer, installed and
 signed in.
 `acp-adapter pi` needs [Pi](https://pi.dev) installed, with a model
-provider set up.
+provider set up. `acp-adapter opencode` needs
+[OpenCode](https://opencode.ai) installed.
 
 ## Usage
 
@@ -62,6 +63,7 @@ provider set up.
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
 acp-adapter codex [--model <model>] [--resume <thread>] [-- <codex args>…]
 acp-adapter goose [-- <goose args>…]
+acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]
 acp-adapter acp -- <agent that speaks ACP> <its arguments>…   # e.g. gemini --experimental-acp
 acp-adapter pi [--model <model>] [--thinking <level>] [--session-dir <dir>] [-- <pi args>…]
 acp-adapter --wrap -- <agent that already speaks ACP>…
