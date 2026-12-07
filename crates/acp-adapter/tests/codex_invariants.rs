@@ -200,6 +200,7 @@ fn rig() -> Rig {
             SessionId::new("thr-1"),
             ClientView {
                 subagents: true,
+                compaction: true,
                 protocol: Protocol::V2,
             },
         ),

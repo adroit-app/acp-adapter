@@ -125,6 +125,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
         SessionId::new("s"),
         ClientView {
             subagents: true,
+            compaction: true,
             protocol,
         },
     );

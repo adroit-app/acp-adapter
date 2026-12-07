@@ -84,7 +84,7 @@ fn a_subagent_s_work_goes_to_its_child_session_and_an_overloaded_turn_fails() {
 }
 
 #[test]
-fn a_transcript_replays_the_conversation_the_user_had() {
+fn a_transcript_replays_the_conversation_the_user_had_and_its_compactions() {
     let jsonl = std::fs::read_to_string(fixture("transcript.jsonl")).unwrap();
     let history = transcript::read(&SessionId::new("s1"), Path::new("/work"), &jsonl);
     let mut records: Vec<Value> = history

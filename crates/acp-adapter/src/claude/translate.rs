@@ -12,11 +12,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
-    AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, ContentBlock, ContentChunk,
-    Cost, EmbeddedResourceResource, IdleStateUpdate, MessageId, Meta, PermissionOption,
-    PermissionOptionKind, Plan, RunningStateUpdate, SessionId, SessionUpdate, StateUpdate,
-    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    UnstructuredCommandInput, UsageUpdate,
+    AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, CompactionStatus,
+    CompactionUpdate, ContentBlock, ContentChunk, Cost, EmbeddedResourceResource, IdleStateUpdate,
+    MessageId, Meta, PermissionOption, PermissionOptionKind, Plan, RunningStateUpdate, SessionId,
+    SessionUpdate, StateUpdate, StopReason, SubagentUpdate, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, UnstructuredCommandInput, UsageUpdate,
 };
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{
@@ -123,6 +123,20 @@ pub struct Claude {
     /// Whether Claude Code was asked for the usage limits and has not
     /// answered.
     usage_asked: bool,
+    /// Where the latest compaction of the conversation stands.
+    compaction: Option<Compaction>,
+    /// How many compactions were given an id of the adapter's own.
+    compactions: u64,
+}
+
+/// Where a compaction stands, as far as Claude Code has said.
+#[derive(Debug)]
+enum Compaction {
+    Running(String),
+    /// Claude Code said it succeeded; its boundary is still to come.
+    Succeeded(String),
+    /// Its boundary came; its summary may follow.
+    Bounded(String),
 }
 
 /// What a control request written to Claude Code asked.
@@ -190,6 +204,8 @@ impl Claude {
             clock,
             account: None,
             usage_asked: false,
+            compaction: None,
+            compactions: 0,
         }
     }
 
@@ -533,11 +549,12 @@ impl Claude {
         self.pending.clear();
         self.in_turn = false;
         self.forget_process();
+        let mut events = Vec::new();
+        self.abandon_compaction(&mut events);
         if ended_something {
-            vec![AgentEvent::Exited]
-        } else {
-            Vec::new()
+            events.push(AgentEvent::Exited);
         }
+        events
     }
 
     /// Claude Code's process ended before it took the prompts written to it,
@@ -629,10 +646,19 @@ impl Claude {
                     SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
                 ));
             }
+            Some("system") if message["subtype"] == "status" => {
+                self.status(message, &mut events);
+            }
+            Some("system") if message["subtype"] == "compact_boundary" => {
+                self.boundary(message, &mut events);
+            }
             Some("command_lifecycle") if message["state"] == "started" => {
                 if let Some(id) = message["command_uuid"].as_str() {
                     self.taken(id, &mut events);
                 }
+            }
+            Some("user") if message["isCompactSummary"] == true => {
+                self.compact_summary(message, &mut events);
             }
             Some("user") => self.user(message, &mut events),
             Some("stream_event") => self.stream(message, &mut events),
@@ -888,8 +914,133 @@ impl Claude {
         }
     }
 
+    /// An id for a compaction: the uuid of the message that told of it, or
+    /// one of the adapter's own.
+    fn compaction_id(&mut self, message: &Value) -> String {
+        match message["uuid"].as_str() {
+            Some(uuid) => uuid.to_string(),
+            None => {
+                self.compactions += 1;
+                format!("compaction-{}", self.compactions)
+            }
+        }
+    }
+
+    fn compaction_update(&self, update: CompactionUpdate) -> AgentEvent {
+        self.update(
+            self.session.clone(),
+            SessionUpdate::CompactionUpdate(update),
+        )
+    }
+
+    /// Claude Code's status: `compacting` while it compacts, and how the
+    /// compaction ended once it stops.
+    fn status(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let running = match &self.compaction {
+            Some(Compaction::Running(id)) => Some(id.clone()),
+            _ => None,
+        };
+        if message["status"] == "compacting" {
+            // Claude Code repeats the status while it compacts.
+            if running.is_none() {
+                let id = self.compaction_id(message);
+                events.push(self.compaction_update(CompactionUpdate::new(
+                    id.clone(),
+                    CompactionStatus::InProgress,
+                )));
+                self.compaction = Some(Compaction::Running(id));
+            }
+            return;
+        }
+        // A status that does not say how compacting ended, as one telling a
+        // permission mode, leaves it to the boundary or the turn's end.
+        let Some(id) = running else { return };
+        match message["compact_result"].as_str() {
+            Some("success") => {
+                events.push(self.compaction_update(CompactionUpdate::new(
+                    id.clone(),
+                    CompactionStatus::Completed,
+                )));
+                self.compaction = Some(Compaction::Succeeded(id));
+            }
+            Some("failed") => {
+                let error = message["compact_error"].as_str().unwrap_or_default();
+                let update = match error {
+                    "aborted" => CompactionUpdate::new(id, CompactionStatus::Cancelled),
+                    "" => CompactionUpdate::new(id, CompactionStatus::Failed),
+                    error => {
+                        CompactionUpdate::new(id, CompactionStatus::Failed).error(error.to_string())
+                    }
+                };
+                events.push(self.compaction_update(update));
+                self.compaction = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The boundary Claude Code puts where the conversation was compacted.
+    fn boundary(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let id = match self.compaction.take() {
+            Some(Compaction::Succeeded(id)) => id,
+            Some(Compaction::Running(id)) => {
+                events.push(self.compaction_update(CompactionUpdate::new(
+                    id.clone(),
+                    CompactionStatus::Completed,
+                )));
+                id
+            }
+            Some(Compaction::Bounded(_)) | None => {
+                let id = self.compaction_id(message);
+                events.push(self.compaction_update(CompactionUpdate::new(
+                    id.clone(),
+                    CompactionStatus::Completed,
+                )));
+                id
+            }
+        };
+        self.compaction = Some(Compaction::Bounded(id));
+    }
+
+    /// The summary the compacted conversation goes on from, which Claude
+    /// Code records as a user message the user never wrote.
+    fn compact_summary(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let id = match self.compaction.take() {
+            Some(Compaction::Running(id) | Compaction::Succeeded(id) | Compaction::Bounded(id)) => {
+                id
+            }
+            None => self.compaction_id(message),
+        };
+        let summary: Vec<ContentBlock> = match &message["message"]["content"] {
+            Value::String(text) => vec![ContentBlock::from(text.clone())],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .map(|text| ContentBlock::from(text.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        events.push(self.compaction_update(
+            CompactionUpdate::new(id, CompactionStatus::Completed).summary(summary),
+        ));
+    }
+
+    /// A compaction still running when its turn or process ended never
+    /// finished.
+    fn abandon_compaction(&mut self, events: &mut Vec<AgentEvent>) {
+        if let Some(Compaction::Running(id)) = &self.compaction {
+            events.push(self.compaction_update(CompactionUpdate::new(
+                id.clone(),
+                CompactionStatus::Cancelled,
+            )));
+            self.compaction = None;
+        }
+    }
+
     fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
         self.in_turn = false;
+        self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
             models
                 .values()

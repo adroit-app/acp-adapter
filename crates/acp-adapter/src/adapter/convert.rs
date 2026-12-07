@@ -178,4 +178,33 @@ mod tests {
             "<instructions>"
         );
     }
+
+    #[test]
+    fn a_compaction_and_its_summary_keep_their_shape() {
+        let compaction = v1::SessionUpdate::CompactionUpdate(
+            v1::CompactionUpdate::new("c1", v1::CompactionStatus::Completed)
+                .summary(vec!["summary".to_string().into()]),
+        );
+        assert_eq!(
+            serde_json::to_value(update(&compaction).expect("converted")).unwrap(),
+            json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+                "summary": [{ "type": "text", "text": "summary" }],
+            })
+        );
+        let chunk = v1::SessionUpdate::CompactionSummaryChunk(v1::CompactionSummaryChunk::new(
+            "c1",
+            "more".to_string().into(),
+        ));
+        assert_eq!(
+            serde_json::to_value(update(&chunk).expect("converted")).unwrap(),
+            json!({
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "c1",
+                "content": { "type": "text", "text": "more" },
+            })
+        );
+    }
 }

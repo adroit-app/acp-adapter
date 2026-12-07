@@ -308,9 +308,11 @@ struct State<B> {
     next_request: u64,
 }
 
-/// v2's subagent sessions need no capability, so every v2 client takes them.
+/// v2's subagent sessions and compactions need no capability, so every v2
+/// client takes them.
 const VIEW: ClientView = ClientView {
     subagents: true,
+    compaction: true,
     protocol: Protocol::V2,
 };
 

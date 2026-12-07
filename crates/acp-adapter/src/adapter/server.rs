@@ -751,6 +751,10 @@ impl<B: Backend> State<B> {
         let capabilities = &request.client_capabilities;
         self.view = ClientView {
             subagents: capabilities.subagents.is_some(),
+            compaction: capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.compaction.is_some()),
             protocol: Protocol::V1,
         };
         self.client = ClientSide::new(

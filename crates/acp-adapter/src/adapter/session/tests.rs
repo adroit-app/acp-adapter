@@ -780,6 +780,7 @@ fn v2() -> Session {
         SessionId::new("s"),
         ClientView {
             subagents: true,
+            compaction: true,
             protocol: Protocol::V2,
         },
     )
@@ -1169,4 +1170,40 @@ fn options_the_agent_changes_on_its_own_are_told_as_an_update() {
             update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(thinking("high"))),
         }]
     );
+}
+
+#[test]
+fn compactions_are_told_only_to_a_client_that_takes_them() {
+    use agent_client_protocol::v1::schema::{
+        CompactionStatus, CompactionSummaryChunk, CompactionUpdate,
+    };
+    let updates = [
+        SessionUpdate::CompactionUpdate(CompactionUpdate::new("c1", CompactionStatus::Completed)),
+        SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+            "c1",
+            ContentBlock::from("summary".to_string()),
+        )),
+    ];
+    for compaction in [false, true] {
+        let mut session = Session::new(
+            SessionId::new("s"),
+            ClientView {
+                compaction,
+                ..ClientView::default()
+            },
+        );
+        for update in &updates {
+            let effects = session.agent(AgentEvent::Update {
+                session: SessionId::new("s"),
+                update: update.clone(),
+            });
+            let told = effects
+                == [Effect::Update {
+                    session: SessionId::new("s"),
+                    update: update.clone(),
+                }];
+            assert_eq!(told, compaction, "{update:?} with compaction {compaction}");
+            assert!(told || effects.is_empty());
+        }
+    }
 }

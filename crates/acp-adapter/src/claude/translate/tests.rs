@@ -1429,3 +1429,208 @@ fn a_refused_usage_request_tells_nothing_and_a_process_that_ended_is_asked_again
     claude.message(&rate_limit_event());
     assert_eq!(claude.to_write(), [crate::claude::usage::request()]);
 }
+
+fn compaction(id: &str, status: CompactionStatus) -> (String, SessionUpdate) {
+    (
+        "s".into(),
+        SessionUpdate::CompactionUpdate(CompactionUpdate::new(id.to_string(), status)),
+    )
+}
+
+fn status(status: Value) -> Value {
+    json!({ "type": "system", "subtype": "status", "status": status, "uuid": "st1", "session_id": "s" })
+}
+
+fn boundary(uuid: &str) -> Value {
+    json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": uuid, "session_id": "s",
+        "compact_metadata": { "trigger": "auto", "pre_tokens": 180_000 },
+    })
+}
+
+fn compact_summary(uuid: &str, content: Value) -> Value {
+    json!({
+        "type": "user", "uuid": uuid, "isCompactSummary": true, "isVisibleInTranscriptOnly": true,
+        "message": { "role": "user", "content": content },
+    })
+}
+
+#[test]
+fn compacting_is_a_compaction_in_progress_and_its_boundary_the_same_compaction_completed() {
+    let mut claude = claude();
+    let started = claude.message(&status(json!("compacting")));
+    assert_eq!(
+        updates(&started),
+        [compaction("st1", CompactionStatus::InProgress)]
+    );
+    // Claude Code repeats the status while it compacts.
+    let mut again = status(json!("compacting"));
+    again["uuid"] = json!("st2");
+    assert!(claude.message(&again).is_empty());
+    let finished = claude.message(&boundary("b1"));
+    assert_eq!(
+        updates(&finished),
+        [compaction("st1", CompactionStatus::Completed)]
+    );
+}
+
+#[test]
+fn a_boundary_without_a_compaction_in_progress_is_a_compaction_completed() {
+    let mut claude = claude();
+    let events = claude.message(&boundary("b1"));
+    assert_eq!(
+        updates(&events),
+        [compaction("b1", CompactionStatus::Completed)]
+    );
+}
+
+#[test]
+fn a_compaction_claude_code_says_succeeded_is_completed_once_whatever_its_boundary() {
+    let mut claude = claude();
+    claude.message(&status(json!("compacting")));
+    let mut succeeded = status(Value::Null);
+    succeeded["compact_result"] = json!("success");
+    assert_eq!(
+        updates(&claude.message(&succeeded)),
+        [compaction("st1", CompactionStatus::Completed)]
+    );
+    assert!(claude.message(&boundary("b1")).is_empty());
+    let summary = claude.message(&compact_summary("u1", json!("The summary")));
+    assert_eq!(
+        updates(&summary),
+        [(
+            "s".into(),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("st1", CompactionStatus::Completed)
+                    .summary(vec![ContentBlock::from("The summary".to_string())])
+            )
+        )]
+    );
+}
+
+#[test]
+fn a_compaction_claude_code_says_failed_fails_with_its_error() {
+    let mut claude = claude();
+    claude.message(&status(json!("compacting")));
+    let mut failed = status(Value::Null);
+    failed["compact_result"] = json!("failed");
+    failed["compact_error"] = json!("Not enough messages to compact");
+    assert_eq!(
+        updates(&claude.message(&failed)),
+        [(
+            "s".into(),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("st1", CompactionStatus::Failed)
+                    .error("Not enough messages to compact".to_string())
+            )
+        )]
+    );
+}
+
+#[test]
+fn a_compaction_aborted_is_cancelled() {
+    let mut claude = claude();
+    claude.message(&status(json!("compacting")));
+    let mut aborted = status(Value::Null);
+    aborted["compact_result"] = json!("failed");
+    aborted["compact_error"] = json!("aborted");
+    assert_eq!(
+        updates(&claude.message(&aborted)),
+        [compaction("st1", CompactionStatus::Cancelled)]
+    );
+}
+
+#[test]
+fn a_status_that_does_not_say_how_compacting_ended_leaves_it_in_progress() {
+    let mut claude = claude();
+    claude.message(&status(json!("compacting")));
+    let mut mode = status(Value::Null);
+    mode["permissionMode"] = json!("default");
+    assert!(claude.message(&mode).is_empty());
+    assert_eq!(
+        updates(&claude.message(&boundary("b1"))),
+        [compaction("st1", CompactionStatus::Completed)]
+    );
+}
+
+#[test]
+fn a_compaction_still_in_progress_when_the_turn_ends_is_cancelled() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "/compact");
+    claude.message(&status(json!("compacting")));
+    let ended = claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
+    }));
+    assert_eq!(
+        updates(&ended),
+        [compaction("st1", CompactionStatus::Cancelled)]
+    );
+    // The next compaction is a new one.
+    let mut next = status(json!("compacting"));
+    next["uuid"] = json!("st2");
+    assert_eq!(
+        updates(&claude.message(&next)),
+        [compaction("st2", CompactionStatus::InProgress)]
+    );
+}
+
+#[test]
+fn the_summary_after_a_boundary_is_that_compaction_s_summary_not_the_user_s_words() {
+    let mut claude = claude();
+    claude.message(&boundary("b1"));
+    let summary = claude.message(&compact_summary(
+        "u1",
+        json!([{ "type": "text", "text": "This session is being continued" }]),
+    ));
+    assert_eq!(
+        summary,
+        [AgentEvent::Update {
+            session: SessionId::new("s"),
+            update: SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("b1", CompactionStatus::Completed).summary(vec![
+                    ContentBlock::from("This session is being continued".to_string())
+                ])
+            ),
+        }]
+    );
+}
+
+#[test]
+fn a_summary_replayed_back_is_not_a_prompt_taken() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    let mut summary = compact_summary("p1", json!("The summary"));
+    summary["isReplay"] = json!(true);
+    let events = claude.message(&summary);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, AgentEvent::Taken { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        updates(&events),
+        [(
+            "s".into(),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("p1", CompactionStatus::Completed)
+                    .summary(vec![ContentBlock::from("The summary".to_string())])
+            )
+        )]
+    );
+}
+
+#[test]
+fn a_compaction_in_progress_when_claude_code_ends_is_cancelled() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "/compact");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    claude.message(&status(json!("compacting")));
+    let ended = claude.exited();
+    assert_eq!(
+        updates(&ended),
+        [compaction("st1", CompactionStatus::Cancelled)]
+    );
+    assert_eq!(ended.last(), Some(&AgentEvent::Exited));
+}

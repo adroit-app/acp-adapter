@@ -35,6 +35,8 @@ pub struct RequestId(pub u64);
 pub struct ClientView {
     /// The client takes subagent sessions (`clientCapabilities.subagents`).
     pub subagents: bool,
+    /// The client takes compactions (`clientCapabilities.session.compaction`).
+    pub compaction: bool,
     /// The ACP version the client speaks, which decides when a prompt is
     /// answered and whether foreground state is told.
     pub protocol: Protocol,
@@ -714,6 +716,14 @@ impl Session {
         session: SessionId,
         update: SessionUpdate,
     ) -> Option<(SessionId, SessionUpdate)> {
+        if !self.view.compaction
+            && matches!(
+                update,
+                SessionUpdate::CompactionUpdate(_) | SessionUpdate::CompactionSummaryChunk(_)
+            )
+        {
+            return None;
+        }
         if self.view.subagents {
             return Some((session, update));
         }

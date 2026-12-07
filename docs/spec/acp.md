@@ -87,6 +87,8 @@ they are all taken, a prompt's links reach the agent unread.
 - The agent's updates as it sends them: its text and thoughts, tool calls
   with their kinds and titles, plans, available commands, usage. What the
   agent says while a new session opens is told once the session is open.
+  Its compactions reach a v1 client only when it advertises
+  `session.compaction`, and every v2 client.
 - Every message chunk under a message id: the agent's own, or, where it
   gives none, one acp-adapter assigns, shared by the chunks of one message.
 - The prompt as acp-adapter tells it, not as the agent repeats it during the

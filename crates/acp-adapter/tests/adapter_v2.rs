@@ -190,6 +190,17 @@ impl Backend for Scripted {
                                 .message_id(MessageId::new(format!("reply-{id}"))),
                         ),
                     });
+                    if text == "compact" {
+                        let _ = events.send(AgentEvent::Update {
+                            session: session.clone(),
+                            update: SessionUpdate::CompactionUpdate(
+                                acp_adapter::acp::v1::schema::CompactionUpdate::new(
+                                    "c1",
+                                    acp_adapter::acp::v1::schema::CompactionStatus::Completed,
+                                ),
+                            ),
+                        });
+                    }
                     if text == "chunks" {
                         let _ = events.send(AgentEvent::Update {
                             session: session.clone(),
@@ -429,6 +440,32 @@ async fn the_commands_an_agent_offers_as_a_session_opens_reach_a_v2_client() {
         .expect("the commands reach the client");
     assert_eq!(commands["availableCommands"][0]["name"], "review");
     assert_eq!(commands["availableCommands"][0]["type"], "command");
+}
+
+#[tokio::test]
+async fn a_v2_client_is_told_compactions_without_advertising_them() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "compact"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let compaction = seen
+        .iter()
+        .find(|update| update["sessionUpdate"] == "compaction_update")
+        .expect("the compaction reaches the client");
+    assert_eq!(compaction["compactionId"], "c1");
+    assert_eq!(compaction["status"], "completed");
 }
 
 #[tokio::test]

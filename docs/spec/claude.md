@@ -58,6 +58,12 @@ linked file does.
 - A subagent's work in a child session of its own, for a client that
   advertises `subagents`; otherwise its tool calls show on the session.
 - Context usage and cost after each turn.
+- Each compaction of the conversation, automatic or by `/compact`: in
+  progress while Claude Code compacts, then completed, failed or cancelled,
+  with the summary the conversation goes on from. A loaded or forked
+  conversation replays its compactions where they happened, and a summary
+  never shows as the user's message. A v1 client is told compactions only
+  when it advertises `session.compaction`; every v2 client is told them.
 - The title Claude Code gives the conversation, or the one the user gave
   it, as the session's title: when a session is loaded and after each turn.
   A title the client sets is recorded as Claude Code records a rename, so

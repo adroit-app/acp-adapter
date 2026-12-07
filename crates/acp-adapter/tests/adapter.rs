@@ -7,6 +7,7 @@ use std::time::Duration;
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
     AuthCapabilities, AuthMethod, AuthMethodTerminal, CancelNotification, ClientCapabilities,
+    ClientSessionCapabilities, CompactionCapabilities, CompactionStatus, CompactionUpdate,
     ContentBlock, ContentChunk, InitializeRequest, LogoutRequest, NewSessionRequest,
     PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
@@ -170,6 +171,15 @@ impl Backend for Scripted {
                                 format!("echo: {text}").into(),
                             )),
                         });
+                        if text == "compact" {
+                            let _ = events.send(AgentEvent::Update {
+                                session: session.clone(),
+                                update: SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                                    "c1",
+                                    CompactionStatus::Completed,
+                                )),
+                            });
+                        }
                         if text == "usage" {
                             let _ = events.send(AgentEvent::UsageLimits(five_hours_used(42.0)));
                         }
@@ -691,6 +701,65 @@ async fn a_client_that_runs_terminal_logins_is_offered_the_agent_s_login_and_log
         .await
         .expect("timed out")
         .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn compactions_reach_only_a_client_that_advertises_them() {
+    for advertised in [false, true] {
+        let (backend, _) = scripted(false);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let seen = updates.clone();
+        let mut capabilities = ClientCapabilities::new();
+        if advertised {
+            capabilities = capabilities.session(
+                ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()),
+            );
+        }
+        let client = Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    seen.lock().unwrap().push(notification);
+                    Ok(())
+                },
+                acp_adapter::acp::on_receive_notification!(),
+            )
+            .connect_with(Adapter::new(backend), async move |cx| {
+                cx.send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+                )
+                .block_task()
+                .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new("/tmp"))
+                    .block_task()
+                    .await?;
+                cx.send_request(PromptRequest::new(
+                    session.session_id,
+                    vec!["compact".into()],
+                ))
+                .block_task()
+                .await?;
+                Ok(())
+            });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+        let compactions = updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|notification| {
+                matches!(notification.update, SessionUpdate::CompactionUpdate(_))
+            })
+            .count();
+        assert_eq!(
+            compactions,
+            usize::from(advertised),
+            "advertised: {advertised}"
+        );
+    }
 }
 
 #[tokio::test]

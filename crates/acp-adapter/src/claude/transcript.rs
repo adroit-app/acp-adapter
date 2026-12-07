@@ -105,6 +105,12 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
             continue;
         }
         match entry["type"].as_str() {
+            Some("system") if entry["subtype"] == "compact_boundary" => {
+                collect(&mut history, claude.message(&entry));
+            }
+            Some("user") if entry["isCompactSummary"] == true => {
+                collect(&mut history, claude.message(&entry));
+            }
             Some("user") => {
                 let content = &entry["message"]["content"];
                 let mut chunks = Vec::new();
@@ -324,6 +330,8 @@ pub fn title_entry(session: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::schema::MaybeUndefined;
+    use crate::acp::v1::schema::CompactionStatus;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -559,6 +567,79 @@ mod tests {
         .join("\n");
         let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
         assert_eq!(history.prompts, [PromptId("u3".into())]);
+        assert_eq!(history.updates.len(), 1);
+    }
+
+    fn compactions(
+        history: &History,
+    ) -> Vec<(String, CompactionStatus, Option<Vec<ContentBlock>>)> {
+        history
+            .updates
+            .iter()
+            .filter_map(|(_, update)| match update {
+                SessionUpdate::CompactionUpdate(update) => Some((
+                    update.compaction_id.0.to_string(),
+                    update.status.clone(),
+                    match &update.summary {
+                        MaybeUndefined::Value(summary) => Some(summary.clone()),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_compaction_is_replayed_with_its_summary_and_the_summary_is_no_prompt() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","uuid":"b1","compactMetadata":{"trigger":"auto","preTokens":180000}}"#,
+            r#"{"type":"user","uuid":"u2","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued"}}"#,
+            r#"{"type":"user","uuid":"u3","message":{"role":"user","content":"go on"}}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            history.prompts,
+            [PromptId("u1".into()), PromptId("u3".into())]
+        );
+        assert_eq!(
+            compactions(&history),
+            [
+                ("b1".to_string(), CompactionStatus::Completed, None),
+                (
+                    "b1".to_string(),
+                    CompactionStatus::Completed,
+                    Some(vec![ContentBlock::from(
+                        "This session is being continued".to_string()
+                    )])
+                ),
+            ]
+        );
+        assert!(
+            !history.updates.iter().any(|(_, update)| matches!(
+                update,
+                SessionUpdate::UserMessageChunk(chunk)
+                    if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "u2")
+            )),
+            "the summary is not the user's message"
+        );
+    }
+
+    #[test]
+    fn a_summary_without_a_boundary_is_a_compaction_of_its_own() {
+        let jsonl = r#"{"type":"user","uuid":"u2","isCompactSummary":true,"message":{"role":"user","content":[{"type":"text","text":"Summary"}]}}"#;
+        let history = read(&SessionId::new("s"), Path::new("/work"), jsonl);
+        assert!(history.prompts.is_empty());
+        assert_eq!(
+            compactions(&history),
+            [(
+                "u2".to_string(),
+                CompactionStatus::Completed,
+                Some(vec![ContentBlock::from("Summary".to_string())])
+            )]
+        );
         assert_eq!(history.updates.len(), 1);
     }
 }
