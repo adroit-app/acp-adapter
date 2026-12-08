@@ -43,7 +43,7 @@ pub struct ClientView {
 }
 
 /// The ACP version a client speaks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     /// A prompt is answered when its turn ends.
     #[default]
@@ -84,7 +84,8 @@ pub struct Submit {
 }
 
 /// How a prompt request is answered.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Outcome {
     /// The prompt's turn ended, or the prompt was dropped before it ran
     /// ([`StopReason::Cancelled`]).
@@ -196,6 +197,7 @@ pub struct Session {
     title: Option<(String, bool)>,
     /// The config options the agent offers, as they last stood.
     config_options: Vec<SessionConfigOption>,
+    configuring: HashSet<ChangeId>,
 }
 
 impl Session {
@@ -214,6 +216,7 @@ impl Session {
             retries: HashMap::new(),
             title: None,
             config_options: Vec::new(),
+            configuring: HashSet::new(),
         }
     }
 
@@ -287,6 +290,7 @@ impl Session {
                 result: Err(format!("{} takes no such value", config.0)),
             }];
         }
+        self.configuring.insert(ChangeId(request.0));
         vec![Effect::Agent(AgentCommand::SetConfigOption {
             change: ChangeId(request.0),
             config,
@@ -614,20 +618,26 @@ impl Session {
             AgentEvent::ConfigOptions { options, change } => {
                 self.config_options = options.clone();
                 match change {
-                    Some(change) => effects.push(Effect::Configured {
-                        request: RequestId(change.0),
-                        result: Ok(options),
-                    }),
+                    Some(change) => {
+                        self.configuring.remove(&change);
+                        effects.push(Effect::Configured {
+                            request: RequestId(change.0),
+                            result: Ok(options),
+                        });
+                    }
                     None => effects.push(Effect::Update {
                         session: self.id.clone(),
                         update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
                     }),
                 }
             }
-            AgentEvent::ConfigRefused { change, error } => effects.push(Effect::Configured {
-                request: RequestId(change.0),
-                result: Err(error),
-            }),
+            AgentEvent::ConfigRefused { change, error } => {
+                self.configuring.remove(&change);
+                effects.push(Effect::Configured {
+                    request: RequestId(change.0),
+                    result: Err(error),
+                });
+            }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::Exited => {
                 // The questions went with the process.
@@ -849,3 +859,6 @@ fn prompt_title(prompt: &[ContentBlock]) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+mod checkpoint;
+pub use checkpoint::{Checkpoint, Restoration};

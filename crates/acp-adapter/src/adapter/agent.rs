@@ -14,7 +14,9 @@ use crate::usage::AccountUsage;
 /// The id of one prompt, unique in its session. Agents that record the ids
 /// of user messages are given this one, so a reloaded history names the
 /// same prompts.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct PromptId(pub String);
 
 impl std::fmt::Display for PromptId {
