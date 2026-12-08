@@ -364,7 +364,7 @@ fn a_rejected_or_withdrawn_gate_does_not_let_the_call_run() {
 }
 
 #[test]
-fn an_extension_s_select_is_a_choice_and_its_text_input_is_withdrawn() {
+fn an_extension_s_select_and_text_input_are_answered_by_the_user() {
     let mut pi = opened();
     let asked = pi.message(&json!({
         "type": "extension_ui_request", "id": "u1", "method": "select",
@@ -390,10 +390,17 @@ fn an_extension_s_select_is_a_choice_and_its_text_input_is_withdrawn() {
     let input = pi.message(&json!({
         "type": "extension_ui_request", "id": "u2", "method": "input", "title": "Name?",
     }));
-    assert!(input.events.is_empty());
+    assert!(input.send.is_empty());
+    assert_eq!(input.events.len(), 1);
+    let answered = pi.command(AgentCommand::Answer {
+        ask: AskId("ui-u2".into()),
+        answer: Answer::Chosen {
+            answers: vec![vec!["Alice".into()]],
+        },
+    });
     assert_eq!(
-        input.send,
-        [json!({ "type": "extension_ui_response", "id": "u2", "cancelled": true })]
+        answered.send,
+        [json!({ "type": "extension_ui_response", "id": "u2", "value": "Alice" })]
     );
 }
 
@@ -496,4 +503,14 @@ fn a_failed_command_shows_its_output_and_another_failed_tool_its_reason() {
 fn a_change_to_a_file_that_went_through_keeps_its_diff() {
     let result = json!({ "content": [{ "type": "text", "text": "Successfully replaced" }] });
     assert_eq!(shown(&ended("edit", &json!({}), &result, false)), None);
+}
+
+#[test]
+fn a_free_text_dialog_is_a_question_instead_of_being_cancelled() {
+    let mut pi = Pi::new(SessionId::new("s"), "/work".into());
+    let step = pi.message(&json!({ "type": "extension_ui_request", "id": "name", "method": "input", "title": "Name?" }));
+    assert!(step.send.is_empty());
+    assert!(
+        matches!(&step.events[..], [AgentEvent::Asked { question: Question::Choice { questions, .. }, .. }] if questions[0].options.is_empty())
+    );
 }

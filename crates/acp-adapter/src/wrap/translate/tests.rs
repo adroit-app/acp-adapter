@@ -71,7 +71,7 @@ fn initialize_tells_the_agent_what_the_client_does_for_it() {
     assert_eq!(params["protocolVersion"], 1);
     assert_eq!(
         params["clientCapabilities"],
-        json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": true })
+        json!({ "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": true, "elicitation": { "form": {} } })
     );
 }
 
@@ -959,4 +959,34 @@ fn an_agent_that_forks_is_described_as_forking() {
     assert!(forks.expect("described").fork_session);
     let does_not = describe(&result(json!({ "loadSession": true })), Vec::new());
     assert!(!does_not.expect("described").fork_session);
+}
+
+#[test]
+fn a_native_form_is_carried_with_its_schema_and_answered_under_its_request_id() {
+    let mut t = open();
+    let step = t.message(&json!({ "id": "form-1", "method": "elicitation/create", "params": {
+        "sessionId": "s1", "mode": "form", "message": "Connection settings",
+        "requestedSchema": { "type": "object", "properties": { "port": { "type": "integer", "minimum": 1 } }, "required": ["port"] }
+    } }));
+    let [
+        AgentEvent::Asked {
+            ask,
+            question: Question::Form { request, .. },
+        },
+    ] = &step.events[..]
+    else {
+        panic!("{:?}", step);
+    };
+    assert!(
+        serde_json::to_value(request).unwrap()["requestedSchema"]["properties"]["port"]["minimum"]
+            == 1
+    );
+    let response =
+        serde_json::from_value(json!({ "action": "accept", "content": { "port": 443 } })).unwrap();
+    let step = t.command(AgentCommand::Answer {
+        ask: ask.clone(),
+        answer: Answer::Form { response },
+    });
+    assert_eq!(step.send[0]["id"], "form-1");
+    assert_eq!(step.send[0]["result"]["content"]["port"], 443);
 }

@@ -870,10 +870,21 @@ impl Pi {
                 }
             }
             Some("input" | "editor") => {
-                // ACP has no question that takes free text from the user.
-                step.send
-                    .push(json!({ "type": "extension_ui_response", "id": id, "cancelled": true }));
-                return;
+                self.dialogs
+                    .insert(ask.clone(), Dialog::Select(id.to_string()));
+                Question::Choice {
+                    session: self.session.clone(),
+                    tool_call: ToolCallUpdate::new(
+                        ask.0.clone(),
+                        ToolCallUpdateFields::new().title(title.to_string()),
+                    ),
+                    questions: vec![ChoiceQuestion {
+                        question: title.to_string(),
+                        header: None,
+                        options: Vec::new(),
+                        multiple: false,
+                    }],
+                }
             }
             _ => return,
         };

@@ -1264,6 +1264,16 @@ fn already_open(id: &SessionId) -> agent_client_protocol::Error {
 /// the request has given no answer.
 async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
     match question {
+        Question::Form { request, .. } => {
+            if !elicitation {
+                return Answer::Cancelled;
+            }
+            match cx.send_request(request).block_task().await {
+                Ok(response) => Answer::Form { response },
+                Err(_) => Answer::Cancelled,
+            }
+        }
+
         Question::Permission {
             session,
             tool_call,
@@ -1285,6 +1295,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             session,
             tool_call,
             questions,
+        }
+        | Question::Prompt {
+            session,
+            tool_call,
+            questions,
         } if elicitation => {
             let request = choice_elicitation(&session, &tool_call.tool_call_id.0, &questions);
             let Ok(request) = serde_json::from_value::<CreateElicitationRequest>(request) else {
@@ -1296,6 +1311,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             }
         }
         Question::Choice {
+            session,
+            tool_call,
+            questions,
+        }
+        | Question::Prompt {
             session,
             tool_call,
             questions,
@@ -1372,7 +1392,9 @@ pub fn choice_elicitation(
             .header
             .clone()
             .unwrap_or_else(|| question.question.clone());
-        let field = if question.multiple {
+        let field = if question.options.is_empty() {
+            json!({ "type": "string", "title": title, "description": question.question })
+        } else if question.multiple {
             json!({
                 "type": "array", "title": title, "description": question.question,
                 "items": { "anyOf": choices },

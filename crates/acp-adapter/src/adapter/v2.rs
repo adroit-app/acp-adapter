@@ -1337,6 +1337,24 @@ fn selected(response: &v2::RequestPermissionResponse) -> Option<String> {
 
 async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
     match question {
+        Question::Form { request, .. } => {
+            if !elicitation {
+                return Answer::Cancelled;
+            }
+            let value = serde_json::to_value(request).unwrap_or_default();
+            let Some(request) = convert::from_json::<v2::CreateElicitationRequest>(value) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => serde_json::to_value(response)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .map(|response| Answer::Form { response })
+                    .unwrap_or(Answer::Cancelled),
+                Err(_) => Answer::Cancelled,
+            }
+        }
+
         Question::Permission {
             session,
             tool_call,
@@ -1358,6 +1376,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             session,
             tool_call,
             questions,
+        }
+        | Question::Prompt {
+            session,
+            tool_call,
+            questions,
         } if elicitation => {
             let request = choice_elicitation(&session, &tool_call.tool_call_id.0, &questions);
             let Some(request) = convert::from_json::<v2::CreateElicitationRequest>(request) else {
@@ -1372,6 +1395,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             }
         }
         Question::Choice {
+            session,
+            tool_call,
+            questions,
+        }
+        | Question::Prompt {
             session,
             tool_call,
             questions,

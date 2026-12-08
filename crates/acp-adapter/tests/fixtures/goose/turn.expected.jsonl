@@ -1,4 +1,4 @@
-{"send":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false},"clientInfo":{"name":"acp-adapter","version":"0.0.0"}}}}
+{"send":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false,"elicitation":{"form":{}}},"clientInfo":{"name":"acp-adapter","version":"0.0.0"}}}}
 {"send":{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}}
 {"opened":"20261206_1"}
 {"taken":"p1"}

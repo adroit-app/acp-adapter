@@ -60,6 +60,10 @@ is not used.
   command's output as a fenced code block (a file Codex reads, in its
   language); when each started and ended, from Codex's own times.
 - Codex's plan as the session's plan.
+- Context compaction as it starts and finishes, including cancellation or
+  failure before completion.
+- Command output while the command runs, and the final file changes and
+  rich MCP results when a tool finishes.
 - A subagent Codex spawns as a child session of its own, with its state,
   for a client that advertises `subagents`; otherwise its tool calls show
   on the session.
@@ -94,6 +98,15 @@ options allow, always allow and reject. "Always allow" is Codex's own
 approval for the rest of the session. A question a tool asks with options
 reaches the client as an elicitation form, or as a permission request with
 one option per answer, as for Claude Code.
+
+Codex's asynchronous questions reach the same form without stopping work.
+They remain answerable after the turn ends. An answer is a user message,
+queued after prompts already waiting; it does not interrupt the running turn.
+A replayed asynchronous question is history, not a new request to answer.
+
+MCP form elicitations keep their schema and the client's structured answer.
+Clients without form support cancel them. URL and device-verification flows
+are not supported.
 
 A cancelled turn answers every approval still open, so Codex never waits on
 one. Its request to the client is withdrawn with `$/cancel_request`, as is
@@ -140,5 +153,4 @@ setting disables checkpoints; it does not change how the agent runs.
 
 - Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
-- A question a tool asks without options.
 - `authenticate`: no login runs inside the ACP connection.

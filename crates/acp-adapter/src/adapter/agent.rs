@@ -117,6 +117,11 @@ pub enum AgentEvent {
 /// A question the agent waits on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Question {
+    /// A native structured form, kept in the official SDK's shape.
+    Form {
+        session: SessionId,
+        request: crate::acp::v1::schema::CreateElicitationRequest,
+    },
     /// May this tool call go ahead?
     Permission {
         /// The session the tool call belongs to: the session itself or one
@@ -129,6 +134,13 @@ pub enum Question {
         rule: Option<String>,
     },
     /// Pick answers to one or more questions, each from its own options.
+    /// A nonblocking question whose answer is a new user prompt. It may
+    /// remain open after the foreground turn finishes.
+    Prompt {
+        session: SessionId,
+        tool_call: ToolCallUpdate,
+        questions: Vec<ChoiceQuestion>,
+    },
     Choice {
         session: SessionId,
         tool_call: ToolCallUpdate,
@@ -137,10 +149,18 @@ pub enum Question {
 }
 
 impl Question {
+    /// Whether the agent waits for this answer before continuing its turn.
+    pub fn blocking(&self) -> bool {
+        !matches!(self, Self::Prompt { .. })
+    }
+
     /// The session the question belongs to.
     pub fn session(&self) -> &SessionId {
         match self {
-            Self::Permission { session, .. } | Self::Choice { session, .. } => session,
+            Self::Form { session, .. }
+            | Self::Permission { session, .. }
+            | Self::Choice { session, .. }
+            | Self::Prompt { session, .. } => session,
         }
     }
 }
@@ -166,6 +186,10 @@ pub struct ChoiceOption {
 /// The user's answer to a [`Question`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
+    /// The result of a native structured form.
+    Form {
+        response: crate::acp::v1::schema::CreateElicitationResponse,
+    },
     /// The permission option the user picked, by its id.
     Selected { option: String },
     /// The labels picked for each question of a choice, in question order.

@@ -12,10 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
-    AvailableCommandsUpdate, ContentBlock, ContentChunk, IdleStateUpdate, IdleStopReason,
-    McpServer, MessageId, Meta, Plan, RunningStateUpdate, SessionId, SessionUpdate, StateUpdate,
-    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    UsageUpdate,
+    AvailableCommandsUpdate, CompactionStatus, CompactionUpdate, ContentBlock, ContentChunk,
+    IdleStateUpdate, IdleStopReason, ImageContent, McpServer, MessageId, Meta, Plan, ResourceLink,
+    RunningStateUpdate, SessionId, SessionUpdate, StateUpdate, StopReason, SubagentUpdate,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
@@ -106,6 +106,11 @@ enum Call {
     Skills,
     /// A page of the thread's items, for its history.
     Items,
+    ItemsRead {
+        entry: Value,
+        remaining: Vec<Value>,
+        next: Option<String>,
+    },
     /// The thread with its turns, for the history of a thread whose items
     /// cannot be listed.
     Read,
@@ -148,6 +153,7 @@ pub struct Codex {
     /// last delta belonged to.
     thoughts: HashMap<String, Option<u64>>,
     tools: HashMap<String, Tool>,
+    compactions: HashMap<String, SessionId>,
     /// The subagents' threads, with the state each was last told in.
     children: HashMap<String, Option<SubagentState>>,
     /// The thread's latest token usage, told when the turn ends.
@@ -184,6 +190,8 @@ struct Tool {
     /// When the call started, in milliseconds since the epoch.
     started: u64,
     title: String,
+    item: Value,
+    output: String,
 }
 
 /// A server request waiting on the user's answer.
@@ -246,6 +254,7 @@ impl Codex {
             streamed: HashSet::new(),
             thoughts: HashMap::new(),
             tools: HashMap::new(),
+            compactions: HashMap::new(),
             children: HashMap::new(),
             usage: None,
             reasoning: 0,
@@ -338,6 +347,15 @@ impl Codex {
     fn replay(&mut self, item: &Value, started: Option<u64>, ended: Option<u64>) {
         let session = self.session.clone();
         let mut step = Step::default();
+        if item["type"] == "agentMessage" && item["delivery"] == "async" {
+            if let Some(text) = item["text"].as_str() {
+                let id = item["id"].as_str().unwrap_or_default();
+                self.history
+                    .history
+                    .push((session, message_chunk(id, text)));
+            }
+            return;
+        }
         if item["type"] == "userMessage" {
             let id = item["clientId"]
                 .as_str()
@@ -352,7 +370,26 @@ impl Codex {
                     Some("text") => part["text"]
                         .as_str()
                         .map(|text| ContentBlock::from(text.to_string())),
-                    Some("skill" | "mention") => part["name"]
+                    Some("image") => part["url"].as_str().map(|url| {
+                        let inline = url
+                            .strip_prefix("data:")
+                            .and_then(|data| data.split_once(";base64,"));
+                        let (mime, data) = inline.unwrap_or(("image/png", ""));
+                        ContentBlock::Image(ImageContent::new(data, mime).uri(url.to_string()))
+                    }),
+                    Some("localImage") => part["path"].as_str().map(|path| {
+                        ContentBlock::ResourceLink(ResourceLink::new(
+                            "Image",
+                            items::file_uri(path),
+                        ))
+                    }),
+                    Some("mention") => part["path"].as_str().map(|path| {
+                        ContentBlock::from(format!(
+                            "[{}]({path})",
+                            part["name"].as_str().unwrap_or(path)
+                        ))
+                    }),
+                    Some("skill") => part["name"]
                         .as_str()
                         .map(|name| ContentBlock::from(format!("${name}"))),
                     _ => None,
@@ -389,7 +426,7 @@ impl Codex {
                     "title": "acp-adapter",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "capabilities": { "experimentalApi": false },
+                "capabilities": { "experimentalApi": true },
             }),
         );
         Step {
@@ -527,8 +564,17 @@ impl Codex {
                 "Codex's app server ended before the thread opened".into(),
             )));
         }
-        let ended_something = self.in_turn || self.sending.is_some();
+        let ended_something = self.phase == Phase::Open || self.in_turn || self.sending.is_some();
         self.phase = Phase::Gone;
+        for (id, session) in self.compactions.drain() {
+            step.events.push(update(
+                session,
+                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                    id,
+                    CompactionStatus::Cancelled,
+                )),
+            ));
+        }
         self.calls.clear();
         self.asks.clear();
         self.sending = None;
@@ -670,18 +716,9 @@ impl Codex {
             },
             Call::Items => match error {
                 None => {
-                    for entry in result["data"].as_array().into_iter().flatten() {
-                        let started = entry["startedAtMs"].as_u64();
-                        let ended = entry["completedAtMs"].as_u64().or(started);
-                        self.replay(&entry["item"], started, ended);
-                    }
-                    match result["nextCursor"].as_str() {
-                        Some(cursor) => {
-                            let request = self.items_request(Some(cursor.to_string()));
-                            step.send.push(request);
-                        }
-                        None => self.ready(step),
-                    }
+                    let entries = result["data"].as_array().cloned().unwrap_or_default();
+                    let next = result["nextCursor"].as_str().map(str::to_string);
+                    self.history_entries(entries, next, step);
                 }
                 Some(error) => {
                     tracing::debug!(%error, "Codex did not list the thread's items; reading its turns");
@@ -691,7 +728,33 @@ impl Codex {
                     step.send.push(request);
                 }
             },
+            Call::ItemsRead {
+                mut entry,
+                remaining,
+                next,
+            } => {
+                let full = result["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|full| full["item"]["id"] == entry["item"]["id"]);
+                if error.is_some() || full.is_none_or(|full| full["outputDeferred"] == true) {
+                    step.opened = Some(Err(Refused::Failed(
+                        "Codex could not read deferred history output".into(),
+                    )));
+                    return;
+                }
+                entry["item"] = full.unwrap()["item"].clone();
+                self.replay_entry(&entry);
+                self.history_entries(remaining, next, step);
+            }
             Call::Read => {
+                if let Some(error) = error {
+                    step.opened = Some(Err(Refused::Failed(format!(
+                        "Codex could not read the thread's history: {error}"
+                    ))));
+                    return;
+                }
                 for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
                     // Turns stamp themselves in seconds; their items are not.
                     let started = turn["startedAt"].as_u64().map(|at| at * 1000);
@@ -753,6 +816,39 @@ impl Codex {
                     });
                 }
             }
+        }
+    }
+
+    fn replay_entry(&mut self, entry: &Value) {
+        let started = entry["startedAtMs"].as_u64();
+        let ended = entry["completedAtMs"].as_u64().or(started);
+        self.replay(&entry["item"], started, ended);
+    }
+
+    fn history_entries(&mut self, entries: Vec<Value>, next: Option<String>, step: &mut Step) {
+        let mut entries = entries.into_iter();
+        while let Some(entry) = entries.next() {
+            if entry["outputDeferred"] == true {
+                let params = json!({ "threadId": self.thread, "turnId": entry["turnId"], "itemIds": [entry["item"]["id"]] });
+                let request = self.request(
+                    Call::ItemsRead {
+                        entry,
+                        remaining: entries.collect(),
+                        next,
+                    },
+                    "thread/items/read",
+                    params,
+                );
+                step.send.push(request);
+                return;
+            }
+            self.replay_entry(&entry);
+        }
+        if let Some(cursor) = next {
+            let request = self.items_request(Some(cursor));
+            step.send.push(request);
+        } else {
+            self.ready(step);
         }
     }
 
@@ -857,6 +953,22 @@ impl Codex {
                         .push(update(session, message_chunk(item, delta)));
                 }
             }
+            "item/commandExecution/outputDelta" => {
+                let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str())
+                else {
+                    return;
+                };
+                if let Some(tool) = self.tools.get_mut(id) {
+                    tool.output.push_str(delta);
+                    let mut item = tool.item.clone();
+                    item["aggregatedOutput"] = json!(tool.output);
+                    let fields = ToolCallUpdateFields::new().content(items::ended(&item).content);
+                    step.events.push(update(
+                        session,
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_string(), fields)),
+                    ));
+                }
+            }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 let (Some(item), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
@@ -900,6 +1012,22 @@ impl Codex {
         let Some(id) = item["id"].as_str() else {
             return;
         };
+        if item["type"] == "contextCompaction" {
+            if self
+                .compactions
+                .insert(id.to_string(), session.clone())
+                .is_none()
+            {
+                step.events.push(update(
+                    session,
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        id.to_string(),
+                        CompactionStatus::InProgress,
+                    )),
+                ));
+            }
+            return;
+        }
         if !items::is_tool(item) || self.tools.contains_key(id) {
             return;
         }
@@ -909,6 +1037,8 @@ impl Codex {
                 session: session.clone(),
                 started: at,
                 title: items::describe(item).title,
+                item: item.clone(),
+                output: String::new(),
             },
         );
         let call = tool_call(id, item, ToolCallStatus::InProgress, timing(at, None));
@@ -921,7 +1051,49 @@ impl Codex {
             return;
         };
         match item["type"].as_str() {
+            Some("subAgentActivity") => {
+                let Some(thread) = item["agentThreadId"].as_str() else {
+                    return;
+                };
+                if !self.children.contains_key(thread) {
+                    self.children.insert(thread.to_string(), None);
+                    let mut child =
+                        SubagentUpdate::new(SessionId::new(thread)).cwd(self.start.cwd.clone());
+                    if let Some(path) = item["agentPath"].as_str() {
+                        child = child.title(path.to_string());
+                    }
+                    if let Some(model) = item["model"].as_str() {
+                        child = child.description(model.to_string());
+                    }
+                    step.events
+                        .push(update(session, SessionUpdate::SubagentUpdate(child)));
+                }
+                let state = match item["kind"].as_str() {
+                    Some("completed") => SubagentState::Done,
+                    Some("interrupted") => SubagentState::Stopped,
+                    _ => SubagentState::Running,
+                };
+                self.subagent(thread, state, step);
+            }
+            Some("contextCompaction") => {
+                self.compactions.remove(id);
+                step.events.push(update(
+                    session,
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        id.to_string(),
+                        CompactionStatus::Completed,
+                    )),
+                ));
+            }
             Some("agentMessage") => {
+                if let Some(question) = asks::async_question(item, session.clone()) {
+                    self.streamed.remove(id);
+                    step.events.push(AgentEvent::Asked {
+                        ask: AskId(format!("async-{id}")),
+                        question,
+                    });
+                    return;
+                }
                 if !self.streamed.remove(id)
                     && let Some(text) = item["text"].as_str().filter(|text| !text.is_empty())
                 {
@@ -955,9 +1127,14 @@ impl Codex {
                         if let Some(output) = ended.raw_output {
                             fields = fields.raw_output(output);
                         }
-                        if item["type"] == "webSearch" {
-                            // The query is known once the search ran.
-                            fields = fields.title(items::describe(item).title);
+                        let described = items::describe(item);
+                        fields = fields
+                            .title(described.title)
+                            .kind(described.kind)
+                            .locations(described.locations)
+                            .raw_input(described.raw_input);
+                        if item["type"] == "fileChange" {
+                            fields = fields.content(described.content);
                         }
                         let ended_call = ToolCallUpdate::new(id.to_string(), fields)
                             .meta(timing(tool.started, Some(at)));
@@ -1074,6 +1251,22 @@ impl Codex {
             return;
         }
         self.taken(step);
+        let status = if turn["status"] == "interrupted" {
+            CompactionStatus::Cancelled
+        } else {
+            CompactionStatus::Failed
+        };
+        let session = self.session.clone();
+        let ended: Vec<_> = self
+            .compactions
+            .extract_if(|_, owner| *owner == session)
+            .collect();
+        for (id, owner) in ended {
+            step.events.push(update(
+                owner,
+                SessionUpdate::CompactionUpdate(CompactionUpdate::new(id, status.clone())),
+            ));
+        }
         self.turn = None;
         self.in_turn = false;
         self.interrupting = false;
