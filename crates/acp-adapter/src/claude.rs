@@ -160,6 +160,10 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn checkpoint_scope(&self) -> Option<String> {
+        crate::command::checkpoint_scope("claude", self.config_dir()?)
+    }
+
     fn info(&self) -> AgentInfo {
         AgentInfo {
             name: "acp-adapter".into(),

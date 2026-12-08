@@ -166,6 +166,14 @@ signed in with an API key or through a cloud provider, has none.
   Claude Code says during a turn that they moved, with the configuration
   directory the adapter is given as the account.
 
+## Idle-session state
+
+ACP v2 hosts can retain and restore the adapter's session-local state with
+[checkpoints](acp-extensions.md#idle-session-checkpoints-v2). Restoration
+stays within the same agent and account directory, including explicit
+configuration and environment overrides. A relative account-directory
+setting disables checkpoints; it does not change how the agent runs.
+
 ## Not supported
 
 - On v1, `session/resume` and `session/close`; on v2,

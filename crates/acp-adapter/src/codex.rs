@@ -206,6 +206,14 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    fn checkpoint_scope(&self) -> Option<String> {
+        let home = self
+            .config
+            .home_dir()
+            .or_else(|| crate::command::home(&self.config.env).map(|home| home.join(".codex")))?;
+        crate::command::checkpoint_scope("codex", home)
+    }
+
     /// A new id; the first one handed out continues the thread to resume.
     fn new_session_id(&self) -> SessionId {
         let id = uuid::Uuid::new_v4().to_string();

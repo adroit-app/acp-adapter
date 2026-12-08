@@ -49,6 +49,15 @@ pub(crate) fn set(command: &mut tokio::process::Command, env: &[(OsString, OsStr
     }
 }
 
+/// Relative account paths resolve in the session's directory, so a
+/// backend-wide namespace cannot safely identify them.
+pub(crate) fn checkpoint_scope(agent: &str, directory: PathBuf) -> Option<String> {
+    if !directory.is_absolute() {
+        return None;
+    }
+    serde_json::to_string(&(agent, directory)).ok()
+}
+
 /// A command that signs an agent in, run in a terminal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoginCommand {
