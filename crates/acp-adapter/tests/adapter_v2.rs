@@ -43,6 +43,8 @@ struct Scripted {
     /// The signal the last `open` call was given.
     given_up: Arc<Mutex<Option<GivenUp>>>,
     /// The folder whose opening finishes only when told.
+    /// Whether the backend gives the agent the client's MCP servers.
+    mcp_servers: bool,
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
 }
 
@@ -76,6 +78,7 @@ impl Backend for Scripted {
             list_sessions: true,
             set_title: true,
             fork_session: false,
+            mcp_servers: self.mcp_servers,
         }
     }
 
@@ -283,6 +286,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             hung: Arc::default(),
             given_up: Arc::default(),
             gate: None,
+            mcp_servers: true,
         },
         finish,
     )
@@ -342,6 +346,34 @@ async fn a_v2_client_is_served_v2_and_told_the_revision() {
             meta["acpAdapter"]["acp"]["v2Revision"],
             acp_adapter::revision::SCHEMA_VERSION
         );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_v2_client_is_told_the_agent_runs_stdio_mcp_servers() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        let capabilities = serde_json::to_value(&init.capabilities).unwrap();
+        assert!(
+            capabilities["session"]["mcp"]["stdio"].is_object(),
+            "{capabilities}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_v2_client_is_not_told_of_mcp_servers_an_agent_cannot_take() {
+    let (mut backend, _) = scripted();
+    backend.mcp_servers = false;
+    run(backend, async |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        let capabilities = serde_json::to_value(&init.capabilities).unwrap();
+        assert!(capabilities["session"]["mcp"].is_null(), "{capabilities}");
         Ok(())
     })
     .await;

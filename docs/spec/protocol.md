@@ -51,6 +51,11 @@ The library states the same through `acp_adapter::acp_revision()`.
   titles, and, for an agent that keeps its own sessions, the sessions it
   has a history of after them.
 - A session still opening when the connection ends stops opening.
+- An agent that takes the client's MCP servers is advertised as running
+  them over stdio (`session.mcp.stdio`), as v1 assumes of every agent;
+  whether an agent takes them is in its spec. Each server a session is
+  opened with reaches such an agent, including one whose arguments,
+  environment or headers are left out because they are empty.
 - `auth/logout` signs the agent out when the agent can.
 
 The extensions in [acp-extensions.md](acp-extensions.md) that v2 has no

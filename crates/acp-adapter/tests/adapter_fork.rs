@@ -44,6 +44,7 @@ impl Backend for Forking {
             list_sessions: false,
             set_title: false,
             fork_session: self.forks,
+            mcp_servers: true,
         }
     }
 

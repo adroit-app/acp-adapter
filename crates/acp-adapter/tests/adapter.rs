@@ -84,6 +84,7 @@ impl Backend for Scripted {
             list_sessions: true,
             set_title: false,
             fork_session: false,
+            mcp_servers: true,
         }
     }
 

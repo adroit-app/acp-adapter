@@ -51,6 +51,7 @@ impl Backend for SigningIn {
             list_sessions: false,
             set_title: false,
             fork_session: false,
+            mcp_servers: true,
         }
     }
 

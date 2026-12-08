@@ -487,6 +487,7 @@ impl<B: Backend> State<B> {
         let info = self.backend.info();
         let titles = info.set_title;
         let forks = info.fork_session;
+        let mcp = info.mcp_servers;
         let mut implementation = v2::Implementation::new(info.name, info.version);
         if let Some(title) = info.title {
             implementation = implementation.title(title);
@@ -518,7 +519,7 @@ impl<B: Backend> State<B> {
             v2::InitializeResponse::new(request.protocol_version, implementation)
                 .capabilities(
                     v2::AgentCapabilities::new()
-                        .session(session_capabilities(titles, forks, prompt)),
+                        .session(session_capabilities(titles, forks, mcp, prompt)),
                 )
                 .auth_methods(auth_methods)
                 .meta(revision_meta()),
@@ -1021,9 +1022,12 @@ impl<B: Backend> State<B> {
 fn session_capabilities(
     titles: bool,
     forks: bool,
+    mcp: bool,
     prompt: v2::PromptCapabilities,
 ) -> v2::SessionCapabilities {
-    let capabilities = v2::SessionCapabilities::new().prompt(prompt);
+    let capabilities = v2::SessionCapabilities::new()
+        .prompt(prompt)
+        .mcp(mcp.then(|| v2::McpCapabilities::new().stdio(v2::McpStdioCapabilities::new())));
     #[cfg(feature = "session-title")]
     let capabilities = capabilities.title(titles.then(v2::SessionTitleCapabilities::new));
     #[cfg(not(feature = "session-title"))]
@@ -1067,11 +1071,23 @@ fn idle() -> Activity {
 }
 
 /// The client's MCP servers as the backend takes them. The shapes are the
-/// same in both versions.
+/// same in both versions, except that v2 leaves an empty list out where v1
+/// requires it.
 fn mcp_servers(servers: &[v2::McpServer]) -> Vec<v1::McpServer> {
     servers
         .iter()
-        .filter_map(|server| convert::from_json(serde_json::to_value(server).ok()?))
+        .filter_map(|server| {
+            let mut value = serde_json::to_value(server).ok()?;
+            let lists: &[&str] = match value["type"].as_str()? {
+                "stdio" => &["args", "env"],
+                _ => &["headers"],
+            };
+            let fields = value.as_object_mut()?;
+            for list in lists {
+                fields.entry(*list).or_insert_with(|| json!([]));
+            }
+            convert::from_json(value)
+        })
         .collect()
 }
 
@@ -1192,6 +1208,25 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_with_its_lists_left_empty_reaches_the_backend() {
+        let servers: Vec<v2::McpServer> = serde_json::from_value(json!([
+            { "type": "stdio", "name": "bare", "command": "/bin/bare" },
+            { "type": "stdio", "name": "full", "command": "/bin/full", "args": ["-v"], "env": [{ "name": "K", "value": "V" }] },
+            { "type": "http", "name": "web", "url": "https://example.com/mcp" },
+        ]))
+        .unwrap();
+        let value = serde_json::to_value(mcp_servers(&servers)).unwrap();
+        assert_eq!(value[0]["name"], "bare");
+        assert_eq!(value[0]["args"], json!([]));
+        assert_eq!(value[0]["env"], json!([]));
+        assert_eq!(value[1]["name"], "full");
+        assert_eq!(value[1]["args"], json!(["-v"]));
+        assert_eq!(value[1]["env"][0]["value"], "V");
+        assert_eq!(value[2]["name"], "web");
+        assert_eq!(value[2]["headers"], json!([]));
+    }
 
     #[test]
     fn each_activity_has_a_v2_state_update() {

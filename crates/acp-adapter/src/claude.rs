@@ -179,6 +179,7 @@ impl Backend for ClaudeBackend {
             list_sessions: true,
             set_title: true,
             fork_session: true,
+            mcp_servers: true,
         }
     }
 

@@ -58,6 +58,9 @@ pub struct AgentInfo {
     /// Whether [`Backend::open`] forks a session the agent has a history of
     /// ([`Open::fork`], `session/fork`).
     pub fork_session: bool,
+    /// Whether [`Backend::open`] gives the agent the client's MCP servers
+    /// that run over stdio ([`Open::mcp_servers`]).
+    pub mcp_servers: bool,
 }
 
 /// A session the backend is asked to open.

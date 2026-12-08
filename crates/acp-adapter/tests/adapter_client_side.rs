@@ -32,6 +32,7 @@ impl Backend for Keeping {
             list_sessions: false,
             set_title: false,
             fork_session: false,
+            mcp_servers: true,
         }
     }
 

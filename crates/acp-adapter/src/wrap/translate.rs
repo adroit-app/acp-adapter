@@ -748,6 +748,7 @@ pub fn describe(
         list_sessions: capabilities["sessionCapabilities"]["list"].is_object(),
         set_title: false,
         fork_session: capabilities["sessionCapabilities"]["fork"].is_object(),
+        mcp_servers: true,
     })
 }
 

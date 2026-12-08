@@ -165,6 +165,7 @@ impl Backend for PiBackend {
             list_sessions: true,
             set_title: false,
             fork_session: true,
+            mcp_servers: false,
         }
     }
 
