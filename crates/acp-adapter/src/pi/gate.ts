@@ -5,7 +5,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const TITLE = "acp-adapter permission gate";
-const GATED = new Set(["bash", "write", "edit"]);
+const GATED = new Set(["bash", "powershell", "write", "edit"]);
 
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {

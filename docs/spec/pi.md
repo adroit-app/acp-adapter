@@ -64,7 +64,7 @@ as its path, as any linked file does.
 ## Asking the user
 
 Pi asks no permissions of its own. acp-adapter loads an extension into each
-Pi it runs that asks before every `bash`, `write` and `edit` call; the
+Pi it runs that asks before every `bash`, `powershell`, `write` and `edit` call; the
 question reaches the client as `session/request_permission` with the options
 allow, always allow and reject. "Always allow" allows the same command, or
 the same file tool, for the rest of the session. A rejected or withdrawn

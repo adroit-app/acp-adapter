@@ -463,7 +463,7 @@ impl Session {
     pub fn close(&mut self) -> Vec<Effect> {
         let mut effects = self.cancel();
         self.finish(Outcome::Stopped(StopReason::Cancelled), &mut effects);
-        self.withdraw_asks(&mut effects);
+        self.cancel_asks(&mut effects);
         effects
     }
 
@@ -488,6 +488,16 @@ impl Session {
         asks.sort();
         effects.extend(asks.iter().map(|ask| Effect::Withdraw { ask: ask.clone() }));
         asks
+    }
+
+    /// Withdraws questions and releases native agents still waiting on them.
+    fn cancel_asks(&mut self, effects: &mut Vec<Effect>) {
+        for ask in self.withdraw_asks(effects) {
+            effects.push(Effect::Agent(AgentCommand::Answer {
+                ask,
+                answer: Answer::Cancelled,
+            }));
+        }
     }
 
     /// Answers a prompt that never ran: its key stays unused.
@@ -522,7 +532,7 @@ impl Session {
         self.paused = false;
         self.interrupt(&mut effects);
         if self.turn.is_none() {
-            self.withdraw_asks(&mut effects);
+            self.cancel_asks(&mut effects);
         }
         effects
     }
@@ -864,10 +874,10 @@ impl Session {
                 .asks
                 .extract_if(|_, question| !question.blocking())
                 .collect();
-            self.withdraw_asks(effects);
+            self.cancel_asks(effects);
             self.asks = retained;
         } else {
-            self.withdraw_asks(effects);
+            self.cancel_asks(effects);
         }
         let signed_out = matches!(outcome, Outcome::AuthRequired(_));
         let ending = match &outcome {

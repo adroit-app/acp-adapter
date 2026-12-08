@@ -371,3 +371,20 @@ mod tests {
         assert!(GATE.contains(&format!("\"{}\"", translate::GATE_TITLE)));
     }
 }
+
+#[cfg(test)]
+mod gate_tests {
+    #[test]
+    fn the_permission_gate_covers_each_command_tool_the_translator_recognizes() {
+        let declaration = super::GATE
+            .lines()
+            .find(|line| line.contains("const GATED"))
+            .unwrap();
+        for tool in ["bash", "powershell", "write", "edit"] {
+            assert!(
+                declaration.contains(&format!("\"{tool}\"")),
+                "{tool} bypasses the permission gate"
+            );
+        }
+    }
+}

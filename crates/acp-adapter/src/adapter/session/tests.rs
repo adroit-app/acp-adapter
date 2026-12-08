@@ -1558,3 +1558,16 @@ fn cancelling_a_turn_with_an_async_question_drops_the_question_and_late_answers(
         .is_empty()
     );
 }
+
+#[test]
+fn a_finished_turn_cancels_native_questions_as_well_as_the_client_request() {
+    let mut s = asking();
+    let effects = s.agent(ended());
+    assert!(commands(&effects).iter().any(|c| matches!(
+        c,
+        AgentCommand::Answer {
+            answer: Answer::Cancelled,
+            ..
+        }
+    )));
+}
