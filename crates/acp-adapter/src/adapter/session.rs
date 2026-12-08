@@ -780,6 +780,17 @@ impl Session {
     fn on_session(&self, question: Question) -> Question {
         let id = self.id.clone();
         match question {
+            Question::Form { mut request, .. } => {
+                if let crate::acp::v1::schema::ElicitationMode::Form(form) = &mut request.mode {
+                    form.scope =
+                        crate::acp::v1::schema::ElicitationSessionScope::new(id.clone()).into();
+                }
+                Question::Form {
+                    session: id,
+                    request,
+                }
+            }
+
             Question::Permission {
                 tool_call,
                 options,

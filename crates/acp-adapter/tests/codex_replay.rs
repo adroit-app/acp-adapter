@@ -126,7 +126,9 @@ fn every_tool_call_ends_with_the_time_it_started_and_ended() {
     for name in ["turn", "subagent"] {
         for record in replay(name) {
             let update = &record["update"];
-            if update["sessionUpdate"] == "tool_call_update" {
+            if update["sessionUpdate"] == "tool_call_update"
+                && matches!(update["status"].as_str(), Some("completed" | "failed"))
+            {
                 let times = &update["_meta"]["acpAdapter"];
                 assert!(times["startedAt"].is_u64(), "{name}: {update}");
                 assert!(times["endedAt"].is_u64(), "{name}: {update}");

@@ -17,12 +17,16 @@ use crate::codex::items::strip_shell;
 pub const COMMAND: &str = "item/commandExecution/requestApproval";
 pub const FILE_CHANGE: &str = "item/fileChange/requestApproval";
 pub const PERMISSIONS: &str = "item/permissions/requestApproval";
+pub const FORM: &str = "mcpServer/elicitation/request";
 pub const USER_INPUT: &str = "item/tool/requestUserInput";
 
 /// Whether acp-adapter asks the user what a server request with `method`
 /// asks.
 pub fn answers(method: &str) -> bool {
-    matches!(method, COMMAND | FILE_CHANGE | PERMISSIONS | USER_INPUT)
+    matches!(
+        method,
+        COMMAND | FILE_CHANGE | PERMISSIONS | USER_INPUT | FORM
+    )
 }
 
 fn options() -> Vec<PermissionOption> {
@@ -54,6 +58,13 @@ pub fn question(
 ) -> Option<Question> {
     let item = params["itemId"].as_str().unwrap_or_default().to_string();
     match method {
+        FORM if params["mode"] == "form"
+            || params["mode"] == "openai/form"
+            || params["mode"] == "openaiForm" =>
+        {
+            let request = serde_json::from_value(json!({ "sessionId": session.0, "mode": "form", "message": params["message"], "requestedSchema": params["requestedSchema"] })).ok()?;
+            Some(Question::Form { session, request })
+        }
         COMMAND => {
             let network = &params["networkApprovalContext"];
             let title = match network["host"].as_str() {
@@ -204,11 +215,17 @@ pub fn async_question(item: &Value, session: SessionId) -> Option<Question> {
 /// The result answering a server request with `method` and `params`.
 pub fn reply(method: &str, params: &Value, answer: &Answer) -> Value {
     match method {
+        FORM => match answer {
+            Answer::Form { response } => {
+                serde_json::to_value(response).unwrap_or_else(|_| json!({ "action": "cancel" }))
+            }
+            _ => json!({ "action": "cancel" }),
+        },
         COMMAND | FILE_CHANGE => {
             let decision = match answer {
                 Answer::Selected { option } if option == "allow" => "accept",
                 Answer::Selected { option } if option == "allow-always" => "acceptForSession",
-                Answer::Selected { .. } | Answer::Chosen { .. } => "decline",
+                Answer::Selected { .. } | Answer::Chosen { .. } | Answer::Form { .. } => "decline",
                 // Withdrawn, as when the turn is cancelled: Codex stops the
                 // turn rather than going on without it.
                 Answer::Cancelled => "cancel",
@@ -354,6 +371,35 @@ mod tests {
         assert_eq!(
             reply(USER_INPUT, &params, &Answer::Cancelled),
             json!({ "answers": {} })
+        );
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+    #[test]
+    fn mcp_forms_keep_the_schema_and_answer_content() {
+        let params = json!({ "threadId": "s", "serverName": "docs", "mode": "form", "message": "Name?",
+            "requestedSchema": { "type": "object", "properties": { "name": { "type": "string" } } } });
+        let Some(Question::Form { request, .. }) = question(
+            "mcpServer/elicitation/request",
+            &params,
+            SessionId::new("s"),
+            None,
+        ) else {
+            panic!("a form");
+        };
+        assert_eq!(request.message, "Name?");
+        let answer = Answer::Form {
+            response: serde_json::from_value(
+                json!({ "action": "accept", "content": { "name": "Alice" } }),
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            reply("mcpServer/elicitation/request", &params, &answer)["content"]["name"],
+            "Alice"
         );
     }
 }

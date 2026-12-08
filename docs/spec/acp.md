@@ -120,6 +120,10 @@ which answers the agent's request as cancelled, and one still open when its
 turn is cancelled or ends, when the session closes or when the agent exits.
 An answer the client gives after that is dropped.
 
+Form elicitations the agent asks reach clients that support forms with the
+agent's schema intact. The answer reaches the agent as given; clients that
+do not support forms cancel them. URL elicitations are not advertised.
+
 The agent's requests to read and write the client's files and to run its
 terminals reach a v1 client that advertised them, and their answers reach
 the agent; the agent is told the client offers exactly those. A v2 client
@@ -159,5 +163,5 @@ is refused as not found.
 - `session/set_title`; the agent's title still reaches the client.
 - Audio in prompts, and MCP servers over HTTP or SSE.
 - An agent that speaks only ACP v2.
-- Requests the agent makes of the client other than permissions, files and
-  terminals, such as elicitations.
+- Requests the agent makes of the client other than permissions, form
+  elicitations, files and terminals.

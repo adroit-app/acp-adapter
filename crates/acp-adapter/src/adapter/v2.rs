@@ -1337,6 +1337,24 @@ fn selected(response: &v2::RequestPermissionResponse) -> Option<String> {
 
 async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
     match question {
+        Question::Form { request, .. } => {
+            if !elicitation {
+                return Answer::Cancelled;
+            }
+            let value = serde_json::to_value(request).unwrap_or_default();
+            let Some(request) = convert::from_json::<v2::CreateElicitationRequest>(value) else {
+                return Answer::Cancelled;
+            };
+            match cx.send_request(request).block_task().await {
+                Ok(response) => serde_json::to_value(response)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .map(|response| Answer::Form { response })
+                    .unwrap_or(Answer::Cancelled),
+                Err(_) => Answer::Cancelled,
+            }
+        }
+
         Question::Permission {
             session,
             tool_call,

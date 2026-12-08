@@ -128,7 +128,7 @@ pub struct Translation {
     next_id: u64,
     sent: HashMap<u64, Sent>,
     /// The agent's requests waiting on the user, by the ask they went as.
-    asks: HashMap<AskId, Value>,
+    asks: HashMap<AskId, (Value, bool)>,
     history: Vec<(SessionId, SessionUpdate)>,
     /// The message chunks without an id go on, and the id they were given.
     message: Option<(Said, MessageId)>,
@@ -236,12 +236,22 @@ impl Translation {
                 "params": { "sessionId": session.0 },
             })),
             AgentCommand::Answer { ask, answer } => {
-                if let Some(id) = self.asks.remove(&ask) {
+                if let Some((id, form)) = self.asks.remove(&ask) {
+                    if form {
+                        let response = match answer {
+                            Answer::Form { response } => {
+                                serde_json::to_value(response).unwrap_or_default()
+                            }
+                            _ => json!({ "action": "cancel" }),
+                        };
+                        step.send.push(result(id, response));
+                        return step;
+                    }
                     let outcome = match answer {
                         Answer::Selected { option } => {
                             json!({ "outcome": "selected", "optionId": option })
                         }
-                        Answer::Chosen { .. } | Answer::Cancelled => {
+                        Answer::Chosen { .. } | Answer::Cancelled | Answer::Form { .. } => {
                             json!({ "outcome": "cancelled" })
                         }
                     };
@@ -348,11 +358,33 @@ impl Translation {
 
     fn agent_request(&mut self, method: &str, id: Value, message: &Value, step: &mut Step) {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        if method == "session/request_permission" {
+        if method == "elicitation/create" && params["mode"] == "form" {
+            match serde_json::from_value::<crate::acp::v1::schema::CreateElicitationRequest>(params)
+            {
+                Ok(request) => {
+                    let session = match request.scope() {
+                        crate::acp::v1::schema::ElicitationScope::Session(scope) => {
+                            scope.session_id.clone()
+                        }
+                        _ => self.session.clone().unwrap_or_else(|| SessionId::new("")),
+                    };
+                    let ask = AskId(id.to_string());
+                    self.asks.insert(ask.clone(), (id, true));
+                    step.events.push(AgentEvent::Asked {
+                        ask,
+                        question: Question::Form { session, request },
+                    });
+                }
+                Err(error) => step.send.push(failure(
+                    id,
+                    &crate::acp::Error::invalid_params().data(error.to_string()),
+                )),
+            }
+        } else if method == "session/request_permission" {
             match serde_json::from_value::<RequestPermissionRequest>(params) {
                 Ok(request) => {
                     let ask = AskId(id.to_string());
-                    self.asks.insert(ask.clone(), id);
+                    self.asks.insert(ask.clone(), (id, false));
                     step.events.push(AgentEvent::Asked {
                         ask,
                         question: Question::Permission {
@@ -387,12 +419,16 @@ impl Translation {
     /// withdrawn, and answered as ACP answers a cancelled one.
     fn cancelled(&mut self, id: &Value, step: &mut Step) {
         let ask = AskId(id.to_string());
-        let Some(id) = self.asks.remove(&ask) else {
+        let Some((id, form)) = self.asks.remove(&ask) else {
             return;
         };
         step.events.push(AgentEvent::Withdrawn { ask });
-        step.send
-            .push(result(id, json!({ "outcome": { "outcome": "cancelled" } })));
+        let response = if form {
+            json!({ "action": "cancel" })
+        } else {
+            json!({ "outcome": { "outcome": "cancelled" } })
+        };
+        step.send.push(result(id, response));
     }
 
     fn notified(&mut self, params: &Value, step: &mut Step) {
@@ -698,6 +734,7 @@ pub fn initialize_params(client: &ClientSide) -> Value {
                 "writeTextFile": client.write_text_file,
             },
             "terminal": client.terminal,
+            "elicitation": { "form": {} },
         },
         "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
     })

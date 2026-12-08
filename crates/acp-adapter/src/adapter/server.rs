@@ -1264,6 +1264,16 @@ fn already_open(id: &SessionId) -> agent_client_protocol::Error {
 /// the request has given no answer.
 async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: bool) -> Answer {
     match question {
+        Question::Form { request, .. } => {
+            if !elicitation {
+                return Answer::Cancelled;
+            }
+            match cx.send_request(request).block_task().await {
+                Ok(response) => Answer::Form { response },
+                Err(_) => Answer::Cancelled,
+            }
+        }
+
         Question::Permission {
             session,
             tool_call,

@@ -76,7 +76,8 @@ other user can change what Pi loads.
 
 A confirmation an extension asks reaches the client the same way with the
 options yes and no, and a choice among options as a question with one
-answer. A question for free text is withdrawn at once.
+answer. Text and editor dialogs reach clients that support forms as free
+text fields; other clients may dismiss them.
 
 ## Not supported
 

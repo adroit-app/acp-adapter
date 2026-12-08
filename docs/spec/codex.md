@@ -104,6 +104,10 @@ They remain answerable after the turn ends. An answer is a user message,
 queued after prompts already waiting; it does not interrupt the running turn.
 A replayed asynchronous question is history, not a new request to answer.
 
+MCP form elicitations keep their schema and the client's structured answer.
+Clients without form support cancel them. URL and device-verification flows
+are not supported.
+
 A cancelled turn answers every approval still open, so Codex never waits on
 one. Its request to the client is withdrawn with `$/cancel_request`, as is
 one still open when Codex settles the approval itself, the turn ends, the
@@ -149,5 +153,4 @@ setting disables checkpoints; it does not change how the agent runs.
 
 - Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
-- A question a tool asks without options.
 - `authenticate`: no login runs inside the ACP connection.

@@ -1360,7 +1360,7 @@ fn reply(call: &PermissionCall, answer: &Answer) -> Value {
             input["answers"] = Value::Object(chosen);
             json!({ "behavior": "allow", "updatedInput": input })
         }
-        Answer::Cancelled => {
+        Answer::Cancelled | Answer::Form { .. } => {
             json!({ "behavior": "deny", "message": "The user dismissed the request." })
         }
         Answer::Selected { .. } => {
