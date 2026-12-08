@@ -1001,6 +1001,11 @@ fn the_models_claude_code_offers_and_the_one_it_runs_are_told_as_the_model_optio
         json!({ "applied": { "model": "claude-opus-5-5", "effort": "medium" }, "effective": {} }),
     ));
 
+    #[cfg(feature = "v2")]
+    let applied: Vec<_> = applied
+        .into_iter()
+        .filter(|event| !matches!(event, AgentEvent::ConfigurationReady { .. }))
+        .collect();
     let [AgentEvent::ConfigOptions { change: None, .. }] = &listed[..] else {
         panic!("{listed:?}");
     };
@@ -1348,7 +1353,11 @@ fn claude_code_that_cannot_say_its_models_keeps_what_the_session_offered() {
         panic!("two requests");
     };
     assert_eq!(claude.message(&refusal(initialize, "unknown subtype")), []);
-    assert_eq!(claude.message(&refusal(settings, "unknown subtype")), []);
+    let events = claude.message(&refusal(settings, "unknown subtype"));
+    #[cfg(feature = "v2")]
+    assert_eq!(events, [AgentEvent::ConfigurationReady { ready: true }]);
+    #[cfg(not(feature = "v2"))]
+    assert!(events.is_empty());
     assert_eq!(claude.config_options(), before);
 }
 
@@ -1633,4 +1642,459 @@ fn a_compaction_in_progress_when_claude_code_ends_is_cancelled() {
         [compaction("st1", CompactionStatus::Cancelled)]
     );
     assert_eq!(ended.last(), Some(&AgentEvent::Exited));
+}
+
+#[cfg(feature = "v2")]
+fn backgrounds(events: &[AgentEvent]) -> Option<serde_json::Value> {
+    events.iter().rev().find_map(|event| match event {
+        AgentEvent::Background { work } => Some(serde_json::to_value(work).unwrap()),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_task_stays_live_after_a_turn_and_either_terminal_frame_clears_it() {
+    let mut claude = claude();
+    assert_eq!(
+        backgrounds(
+            &claude.message(
+                &json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"})
+            )
+        ),
+        Some(json!([]))
+    );
+    let started = json!({"type":"system","subtype":"task_started","task_id":"job","run_id":"one","task_type":"local_bash","is_backgrounded":true});
+    let work = backgrounds(&claude.message(&started)).unwrap();
+    assert_eq!(work.as_array().unwrap().len(), 1);
+    assert_eq!(work[0]["taskId"], "job");
+    assert!(backgrounds(&claude.message(&json!({"type":"result","subtype":"success"}))).is_none());
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_updated","task_id":"job","run_id":"one","patch":{"status":"killed"}}))),Some(json!([])));
+    let mut resumed = started.clone();
+    resumed["run_id"] = json!("two");
+    claude.message(&resumed);
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"job","run_id":"two","status":"completed"}))),Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_old_run_cannot_remove_a_resumed_background_task() {
+    let mut claude = claude();
+    for run in ["one", "two"] {
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"job","run_id":run,"is_backgrounded":true}));
+    }
+    assert!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"job","run_id":"one","status":"completed"}))).is_none());
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"job","run_id":"two","status":"completed"}))),Some(serde_json::Value::Null));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_inventory_does_not_discard_a_foreground_task_that_may_outlive_its_turn() {
+    let mut claude = claude();
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_started","task_id":"agent","is_backgrounded":false}))).unwrap();
+    assert_eq!(work.as_array().unwrap().len(), 1);
+    assert_eq!(work[0]["taskId"], "agent");
+    assert!(
+        backgrounds(
+            &claude
+                .message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}))
+        )
+        .is_none()
+    );
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_updated","task_id":"agent","patch":{"status":"completed"}}))),Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_claude_without_known_background_reporting_does_not_claim_an_empty_inventory() {
+    let mut claude = claude();
+    assert!(
+        backgrounds(
+            &claude.message(
+                &json!({"type":"system","subtype":"init","claude_code_version":"2.1.202"})
+            )
+        )
+        .is_none()
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn progress_and_late_updates_do_not_erase_the_current_background_run() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"job","run_id":"r2","task_type":"local_bash"}));
+    claude.message(&json!({"type":"system","subtype":"task_progress","task_id":"job"}));
+    claude.message(&json!({"type":"system","subtype":"task_updated","task_id":"job","run_id":"r1","patch":{"status":"running"}}));
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"job","run_id":"r2","status":"completed"}))),Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn native_work_without_a_user_prompt_blocks_idleness_until_the_native_idle_frame() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    let work = backgrounds(
+        &claude
+            .message(&json!({"type":"system","subtype":"session_state_changed","state":"running"})),
+    )
+    .unwrap();
+    assert!(!work.as_array().unwrap().is_empty());
+    assert_eq!(
+        backgrounds(
+            &claude.message(
+                &json!({"type":"system","subtype":"session_state_changed","state":"idle"})
+            )
+        ),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_scheduled_wakeup_is_not_assumed_absent_from_the_native_task_inventory() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    let work = backgrounds(&claude.message(&json!({"type":"assistant","uuid":"schedule","message":{"id":"m","content":[{"type":"tool_use","id":"cron","name":"CronCreate","input":{"cron":"0 0 * * *","prompt":"work"}}]}}))).expect("scheduled work needs a conservative guard");
+    assert!(!work.as_array().unwrap().is_empty());
+    assert!(
+        backgrounds(
+            &claude
+                .message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}))
+        )
+        .is_none()
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn detached_work_is_reported_before_the_foreground_turn_ends() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    prompt(&mut claude, "p", "work");
+    claude.message(&json!({"type":"user","isReplay":true,"uuid":"p","message":{"role":"user","content":[{"type":"text","text":"work"}]}}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","is_backgrounded":false}));
+    let events = claude.message(&json!({"type":"result","subtype":"success","is_error":false}));
+    let background = events
+        .iter()
+        .position(
+            |event| matches!(event,AgentEvent::Background{work:Some(work)} if !work.is_empty()),
+        )
+        .unwrap();
+    let ended = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::TurnEnded { .. }))
+        .unwrap();
+    assert!(
+        background < ended,
+        "the idle snapshot must already include detached work: {events:?}"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn inventory_absence_keeps_work_live_until_a_terminal_frame() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"background","is_backgrounded":true}));
+    assert_ne!(
+        backgrounds(
+            &claude
+                .message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}))
+        ),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn metadata_after_completion_does_not_resurrect_a_finished_background_task() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"background","is_backgrounded":true}));
+    claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"background","status":"completed"}));
+    assert!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_updated","task_id":"background","patch":{"review_warning":true}}))).is_none());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_foreground_task_once_listed_as_background_survives_inventory_absence() {
+    for (started, listed) in [
+        (None, None),
+        (Some("run"), None),
+        (None, Some("run")),
+        (Some("run"), Some("run")),
+    ] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":started,"is_backgrounded":false}));
+        claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker","run_id":listed,"task_type":"local_agent"}]}));
+        assert_ne!(
+            backgrounds(&claude.message(
+                &json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})
+            )),
+            Some(json!([])),
+            "started={started:?}, listed={listed:?}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_start_frame_after_its_inventory_keeps_the_known_background_membership() {
+    for (started, listed) in [
+        (None, None),
+        (Some("run"), None),
+        (None, Some("run")),
+        (Some("run"), Some("run")),
+    ] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker","run_id":listed,"task_type":"local_agent"}]}));
+        claude.message(
+            &json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":started}),
+        );
+        assert_ne!(
+            backgrounds(&claude.message(
+                &json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})
+            )),
+            Some(json!([])),
+            "started={started:?}, listed={listed:?}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn late_starts_and_updates_cannot_replace_a_newer_background_run() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r2","is_backgrounded":true}));
+    assert!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}))).is_none());
+    assert!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}))).is_none());
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r2","status":"completed"}))),Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_task_terminal_without_a_run_id_falls_back_to_its_task_id() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+    assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","status":"completed"}))),Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_duplicate_start_after_a_known_run_finished_does_not_resurrect_it() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    let start = json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true});
+    claude.message(&start);
+    claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}));
+    assert!(backgrounds(&claude.message(&start)).is_none());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn late_progress_without_a_run_id_keeps_finished_tasks_finished() {
+    for run in [None, Some("r1")] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":run,"is_backgrounded":true}));
+        claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":run,"status":"completed"}));
+        assert!(
+            backgrounds(
+                &claude.message(
+                    &json!({"type":"system","subtype":"task_progress","task_id":"worker"})
+                )
+            )
+            .is_none(),
+            "run={run:?}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn inventory_absence_does_not_let_late_start_frames_change_the_run() {
+    let mut claude = claude();
+    let start = json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true});
+    claude.message(&start);
+    claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+    assert!(backgrounds(&claude.message(&start)).is_none());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_paused_task_is_preserved_and_can_resume_the_same_run_after_leaving_the_native_inventory() {
+    for pause_first in [true, false] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+        let mut current = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}))).unwrap();
+        let paused = json!({"type":"system","subtype":"task_updated","task_id":"worker","run_id":"r1","patch":{"status":"paused"}});
+        let empty = json!({"type":"system","subtype":"background_tasks_changed","tasks":[]});
+        for message in if pause_first {
+            [&paused, &empty]
+        } else {
+            [&empty, &paused]
+        } {
+            if let Some(work) = backgrounds(&claude.message(message)) {
+                current = work;
+            }
+            assert!(
+                !current.as_array().unwrap().is_empty(),
+                "each intermediate state must preserve work: pause_first={pause_first}, message={message}"
+            );
+        }
+        assert!(
+            !current.as_array().unwrap().is_empty(),
+            "paused work remains live: pause_first={pause_first}"
+        );
+        let running = json!({"type":"system","subtype":"task_updated","task_id":"worker","run_id":"r1","patch":{"status":"running"}});
+        claude.message(&running);
+        claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker","run_id":"r1","task_type":"local_agent"}]}));
+        assert_eq!(backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}))),Some(json!([])),"pause_first={pause_first}");
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_inventory_with_an_old_run_cannot_remove_other_work_started_after_that_snapshot() {
+    let mut claude = claude();
+    for (task, run) in [("first", "r2"), ("second", "r1")] {
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":task,"run_id":run,"is_backgrounded":true}));
+    }
+    claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"first","run_id":"r1","task_type":"local_agent"}]}));
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"first","run_id":"r2","status":"completed"}))).unwrap();
+    assert_eq!(work.as_array().unwrap().len(), 1);
+    assert_eq!(work[0]["taskId"], "second");
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_unrecognized_task_state_does_not_turn_into_an_empty_background_report() {
+    for subtype in ["task_updated", "task_notification"] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+        let mut state = json!({"type":"system","subtype":subtype,"task_id":"worker","run_id":"r1"});
+        if subtype == "task_updated" {
+            state["patch"] = json!({"status":"future-paused"});
+        } else {
+            state["status"] = json!("future-paused");
+        }
+        let before = backgrounds(&claude.message(&state)).unwrap();
+        let work = backgrounds(
+            &claude
+                .message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})),
+        )
+        .unwrap_or(before);
+        assert!(!work.as_array().unwrap().is_empty(), "subtype={subtype}");
+    }
+}
+#[cfg(feature = "v2")]
+#[test]
+fn once_listed_background_work_stays_visible_during_a_foreground_turn_too() {
+    let mut claude = claude();
+    prompt(&mut claude, "p", "work");
+    claude.message(&json!({"type":"user","isReplay":true,"uuid":"p","message":{"role":"user","content":[{"type":"text","text":"work"}]}}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":false}));
+    let current = backgrounds(&claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker","run_id":"r1"}]}))).unwrap();
+    let work = backgrounds(
+        &claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})),
+    )
+    .unwrap_or(current);
+    assert!(!work.as_array().unwrap().is_empty());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_finished_run_cannot_be_revived_by_runless_inventory_or_running_updates() {
+    for message in [
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"worker"}]}),
+        json!({"type":"system","subtype":"task_updated","task_id":"worker","patch":{"status":"running"}}),
+    ] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+        claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}));
+        assert!(
+            backgrounds(&claude.message(&message)).is_none(),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn restarting_the_native_process_does_not_forget_unresolved_background_work() {
+    for crash in [false, true] {
+        let mut claude = claude();
+        let init = json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"});
+        claude.message(&init);
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+        if crash {
+            claude.exited();
+        } else {
+            claude.restarted();
+        }
+        let work = backgrounds(&claude.message(&init)).unwrap();
+        assert!(!work.as_array().unwrap().is_empty(), "crash={crash}");
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn unknown_delayed_updates_do_not_make_finished_runs_uncertain() {
+    for subtype in ["task_updated", "task_notification"] {
+        let mut claude = claude();
+        claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+        claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+        claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}));
+        let mut message = json!({"type":"system","subtype":subtype,"task_id":"worker"});
+        if subtype == "task_updated" {
+            message["patch"] = json!({"status":"future-status"});
+        } else {
+            message["status"] = json!("future-status");
+        }
+        assert!(
+            backgrounds(&claude.message(&message)).is_none(),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn configuration_is_ready_only_after_both_startup_control_replies_and_resets_on_exit() {
+    for reversed in [false, true] {
+        let mut claude = claude();
+        let calls = claude.started();
+        let replies = [
+            json!({"type":"control_response","response":{"subtype":"success","request_id":calls[0]["request_id"],"response":{"models":[]}}}),
+            json!({"type":"control_response","response":{"subtype":"success","request_id":calls[1]["request_id"],"response":{"applied":{"model":"opus","effort":"medium"}}}}),
+        ];
+        let first = if reversed { 1 } else { 0 };
+        assert!(
+            !claude
+                .message(&replies[first])
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: true }))
+        );
+        let events = claude.message(&replies[1 - first]);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::ConfigurationReady { ready: true })
+        ));
+        assert!(
+            claude
+                .message(&json!({"type":"ignored"}))
+                .iter()
+                .all(|event| !matches!(event, AgentEvent::ConfigurationReady { .. }))
+        );
+        assert!(
+            claude
+                .exited()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: false }))
+        );
+    }
 }

@@ -558,3 +558,27 @@ fn a_codex_without_a_home_of_its_own_runs_in_the_one_its_environment_names() {
         )]
     );
 }
+
+#[cfg(feature = "v2")]
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_session_processes_report_native_state_for_autonomous_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("state-starts");
+    let mut config = ClaudeConfig::new(vec!["true".into()]);
+    config.program = fixture("claude/fake-claude");
+    config.config_dir = Some(dir.path().join("claude-config"));
+    config.env = recording(&log, "work", "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS");
+    config
+        .env
+        .push(("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".into(), "0".into()));
+    use_every_way(acp_adapter::claude::adapter(config), dir.path().into()).await;
+    let starts = starts(&log);
+    let (_, vars) = starts
+        .iter()
+        .find(|(args, _)| args.contains("--input-format"))
+        .expect("the session process");
+    assert!(
+        vars.contains("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1"),
+        "{vars}"
+    );
+}

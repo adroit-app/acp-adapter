@@ -24,7 +24,29 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// An agent that takes each prompt at once and answers with its text. A
 /// prompt saying "wait" ends its turn only when `finish` is told; one saying
 /// "ask" asks permission and ends its turn when answered.
+#[derive(Clone, Default)]
+enum ConfigBehavior {
+    #[default]
+    Apply,
+    Wait(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+    Exit,
+}
+
+#[derive(Clone, Default)]
+enum CheckpointBehavior {
+    #[default]
+    Ready,
+    Refuse,
+    Wait(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+}
+
+type ConfigurationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 struct Scripted {
+    configuration: Arc<Mutex<Option<ConfigurationGate>>>,
+    checkpoint_behavior: Arc<Mutex<CheckpointBehavior>>,
+    config_behavior: Arc<Mutex<ConfigBehavior>>,
+    checkpoint_scope: Arc<Mutex<Option<String>>>,
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
     /// The id the agent gives every session it opens, when it names them
     /// itself.
@@ -65,6 +87,31 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn waits_for_configuration(&self) -> bool {
+        self.configuration.lock().unwrap().is_some()
+    }
+    fn checkpoint_ready(
+        &self,
+        _session: acp_adapter::acp::v1::schema::SessionId,
+        _cwd: std::path::PathBuf,
+    ) -> BoxFuture<'static, Result<(), acp_adapter::acp::Error>> {
+        let behavior = self.checkpoint_behavior.lock().unwrap().clone();
+        Box::pin(async move {
+            match behavior {
+                CheckpointBehavior::Ready => Ok(()),
+                CheckpointBehavior::Refuse => Err(acp_adapter::acp::Error::invalid_params()),
+                CheckpointBehavior::Wait(started, proceed) => {
+                    started.notify_one();
+                    proceed.notified().await;
+                    Ok(())
+                }
+            }
+        })
+    }
+    fn checkpoint_scope(&self) -> Option<String> {
+        self.checkpoint_scope.lock().unwrap().clone()
+    }
+
     fn info(&self) -> AgentInfo {
         AgentInfo {
             name: "scripted".into(),
@@ -164,9 +211,36 @@ impl Backend for Scripted {
                 ]),
             ),
         });
+        let configuration = self.configuration.lock().unwrap().clone();
+        let pending_configuration = configuration.is_some();
+        if let Some((started, proceed)) = configuration {
+            let events = events.clone();
+            tokio::spawn(async move {
+                started.notify_one();
+                proceed.notified().await;
+                let _ = events.send(AgentEvent::ConfigOptions {
+                    options: vec![model_option("small")],
+                    change: None,
+                });
+                let _ = events.send(AgentEvent::ConfigurationReady { ready: true });
+            });
+        }
+        let config_behavior = self.config_behavior.clone();
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
                 if let AgentCommand::SetConfigOption { change, value, .. } = &command {
+                    let behavior = config_behavior.lock().unwrap().clone();
+                    match behavior {
+                        ConfigBehavior::Apply => {}
+                        ConfigBehavior::Wait(entered, release) => {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        ConfigBehavior::Exit => {
+                            let _ = events.send(AgentEvent::Exited);
+                            break;
+                        }
+                    }
                     let model = serde_json::to_value(value).unwrap()["value"].clone();
                     let _ = events.send(AgentEvent::ConfigOptions {
                         options: vec![model_option(model.as_str().unwrap_or_default())],
@@ -193,6 +267,17 @@ impl Backend for Scripted {
                                 .message_id(MessageId::new(format!("reply-{id}"))),
                         ),
                     });
+                    if matches!(text.as_str(), "background" | "background_done") {
+                        let work = if text == "background_done" {
+                            Vec::new()
+                        } else {
+                            vec![v2::BackgroundWork::Other(v2::OtherBackgroundWork::new(
+                                "_scripted/task",
+                                Default::default(),
+                            ))]
+                        };
+                        let _ = events.send(AgentEvent::Background { work: Some(work) });
+                    }
                     if text == "compact" {
                         let _ = events.send(AgentEvent::Update {
                             session: session.clone(),
@@ -257,7 +342,11 @@ impl Backend for Scripted {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: named,
-                config_options: vec![model_option("small")],
+                config_options: if pending_configuration {
+                    Vec::new()
+                } else {
+                    vec![model_option("small")]
+                },
             })
         })
     }
@@ -277,6 +366,10 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
     let finish = Arc::new(Mutex::new(None));
     (
         Scripted {
+            configuration: Arc::default(),
+            checkpoint_behavior: Arc::default(),
+            config_behavior: Arc::default(),
+            checkpoint_scope: Arc::new(Mutex::new(Some("scripted-account".into()))),
             finish: finish.clone(),
             names: None,
             stall: None,
@@ -1115,6 +1208,570 @@ async fn a_v2_client_is_given_the_session_s_config_options_and_sets_them_through
             .block_task()
             .await;
         assert!(unknown.is_err(), "no session is open under that id");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_acp_host_restores_choices_and_accepted_keys_after_reopening_a_session() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let seen = run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(initialized.meta.unwrap()["acpAdapter"]["checkpoint"], 1);
+        let opened = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?;
+        let id = opened.session_id;
+        cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            v2::SessionConfigOptionValue::id("large"),
+        ))
+        .block_task()
+        .await?;
+        let mut request = prompt(&id, "echo once");
+        request.idempotency_key = Some(v2::IdempotencyKey::new("saved-key").unwrap());
+        let accepted = cx.send_request(request.clone()).block_task().await?;
+        // The next request follows the scripted backend's queued turn end.
+        let checkpoint = cx
+            .send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task()
+            .await?
+            .checkpoint;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        let restored = cx
+            .send_request(RestoreRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+                checkpoint,
+            })
+            .block_task()
+            .await?;
+        assert_eq!(
+            serde_json::to_value(restored.config_options).unwrap()[0]["currentValue"],
+            "large"
+        );
+        let repeated = cx.send_request(request).block_task().await?;
+        assert_eq!(repeated.message_id, accepted.message_id);
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        seen.iter()
+            .filter(|update| update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["text"] == "echo: echo once")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_are_refused_during_a_turn_and_cannot_restore_in_another_folder() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, finish) = scripted();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        assert!(
+            cx.send_request(CheckpointRequest {
+                session_id: session_id.clone()
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        finish.lock().unwrap().as_ref().unwrap().send(()).unwrap();
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/another"))
+            .block_task()
+            .await?;
+        assert!(
+            cx.send_request(RestoreRequest {
+                session_id,
+                checkpoint: saved.checkpoint
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restoring_session_refuses_new_work_and_closing_it_cancels_restoration() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let behavior = backend.config_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.clone());
+        cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "large",
+        ))
+        .block_task()
+        .await?;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = ConfigBehavior::Wait(entered.clone(), release.clone());
+        let restoring = cx.send_request(RestoreRequest {
+            session_id: session_id.clone(),
+            checkpoint: saved.checkpoint,
+        });
+        entered.notified().await;
+        assert!(
+            cx.send_request(prompt(&id, "must not run"))
+                .block_task()
+                .await
+                .is_err()
+        );
+        assert!(
+            cx.send_request(v2::SetSessionConfigOptionRequest::new(
+                id.clone(),
+                "model",
+                "small"
+            ))
+            .block_task()
+            .await
+            .is_err()
+        );
+        assert!(
+            cx.send_request(CheckpointRequest { session_id })
+                .block_task()
+                .await
+                .is_err()
+        );
+        cx.send_request(v2::CloseSessionRequest::new(id))
+            .block_task()
+            .await?;
+        assert!(restoring.block_task().await.is_err());
+        release.notify_one();
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backend_that_exits_while_restoring_fails_the_restore_request() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let behavior = backend.config_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.clone());
+        cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "large",
+        ))
+        .block_task()
+        .await?;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        *behavior.lock().unwrap() = ConfigBehavior::Exit;
+        assert!(
+            tokio::time::timeout(
+                TIMEOUT,
+                cx.send_request(RestoreRequest {
+                    session_id,
+                    checkpoint: saved.checkpoint
+                })
+                .block_task()
+            )
+            .await
+            .expect("the exit must answer the request")
+            .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn checkpoints_are_optional_and_are_bound_to_the_backend_account_scope() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let scope = backend.checkpoint_scope.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.clone());
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        *scope.lock().unwrap() = Some("another-account".into());
+        assert!(
+            cx.send_request(RestoreRequest {
+                session_id: session_id.clone(),
+                checkpoint: saved.checkpoint
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        *scope.lock().unwrap() = None;
+        assert!(
+            cx.send_request(CheckpointRequest { session_id })
+                .block_task()
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closed_agents_late_config_reply_cannot_change_a_reopened_session() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let behavior = backend.config_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.clone());
+        cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "large",
+        ))
+        .block_task()
+        .await?;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = ConfigBehavior::Wait(entered.clone(), release.clone());
+        let changing = cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "small",
+        ));
+        entered.notified().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        *behavior.lock().unwrap() = ConfigBehavior::Apply;
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        cx.send_request(RestoreRequest {
+            session_id,
+            checkpoint: saved.checkpoint,
+        })
+        .block_task()
+        .await?;
+        release.notify_one();
+        assert!(
+            changing.block_task().await.is_err(),
+            "closing cancels unanswered configuration changes"
+        );
+        let resumed = cx
+            .send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        assert_eq!(
+            serde_json::to_value(resumed.config_options).unwrap()[0]["currentValue"],
+            "large"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backend_without_a_checkpoint_scope_does_not_advertise_checkpoints() {
+    let (backend, _) = scripted();
+    *backend.checkpoint_scope.lock().unwrap() = None;
+    run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert!(
+            initialized.meta.unwrap()["acpAdapter"]
+                .get("checkpoint")
+                .is_none()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn every_foreground_state_keeps_the_background_snapshot_and_checkpoints_refuse_live_tasks() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        cx.send_request(prompt(&id, "background"))
+            .block_task()
+            .await?;
+        assert!(
+            cx.send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone())
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        cx.send_request(prompt(&id, "another turn"))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&id, "background_done"))
+            .block_task()
+            .await?;
+        cx.send_request(CheckpointRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone()),
+        })
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let states: Vec<_> = seen
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update")
+        .collect();
+    let first = states
+        .iter()
+        .position(|update| update["background"].is_array())
+        .unwrap();
+    assert!(
+        states[first..]
+            .iter()
+            .all(|update| update["background"].is_array())
+    );
+    assert!(
+        states[first..]
+            .iter()
+            .any(|update| update["state"] == "running"
+                && update["background"].as_array().unwrap().len() == 1)
+    );
+    assert!(
+        states.last().unwrap()["background"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_checkpoint_requires_native_history_and_checks_current_work_after_the_query() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let request = CheckpointRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+        };
+        *behavior.lock().unwrap() = CheckpointBehavior::Refuse;
+        assert!(cx.send_request(request.clone()).block_task().await.is_err());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(cx.send_request(request.clone()).block_task());
+        started.notified().await;
+        // A slow native-history check must not block prompt delivery.
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        proceed.notify_one();
+        assert!(
+            query.await.unwrap().is_err(),
+            "the session became busy during the check"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_session_cancels_its_native_history_check_before_reopening_the_same_id() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(
+            cx.send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task(),
+        );
+        started.notified().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), query)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restoration_waits_for_initial_configuration_before_deciding_a_saved_choice_is_unsupported()
+{
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let configuration = backend.configuration.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task()
+            .await?
+            .checkpoint;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *configuration.lock().unwrap() = Some((started.clone(), proceed.clone()));
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        started.notified().await;
+        let mut restoring = Box::pin(
+            cx.send_request(RestoreRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+                checkpoint: saved,
+            })
+            .block_task(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut restoring)
+                .await
+                .is_err(),
+            "restore must wait for native metadata"
+        );
+        let refused = cx
+            .send_request(v2::SetSessionConfigOptionRequest::new(
+                id,
+                "model",
+                v2::SessionConfigOptionValue::id("large"),
+            ))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .data
+                .as_ref()
+                .is_some_and(|data| data.to_string().contains("restoring"))
+        );
+        proceed.notify_one();
+        restoring.await?;
         Ok(())
     })
     .await;

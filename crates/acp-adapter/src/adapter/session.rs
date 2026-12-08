@@ -43,7 +43,7 @@ pub struct ClientView {
 }
 
 /// The ACP version a client speaks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     /// A prompt is answered when its turn ends.
     #[default]
@@ -84,7 +84,8 @@ pub struct Submit {
 }
 
 /// How a prompt request is answered.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Outcome {
     /// The prompt's turn ended, or the prompt was dropped before it ran
     /// ([`StopReason::Cancelled`]).
@@ -130,6 +131,8 @@ pub enum Effect {
     },
     /// v2: the session's foreground state changed.
     State(Activity),
+    #[cfg(feature = "v2")]
+    Background,
     /// Answer a request to set a config option: with every option as it now
     /// stands, or why it was not set.
     Configured {
@@ -174,6 +177,10 @@ enum Key {
 /// One session's state. See the module documentation.
 #[derive(Debug)]
 pub struct Session {
+    #[cfg(feature = "v2")]
+    background: Option<Vec<agent_client_protocol::v2::schema::BackgroundWork>>,
+    #[cfg(feature = "v2")]
+    reported_background: bool,
     id: SessionId,
     view: ClientView,
     held: VecDeque<Prompt>,
@@ -196,11 +203,16 @@ pub struct Session {
     title: Option<(String, bool)>,
     /// The config options the agent offers, as they last stood.
     config_options: Vec<SessionConfigOption>,
+    configuring: HashSet<ChangeId>,
 }
 
 impl Session {
     pub fn new(id: SessionId, view: ClientView) -> Self {
         Self {
+            #[cfg(feature = "v2")]
+            background: None,
+            #[cfg(feature = "v2")]
+            reported_background: false,
             id,
             view,
             held: VecDeque::new(),
@@ -214,7 +226,17 @@ impl Session {
             retries: HashMap::new(),
             title: None,
             config_options: Vec::new(),
+            configuring: HashSet::new(),
         }
+    }
+
+    /// The last complete background snapshot, or a conservative unknown item
+    /// if a backend that reported work has lost coverage.
+    #[cfg(feature = "v2")]
+    pub fn background(&self) -> Option<Vec<agent_client_protocol::v2::schema::BackgroundWork>> {
+        self.background
+            .clone()
+            .or_else(|| self.reported_background.then(|| vec![unknown_background()]))
     }
 
     pub fn id(&self) -> &SessionId {
@@ -287,6 +309,7 @@ impl Session {
                 result: Err(format!("{} takes no such value", config.0)),
             }];
         }
+        self.configuring.insert(ChangeId(request.0));
         vec![Effect::Agent(AgentCommand::SetConfigOption {
             change: ChangeId(request.0),
             config,
@@ -542,6 +565,16 @@ impl Session {
     pub fn agent(&mut self, event: AgentEvent) -> Vec<Effect> {
         let mut effects = Vec::new();
         match event {
+            #[cfg(feature = "v2")]
+            AgentEvent::ConfigurationReady { .. } => {}
+            #[cfg(feature = "v2")]
+            AgentEvent::Background { work } => {
+                self.reported_background |= work.is_some();
+                if self.background != work {
+                    self.background = work;
+                    effects.push(Effect::Background);
+                }
+            }
             AgentEvent::Taken { id } => {
                 let v2 = self.v2();
                 if self.title.is_none()
@@ -614,20 +647,26 @@ impl Session {
             AgentEvent::ConfigOptions { options, change } => {
                 self.config_options = options.clone();
                 match change {
-                    Some(change) => effects.push(Effect::Configured {
-                        request: RequestId(change.0),
-                        result: Ok(options),
-                    }),
+                    Some(change) => {
+                        self.configuring.remove(&change);
+                        effects.push(Effect::Configured {
+                            request: RequestId(change.0),
+                            result: Ok(options),
+                        });
+                    }
                     None => effects.push(Effect::Update {
                         session: self.id.clone(),
                         update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
                     }),
                 }
             }
-            AgentEvent::ConfigRefused { change, error } => effects.push(Effect::Configured {
-                request: RequestId(change.0),
-                result: Err(error),
-            }),
+            AgentEvent::ConfigRefused { change, error } => {
+                self.configuring.remove(&change);
+                effects.push(Effect::Configured {
+                    request: RequestId(change.0),
+                    result: Err(error),
+                });
+            }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::Exited => {
                 // The questions went with the process.
@@ -849,3 +888,15 @@ fn prompt_title(prompt: &[ContentBlock]) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+mod checkpoint;
+pub use checkpoint::{Checkpoint, Restoration};
+
+#[cfg(feature = "v2")]
+pub(crate) fn unknown_background() -> agent_client_protocol::v2::schema::BackgroundWork {
+    use agent_client_protocol::v2::schema::{BackgroundWork, OtherBackgroundWork};
+    BackgroundWork::Other(OtherBackgroundWork::new(
+        "_acp-adapter/unreported-work",
+        Default::default(),
+    ))
+}

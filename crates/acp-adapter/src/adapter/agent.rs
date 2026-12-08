@@ -14,7 +14,9 @@ use crate::usage::AccountUsage;
 /// The id of one prompt, unique in its session. Agents that record the ids
 /// of user messages are given this one, so a reloaded history names the
 /// same prompts.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct PromptId(pub String);
 
 impl std::fmt::Display for PromptId {
@@ -63,6 +65,14 @@ pub enum AgentCommand {
 /// What the agent did, as its translation tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
+    /// v2: the backend has settled its initial configuration, or lost that process.
+    #[cfg(feature = "v2")]
+    ConfigurationReady { ready: bool },
+    /// v2: observed work that can outlive foreground prompts; `None` is unknown.
+    #[cfg(feature = "v2")]
+    Background {
+        work: Option<Vec<agent_client_protocol::v2::schema::BackgroundWork>>,
+    },
     /// The agent took the prompt: it is now part of the conversation and its
     /// turn runs.
     Taken { id: PromptId },

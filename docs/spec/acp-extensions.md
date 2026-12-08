@@ -14,6 +14,7 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
+| `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 
 These are a format acp-adapter defines for others, so they are described in
 full.
@@ -172,3 +173,75 @@ spec; a session whose agent reports none sends none.
   "params": { "sessionId": "…", "agent": "claude", "account": "/home/me/.claude", "limits": [] }
 }
 ```
+
+## Idle-session checkpoints (v2)
+
+A backend that can bind a checkpoint to its agent and account directory
+advertises `_meta.acpAdapter.checkpoint: 1` in `initialize`. Without it,
+the checkpoint methods are not supported.
+
+A host may retain adapter-owned session state before stopping an idle
+process. The host must first prevent new work and establish that the backend
+has no background work: a checkpoint only establishes that no foreground
+turn, held prompt, unanswered question or configuration change remains.
+The runtime also requires native history that can reopen the conversation.
+A newly opened conversation without retained history cannot be checkpointed.
+A slow history check does not block other session work; readiness is checked
+again against the current session before returning the token.
+
+```json
+{ "method": "_acp-adapter/session/checkpoint", "params": { "sessionId": "…" } }
+```
+
+```json
+{ "checkpoint": "opaque token" }
+```
+
+The token contains session permission grants. Store it privately, unchanged,
+outside the conversation log. Unsupported or oversized state is refused.
+
+After resuming that conversation, before delivering any prompt, the host
+restores the token. The agent, account directory, working directory,
+conversation and ACP version must match.
+
+```json
+{ "method": "_acp-adapter/session/restore", "params": { "sessionId": "…", "checkpoint": "opaque token" } }
+```
+
+The response carries `configOptions` as `session/set_config_option` does.
+Restoration waits for the backend's startup configuration before deciding
+whether a saved choice is supported. A backend that never becomes ready is
+refused within a bounded wait. It succeeds only after the backend accepts every saved configuration choice
+and the adapter installs the saved session state. While restoring, new
+prompts and configuration or title changes are refused. Closing the session
+cancels restoration. A failure after restoration starts closes the session
+rather than letting it accept prompts with partially restored settings.
+An invalid token is refused before restoration starts.
+
+## Background work (v2)
+
+Background work uses ACP v2's `state_update.background` complete snapshot.
+An omitted list means that the adapter cannot account for background work;
+it must not be read as an empty list. Once reporting starts, every state
+snapshot keeps the list. If coverage is lost, a conservative unknown-work
+item remains until the backend can account for its work again. Checkpoints
+are refused while that list is non-empty.
+
+For native work without an announced ACP terminal, tool call or subagent,
+the adapter defines these custom ACP background items:
+
+```json
+{ "type": "_acp-adapter/task", "taskId": "native-task", "runId": "native-run", "taskType": "local_bash", "description": "Build the project" }
+```
+
+`taskId` identifies the backend's task. `runId`, `taskType` and `description`
+are optional, supplied when the backend knows them; `runId` distinguishes
+successive runs of one task. These ids do not name ACP sessions or terminals.
+
+```json
+{ "type": "_acp-adapter/unreported-work" }
+```
+
+This item means that work was observed but the adapter cannot account for
+its lifetime. Hosts must preserve the session until the backend supplies a
+complete safe snapshot or the user explicitly ends it.

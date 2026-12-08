@@ -163,6 +163,8 @@ impl Running {
     fn start(launch: &Launch, config: &Path, resume: bool) -> std::io::Result<Self> {
         let mut command = Command::new(&launch.program);
         crate::command::set(&mut command, &launch.env);
+        #[cfg(feature = "v2")]
+        command.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
         let mut child = command
             .args(arguments(launch, config, resume))
             .current_dir(&launch.cwd)

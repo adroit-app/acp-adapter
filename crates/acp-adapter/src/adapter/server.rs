@@ -152,6 +152,29 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// Whether v2 restoration waits for an ordered ConfigurationReady event.
+    fn waits_for_configuration(&self) -> bool {
+        false
+    }
+
+    /// A stable namespace for this backend and its account directory. Checkpoint
+    /// restoration is disabled unless the backend can bind grants to that scope.
+    /// It must change when a different agent or account directory is selected.
+    fn checkpoint_scope(&self) -> Option<String> {
+        None
+    }
+
+    /// Verifies that native history can reopen this exact session after the
+    /// process ends. Checkpoint-capable backends opt in explicitly. The future
+    /// runs outside the receive loop and must not block the runtime.
+    fn checkpoint_ready(
+        &self,
+        _session: SessionId,
+        _cwd: PathBuf,
+    ) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
     /// The id of a new session. A backend whose agent keeps its own session
     /// ids returns one the agent takes.
     fn new_session_id(&self) -> SessionId {
@@ -1049,6 +1072,8 @@ impl<B: Backend> State<B> {
             }
             // v2 only.
             Effect::Inserted { .. } | Effect::State(_) => Ok(()),
+            #[cfg(feature = "v2")]
+            Effect::Background => Ok(()),
             Effect::Update { session, update } => self
                 .cx
                 .send_notification(SessionNotification::new(session, update)),

@@ -97,6 +97,19 @@ while (my $line = <STDIN>) {
         $thread = $params->{threadId} // "thr-fake-$threads";
         send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
             model => 'gpt-5.5', reasoningEffort => 'high', approvalPolicy => 'on-request' } });
+    } elsif ($method eq 'thread/read') {
+        if ($params->{threadId} eq 'metadata-only') {
+            if ($params->{includeTurns}) {
+                send_message({ id => $id, error => { code => -32602, message => 'no retained rollout' } });
+            } else {
+                send_message({ id => $id, result => { thread => { id => 'metadata-only' } } });
+            }
+        } elsif ($params->{threadId} eq 'retained-thread' || $params->{threadId} eq 'wrong-thread') {
+            my $id_read = $params->{threadId} eq 'wrong-thread' ? 'another-thread' : $params->{threadId};
+            send_message({ id => $id, result => { thread => { id => $id_read, turns => [] } } });
+        } else {
+            send_message({ id => $id, error => { code => -32602, message => 'no retained thread' } });
+        }
     } elsif ($method eq 'model/list') {
         my $model = sub {
             my ($name, $default, @efforts) = @_;

@@ -7,6 +7,8 @@
 //! serves it by calling [`permission::serve`] when started that way.
 
 pub mod auth;
+#[cfg(feature = "v2")]
+mod background;
 pub mod commands;
 mod options;
 pub mod permission;
@@ -160,6 +162,42 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn waits_for_configuration(&self) -> bool {
+        true
+    }
+
+    fn checkpoint_ready(
+        &self,
+        session: SessionId,
+        cwd: PathBuf,
+    ) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
+        let config_dir = self.config_dir();
+        Box::pin(async move {
+            let path = find_transcript(config_dir, cwd.clone(), &session).await;
+            let retained = match path {
+                Some(path) => {
+                    off_the_runtime(move || {
+                        std::fs::read_to_string(path).ok().is_some_and(|jsonl| {
+                            !transcript::read(&session, &cwd, &jsonl).updates.is_empty()
+                        })
+                    })
+                    .await?
+                }
+                None => false,
+            };
+            if retained {
+                Ok(())
+            } else {
+                Err(crate::acp::Error::invalid_params()
+                    .data("Claude Code has not retained a conversation for this session yet"))
+            }
+        })
+    }
+
+    fn checkpoint_scope(&self) -> Option<String> {
+        crate::command::checkpoint_scope("claude", self.config_dir()?)
+    }
+
     fn info(&self) -> AgentInfo {
         AgentInfo {
             name: "acp-adapter".into(),

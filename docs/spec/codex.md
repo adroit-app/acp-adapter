@@ -128,6 +128,14 @@ account signed in with an API key has none.
   Codex says during a turn that they moved, with Codex's home as the
   account.
 
+## Idle-session state
+
+ACP v2 hosts can retain and restore the adapter's session-local state with
+[checkpoints](acp-extensions.md#idle-session-checkpoints-v2). Restoration
+stays within the same agent and account directory, including explicit
+configuration and environment overrides. A relative account-directory
+setting disables checkpoints; it does not change how the agent runs.
+
 ## Not supported
 
 - Session modes, and its approval policy and sandbox as config options.

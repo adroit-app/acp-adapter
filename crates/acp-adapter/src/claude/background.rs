@@ -1,0 +1,367 @@
+//! Native task membership and lifecycle together guard work outside the prompt.
+
+use crate::acp::v2::schema::{BackgroundWork, OtherBackgroundWork};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const MAX_TASKS: usize = 1024;
+const MAX_RUNS: usize = 16 * MAX_TASKS;
+
+#[derive(Clone, Debug)]
+struct Task {
+    run: Option<String>,
+    description: Option<String>,
+    kind: Option<String>,
+    backgrounded: Option<bool>,
+    listed: bool,
+    paused: bool,
+}
+
+impl Task {
+    fn read(value: &Value, backgrounded: Option<bool>) -> Self {
+        Self {
+            run: value["run_id"]
+                .as_str()
+                .filter(|id| id.len() <= 512)
+                .map(str::to_string),
+            description: value["description"]
+                .as_str()
+                .map(|s| s.chars().take(256).collect()),
+            kind: value["task_type"]
+                .as_str()
+                .map(|s| s.chars().take(64).collect()),
+            backgrounded: value["is_backgrounded"].as_bool().or(backgrounded),
+            listed: false,
+            paused: value["status"] == "paused",
+        }
+    }
+    fn work(&self, id: &str) -> BackgroundWork {
+        let mut fields = vec![("taskId".into(), json!(id))];
+        if let Some(run) = &self.run {
+            fields.push(("runId".into(), json!(run)));
+        }
+        if let Some(description) = &self.description {
+            fields.push(("description".into(), json!(description)));
+        }
+        if let Some(kind) = &self.kind {
+            fields.push(("taskType".into(), json!(kind)));
+        }
+        BackgroundWork::Other(OtherBackgroundWork::new(
+            "_acp-adapter/task",
+            fields.into_iter().collect(),
+        ))
+    }
+}
+
+// Only a terminal frame proves that work ended; inventory omission may
+// precede a pause notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Active,
+    Finished,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    Start,
+    Progress,
+    Live,
+    Finished,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Background {
+    lifecycle: BTreeMap<String, Task>,
+    runs: BTreeMap<String, (Option<String>, End)>,
+    known: bool,
+    observed: bool,
+    uncertain: bool,
+    native_running: bool,
+    reported: Option<Vec<BackgroundWork>>,
+}
+
+fn same_or_unknown_run(left: &Option<String>, right: &Option<String>) -> bool {
+    left.is_none() || right.is_none() || left == right
+}
+
+fn active(status: &Value) -> bool {
+    matches!(status.as_str(), Some("pending" | "running" | "paused"))
+}
+
+fn terminal(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("completed" | "failed" | "stopped" | "killed")
+    )
+}
+
+fn supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    let Some(Ok(major)) = parts.next() else {
+        return false;
+    };
+    let Some(Ok(minor)) = parts.next() else {
+        return false;
+    };
+    let Some(Ok(patch)) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && (major, minor, patch) >= (2, 1, 203)
+}
+
+impl Background {
+    pub(super) fn reported(&self) -> bool {
+        self.reported.is_some()
+    }
+
+    pub(super) fn lost_process(&mut self, foreground: bool) {
+        self.uncertain |= foreground
+            || self.observed && !self.known
+            || self.native_running
+            || !self.lifecycle.is_empty();
+        self.known = false;
+        self.observed = false;
+        self.native_running = false;
+        self.reported = None;
+    }
+
+    fn stale(&self, value: &Value) -> bool {
+        let Some(id) = value["task_id"].as_str() else {
+            return false;
+        };
+        let Some((latest, ended)) = self.runs.get(id) else {
+            return false;
+        };
+        match (value["run_id"].as_str(), latest.as_deref()) {
+            (Some(run), Some(latest)) => run < latest || run == latest && *ended == End::Finished,
+            (None, _) => *ended == End::Finished && !self.lifecycle.contains_key(id),
+            _ => false,
+        }
+    }
+
+    fn observe_run(&mut self, value: &Value, evidence: Evidence) -> bool {
+        let Some(id) = value["task_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512)
+        else {
+            self.uncertain = true;
+            return false;
+        };
+        let run = value["run_id"].as_str();
+        if value
+            .get("run_id")
+            .is_some_and(|run| !run.is_null() && !run.is_string())
+            || run.is_some_and(|run| run.len() > 512)
+            || self.runs.len() >= MAX_RUNS && !self.runs.contains_key(id)
+        {
+            self.uncertain = true;
+            return false;
+        }
+        let live = self.lifecycle.contains_key(id);
+        if let Some((latest, ended)) = self.runs.get(id) {
+            match (run, latest.as_deref()) {
+                // Native run IDs sort by start order; arrival order can differ.
+                (Some(run), Some(latest)) if run < latest => return false,
+                (Some(run), Some(latest)) if run == latest && *ended == End::Finished => {
+                    return false;
+                }
+                (None, _) if *ended == End::Finished && !live && evidence != Evidence::Start => {
+                    return false;
+                }
+                (None, _) if *ended == End::Finished && !live && evidence == Evidence::Finished => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if let Some(run) = run {
+            if self
+                .lifecycle
+                .get(id)
+                .and_then(|task| task.run.as_deref())
+                .is_some_and(|current| current < run)
+            {
+                self.lifecycle.remove(id);
+            }
+            self.runs
+                .insert(id.to_string(), (Some(run.to_string()), End::Active));
+        } else {
+            self.runs
+                .entry(id.to_string())
+                .or_insert((None, End::Active));
+        }
+        true
+    }
+
+    fn add(&mut self, value: &Value, started: bool, listed: bool) {
+        let known = value["task_id"]
+            .as_str()
+            .is_some_and(|id| self.runs.contains_key(id));
+        let evidence = if started {
+            Evidence::Start
+        } else if listed || active(&value["status"]) {
+            Evidence::Live
+        } else {
+            Evidence::Progress
+        };
+        if !self.observe_run(value, evidence) {
+            return;
+        }
+        let Some(id) = value["task_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512)
+        else {
+            self.uncertain = true;
+            return;
+        };
+        if self.lifecycle.len() >= MAX_TASKS && !self.lifecycle.contains_key(id) {
+            self.uncertain = true;
+            return;
+        }
+        if value["run_id"].as_str().is_some_and(|id| id.len() > 512) {
+            self.uncertain = true;
+        }
+        let mut task = Task::read(value, listed.then_some(true));
+        task.listed = listed;
+        if started
+            && value["run_id"].as_str().is_none()
+            && known
+            && !self.lifecycle.contains_key(id)
+        {
+            self.uncertain = true;
+        }
+        if let Some(current) = self.lifecycle.get(id)
+            && same_or_unknown_run(&current.run, &task.run)
+        {
+            task.run = task.run.or_else(|| current.run.clone());
+            task.description = task.description.or_else(|| current.description.clone());
+            task.kind = task.kind.or_else(|| current.kind.clone());
+            task.backgrounded = value["is_backgrounded"].as_bool().or(current.backgrounded);
+            task.listed |= current.listed;
+            if value.get("status").is_none() {
+                task.paused = current.paused;
+            }
+        }
+        self.lifecycle.insert(id.to_string(), task);
+    }
+
+    fn ended(&mut self, value: &Value) {
+        if !self.observe_run(value, Evidence::Finished) {
+            return;
+        }
+        if let Some(id) = value["task_id"].as_str() {
+            self.lifecycle.remove(id);
+            if let Some((_, ended)) = self.runs.get_mut(id) {
+                *ended = End::Finished;
+            }
+        }
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        value: &Value,
+        foreground: bool,
+    ) -> Option<Option<Vec<BackgroundWork>>> {
+        self.observed = true;
+        let scheduled = |block: &Value| {
+            block["type"] == "tool_use"
+                && matches!(
+                    block["name"].as_str(),
+                    Some("CronCreate" | "ScheduleWakeup" | "RemoteTrigger")
+                )
+        };
+        if value["type"] == "assistant"
+            && value["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(scheduled))
+            || value["type"] == "stream_event" && scheduled(&value["event"]["content_block"])
+        {
+            // Scheduled work need not appear in the live-task inventory yet.
+            self.uncertain = true;
+        }
+        if value["type"] == "system" {
+            match value["subtype"].as_str() {
+                Some("init") => {
+                    if value["claude_code_version"].as_str().is_some_and(supported) {
+                        // These CLIs emit membership changes, not an initial empty snapshot.
+                        self.known = true;
+                    }
+                }
+                Some("task_started") => self.add(value, true, false),
+                Some("task_progress") => self.add(value, false, false),
+                Some("task_notification") if terminal(&value["status"]) => self.ended(value),
+                Some("task_notification") => {
+                    if !self.stale(value) {
+                        self.uncertain = true;
+                    }
+                }
+                Some("task_updated") if terminal(&value["patch"]["status"]) => self.ended(value),
+                Some("task_updated") => {
+                    let mut update = value.clone();
+                    if let Some(patch) = value["patch"].as_object() {
+                        for (key, item) in patch {
+                            update[key] = item.clone();
+                        }
+                    }
+                    if self.stale(&update) {
+                        return self.snapshot(foreground);
+                    }
+                    let known = value["task_id"]
+                        .as_str()
+                        .is_some_and(|id| self.lifecycle.contains_key(id));
+                    if update
+                        .get("status")
+                        .is_some_and(|status| !active(status) && !terminal(status))
+                    {
+                        self.uncertain = true;
+                    }
+                    if known || active(&update["status"]) {
+                        self.add(&update, false, false);
+                    }
+                }
+                Some("background_tasks_changed") => {
+                    if let Some(tasks) = value["tasks"]
+                        .as_array()
+                        .filter(|tasks| tasks.len() <= MAX_TASKS)
+                    {
+                        // Positive observations add work. Absence alone does not
+                        // prove completion, even in a complete native inventory.
+                        for task in tasks {
+                            self.add(task, false, true);
+                        }
+                        self.known = true;
+                    } else {
+                        self.uncertain = true;
+                    }
+                }
+                Some("session_state_changed") => match value["state"].as_str() {
+                    Some("idle") => self.native_running = false,
+                    Some("running" | "requires_action") => self.native_running = true,
+                    _ => self.uncertain = true,
+                },
+                _ => {}
+            }
+        }
+        self.snapshot(foreground)
+    }
+
+    fn snapshot(&mut self, foreground: bool) -> Option<Option<Vec<BackgroundWork>>> {
+        let mut tasks = BTreeMap::new();
+        // A foreground task can become detached without another start frame.
+        // An inventory alone would lose it in the gap around the turn's result.
+        for (id, task) in &self.lifecycle {
+            if task.paused || task.listed || task.backgrounded != Some(false) || !foreground {
+                tasks.insert(id.clone(), task.clone());
+            }
+        }
+        let mut work: Vec<_> = tasks.iter().map(|(id, task)| task.work(id)).collect();
+        if self.uncertain || self.native_running && !foreground {
+            work.push(crate::adapter::session::unknown_background());
+        }
+        let work = (self.known || !work.is_empty()).then_some(work);
+        if self.reported == work {
+            return None;
+        }
+        self.reported = work.clone();
+        Some(work)
+    }
+}

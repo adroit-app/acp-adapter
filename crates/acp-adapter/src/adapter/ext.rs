@@ -121,6 +121,47 @@ pub struct UsageLimitsChangedNotification {
     pub usage: AccountUsage,
 }
 
+/// Captures the adapter-owned state of an idle session (ACP v2 only).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/checkpoint", response = CheckpointResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRequest {
+    pub session_id: SessionId,
+}
+
+/// A private token: preserve it unchanged and never put it in a conversation log.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionCheckpoint(pub(crate) String);
+
+impl std::fmt::Debug for SessionCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionCheckpoint(<opaque>)")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+pub struct CheckpointResponse {
+    pub checkpoint: SessionCheckpoint,
+}
+
+/// Restores a checkpoint after resuming its conversation, before any prompt.
+#[cfg(feature = "v2")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/restore", response = RestoreResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRequest {
+    pub session_id: SessionId,
+    pub checkpoint: SessionCheckpoint,
+}
+
+#[cfg(feature = "v2")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResponse {
+    pub config_options: Vec<agent_client_protocol::v2::schema::SessionConfigOption>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

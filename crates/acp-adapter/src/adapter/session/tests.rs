@@ -1207,3 +1207,220 @@ fn compactions_are_told_only_to_a_client_that_takes_them() {
         }
     }
 }
+
+#[test]
+fn an_idle_checkpoint_retains_session_grants_and_accepted_keys_after_reconstruction() {
+    let mut original = session();
+    original.prompt(RequestId(1), keyed("work", "accepted"));
+    original.agent(AgentEvent::Asked {
+        ask: AskId("a".into()),
+        question: permission(Some("rule")),
+    });
+    original.answered(
+        AskId("a".into()),
+        Answer::Selected {
+            option: "always".into(),
+        },
+    );
+    original.agent(ended());
+    let saved = original.checkpoint().unwrap();
+    let encoded = serde_json::to_string(&saved).unwrap();
+    let saved = serde_json::from_str(&encoded).unwrap();
+    let mut restored = session();
+    restored.restore(&saved).unwrap();
+    let replay = restored.prompt(RequestId(2), keyed("work", "accepted"));
+    assert!(sent(&replay).is_empty());
+    assert_eq!(
+        responses(&replay),
+        [(2, Outcome::Stopped(StopReason::EndTurn))]
+    );
+    let permission = restored.agent(AgentEvent::Asked {
+        ask: AskId("b".into()),
+        question: permission(Some("rule")),
+    });
+    assert!(permission.iter().any(|effect| matches!(effect, Effect::Agent(AgentCommand::Answer {answer:Answer::Selected {option},..}) if option == "always")));
+}
+
+#[test]
+fn checkpoints_refuse_busy_sessions_and_cannot_move_grants_to_another_conversation() {
+    let mut busy = session();
+    busy.prompt(RequestId(1), submit("working"));
+    assert!(busy.checkpoint().is_err());
+    let saved = session().checkpoint().unwrap();
+    assert!(busy.restore(&saved).is_err());
+    let mut other = Session::new(SessionId::new("other"), ClientView::default());
+    assert!(other.restore(&saved).is_err());
+}
+
+#[test]
+fn restoring_configuration_refuses_unavailable_choices_without_mutating_the_session() {
+    let mut original = session();
+    original.offer(thinking("high"));
+    let saved = original.checkpoint().unwrap();
+    let mut restored = session();
+    assert!(restored.restore(&saved).is_err());
+    restored.offer(thinking("low"));
+    assert!(restored.restore(&saved).is_err());
+    let mut plan = restored.restoration(&saved).unwrap();
+    assert_eq!(
+        plan.next(&restored).unwrap(),
+        Some((
+            "thought_level".into(),
+            SessionConfigOptionValue::from("high")
+        ))
+    );
+    restored.agent(AgentEvent::ConfigOptions {
+        options: thinking("high"),
+        change: None,
+    });
+    plan.finish(&mut restored).unwrap();
+    assert_eq!(
+        restored.config_options(),
+        thinking("high"),
+        "the backend applied the restored choice"
+    );
+}
+
+#[test]
+fn checkpoint_restoration_keeps_v2_accepted_message_ids() {
+    let view = ClientView {
+        protocol: Protocol::V2,
+        ..ClientView::default()
+    };
+    let mut original = Session::new(SessionId::new("s"), view);
+    let given = sent(&original.prompt(RequestId(1), keyed("work", "accepted")))[0]
+        .0
+        .clone();
+    original.agent(AgentEvent::Taken { id: given.clone() });
+    original.agent(ended());
+    let saved = original.checkpoint().unwrap();
+    let mut restored = Session::new(SessionId::new("s"), view);
+    restored.restore(&saved).unwrap();
+    let effects = restored.prompt(RequestId(2), keyed("work", "accepted"));
+    assert!(sent(&effects).is_empty());
+    assert_eq!(responses(&effects), [(2, Outcome::Inserted(given))]);
+}
+
+#[test]
+fn unsupported_checkpoints_and_open_questions_leave_existing_state_unchanged() {
+    let mut restored = session();
+    let before = restored.checkpoint().unwrap();
+    for encoded in ["2:future", "1:not json"] {
+        let unsupported = serde_json::from_value(serde_json::json!(encoded)).unwrap();
+        assert!(restored.restore(&unsupported).is_err());
+        assert_eq!(restored.checkpoint().unwrap(), before);
+    }
+    restored.agent(AgentEvent::Asked {
+        ask: AskId("a".into()),
+        question: permission(Some("pending")),
+    });
+    assert!(restored.checkpoint().is_err());
+    assert!(restored.restore(&before).is_err());
+}
+
+#[test]
+fn restoration_defers_dependent_choices_until_the_model_makes_them_available() {
+    fn model(current: &str) -> SessionConfigOption {
+        SessionConfigOption::select(
+            "model",
+            "Model",
+            current.to_string(),
+            vec![
+                SessionConfigSelectOption::new("base", "Base"),
+                SessionConfigSelectOption::new("large", "Large"),
+            ],
+        )
+    }
+    let mut original = session();
+    let mut options = thinking("high");
+    options.push(model("large"));
+    original.offer(options);
+    let saved = original.checkpoint().unwrap();
+    let mut restored = session();
+    restored.offer(vec![
+        SessionConfigOption::select(
+            "thought_level",
+            "Thinking",
+            "low",
+            vec![SessionConfigSelectOption::new("low", "Low")],
+        ),
+        model("base"),
+    ]);
+    let mut plan = restored.restoration(&saved).unwrap();
+    assert_eq!(
+        plan.next(&restored).unwrap(),
+        Some(("model".into(), "large".into()))
+    );
+    let mut options = thinking("low");
+    options.push(model("large"));
+    restored.offer(options);
+    assert_eq!(
+        plan.next(&restored).unwrap(),
+        Some(("thought_level".into(), "high".into()))
+    );
+    let mut options = thinking("high");
+    options.push(model("large"));
+    restored.offer(options);
+    assert_eq!(plan.next(&restored).unwrap(), None);
+    plan.finish(&mut restored).unwrap();
+}
+
+#[test]
+fn a_backend_that_changes_only_option_labels_does_not_make_restoration_progress() {
+    let mut original = session();
+    original.offer(thinking("high"));
+    let saved = original.checkpoint().unwrap();
+    let mut restored = session();
+    restored.offer(thinking("low"));
+    let mut plan = restored.restoration(&saved).unwrap();
+    assert!(plan.next(&restored).unwrap().is_some());
+    let mut unchanged = thinking("low");
+    unchanged[0].name = "Different label".into();
+    restored.offer(unchanged);
+    assert!(plan.next(&restored).is_err());
+}
+
+#[test]
+fn checkpoints_wait_until_configuration_requests_are_answered() {
+    let mut live = session();
+    live.offer(thinking("low"));
+    let saved = live.checkpoint().unwrap();
+    live.set_config_option(
+        RequestId(7),
+        SessionConfigId::new("thought_level"),
+        "high".into(),
+    );
+    assert!(live.checkpoint().is_err());
+    assert!(live.restore(&saved).is_err());
+    live.agent(AgentEvent::ConfigRefused {
+        change: ChangeId(7),
+        error: "not now".into(),
+    });
+    assert!(live.checkpoint().is_ok());
+    live.set_config_option(
+        RequestId(8),
+        SessionConfigId::new("thought_level"),
+        "high".into(),
+    );
+    live.agent(AgentEvent::ConfigOptions {
+        options: thinking("high"),
+        change: Some(ChangeId(8)),
+    });
+    assert!(live.checkpoint().is_ok());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn checkpoints_refuse_background_work_and_lost_coverage_until_an_empty_snapshot() {
+    let mut live = session();
+    live.agent(AgentEvent::Background {
+        work: Some(vec![unknown_background()]),
+    });
+    assert!(live.checkpoint().is_err());
+    live.agent(AgentEvent::Background { work: None });
+    assert!(live.checkpoint().is_err());
+    live.agent(AgentEvent::Background {
+        work: Some(Vec::new()),
+    });
+    assert!(live.checkpoint().is_ok());
+}
