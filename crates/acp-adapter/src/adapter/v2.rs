@@ -7,6 +7,8 @@
 //! What v2 has no equivalent for stays acp-adapter's own extension: the
 //! queue methods and `_meta.acpAdapter.steer`.
 
+mod checkpoint;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,8 +24,9 @@ use crate::acp::v1::schema as v1;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 use crate::adapter::convert;
 use crate::adapter::ext::{
-    HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
-    QueueRemoveRequest, QueueRemoveResponse, UsageLimitsChangedNotification,
+    CheckpointRequest, CheckpointResponse, HeldPrompt, PromptMeta, QueueChangedNotification,
+    QueueListRequest, QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest,
+    RestoreResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
@@ -68,10 +71,12 @@ enum Inbox {
         Responder<v2::SetSessionConfigOptionResponse>,
     ),
     Cancel(v2::CancelSessionNotification),
+    Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
+    Restore(RestoreRequest, Responder<RestoreResponse>),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
-    Agent(v1::SessionId, Box<AgentEvent>),
-    Answered(v1::SessionId, AskId, Answer),
+    Agent(v1::SessionId, u64, Box<AgentEvent>),
+    Answered(v1::SessionId, u64, AskId, Answer),
     #[cfg(feature = "session-title")]
     SetTitle(
         v2::SetSessionTitleRequest,
@@ -81,7 +86,9 @@ enum Inbox {
     Opened(Box<Done>),
     /// The user's title was kept; the session takes it.
     #[cfg(feature = "session-title")]
-    Retitled(v1::SessionId, String),
+    Retitled(v1::SessionId, u64, String),
+    #[cfg(feature = "session-title")]
+    RetitleFailed(v1::SessionId, u64),
 }
 
 /// A session the backend is opening, and the request that waits on it.
@@ -176,6 +183,14 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 forward!(v2::SetSessionConfigOptionRequest, |request, responder| {
                     Inbox::SetConfig(Box::new(request), responder)
                 }),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(CheckpointRequest, Inbox::Checkpoint),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(RestoreRequest, Inbox::Restore),
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
@@ -282,6 +297,11 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
 }
 
 struct Live {
+    generation: u64,
+    restoring: Option<checkpoint::Restoring>,
+    prompted: bool,
+    retitling: usize,
+    ended: bool,
     session: Session,
     commands: mpsc::UnboundedSender<AgentCommand>,
     cwd: PathBuf,
@@ -304,7 +324,7 @@ struct State<B> {
     opening: HashMap<v1::SessionId, Opening>,
     generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
-    configs: HashMap<RequestId, Responder<v2::SetSessionConfigOptionResponse>>,
+    configs: HashMap<RequestId, (v1::SessionId, Responder<v2::SetSessionConfigOptionResponse>)>,
     next_request: u64,
 }
 
@@ -364,6 +384,15 @@ pub fn state_update(activity: &Activity) -> Option<v2::SessionUpdate> {
 }
 
 impl<B: Backend> State<B> {
+    fn refuse_restoring<T: agent_client_protocol::JsonRpcResponse>(
+        &self,
+        responder: Responder<T>,
+    ) -> crate::acp::Result<()> {
+        responder.respond_with_error(
+            crate::acp::Error::invalid_params().data("the session is restoring its checkpoint"),
+        )
+    }
+
     async fn handle(&mut self, message: Inbox) {
         let result = match message {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
@@ -382,7 +411,26 @@ impl<B: Backend> State<B> {
                             .data("the session was closed while it opened"),
                     );
                 }
+                if let Some(restoring) = self
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|live| live.restoring.take())
+                {
+                    let _ = restoring.cancel();
+                }
                 self.with_session(&id, Session::close);
+                let pending: Vec<_> = self
+                    .configs
+                    .iter()
+                    .filter(|(_, (session, _))| *session == id)
+                    .map(|(request, _)| *request)
+                    .collect();
+                for request in pending {
+                    if let Some((_, responder)) = self.configs.remove(&request) {
+                        let _ =
+                            responder.respond_with_error(crate::acp::Error::request_cancelled());
+                    }
+                }
                 // Dropping the link ends the agent's process.
                 self.sessions.remove(&id);
                 responder.respond(v2::CloseSessionResponse::new())
@@ -391,9 +439,18 @@ impl<B: Backend> State<B> {
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
             Inbox::SetConfig(request, responder) => self.set_config_option(*request, responder),
             Inbox::Cancel(notification) => {
-                self.with_session(&session_id(&notification.session_id), Session::cancel);
+                let id = session_id(&notification.session_id);
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_none_or(|live| live.restoring.is_none())
+                {
+                    self.with_session(&id, Session::cancel);
+                }
                 Ok(())
             }
+            Inbox::Checkpoint(request, responder) => self.checkpoint(request, responder),
+            Inbox::Restore(request, responder) => self.restore(request, responder),
             Inbox::QueueList(request, responder) => match self.sessions.get(&request.session_id) {
                 Some(live) => responder.respond(QueueListResponse {
                     prompts: live
@@ -419,11 +476,43 @@ impl<B: Backend> State<B> {
                     responder.respond(QueueRemoveResponse { removed })
                 }
             }
-            Inbox::Agent(session, event) => {
+            Inbox::Agent(session, generation, event) => {
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_none_or(|live| live.generation != generation)
+                {
+                    return;
+                }
+                if matches!(&*event, AgentEvent::Exited)
+                    && let Some(restoring) = self
+                        .sessions
+                        .get_mut(&session)
+                        .and_then(|live| live.restoring.take())
+                {
+                    let _ = restoring.fail("the agent exited while restoring its checkpoint");
+                    self.with_session(&session, Session::close);
+                    self.sessions.remove(&session);
+                    return;
+                }
+                if let Some(live) = self.sessions.get_mut(&session) {
+                    match &*event {
+                        AgentEvent::Exited => live.ended = true,
+                        AgentEvent::Taken { .. } => live.ended = false,
+                        _ => {}
+                    }
+                }
                 self.with_session(&session, |live| live.agent(*event));
                 Ok(())
             }
-            Inbox::Answered(session, ask, answer) => {
+            Inbox::Answered(session, generation, ask, answer) => {
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_none_or(|live| live.generation != generation)
+                {
+                    return;
+                }
                 if let Some(live) = self.sessions.get_mut(&session) {
                     live.asks.remove(&ask);
                 }
@@ -433,6 +522,14 @@ impl<B: Backend> State<B> {
             #[cfg(feature = "session-title")]
             Inbox::SetTitle(request, responder) => {
                 let id = session_id(&request.session_id);
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|live| live.restoring.is_some())
+                {
+                    let _ = self.refuse_restoring(responder);
+                    return;
+                }
                 let cwd = self.sessions.get(&id).map(|live| live.cwd.clone());
                 match crate::adapter::server::keep_title(
                     self.backend.as_ref(),
@@ -441,16 +538,25 @@ impl<B: Backend> State<B> {
                     &request.title,
                 ) {
                     Ok(keeping) => {
+                        if let Some(live) = self.sessions.get_mut(&id) {
+                            live.retitling += 1;
+                        }
+                        let generation = self.sessions.get(&id).map(|live| live.generation);
                         let inbox = self.inbox.clone();
                         tokio::spawn(async move {
                             match keeping.await {
                                 Ok(title) => {
                                     let _ = responder
                                         .respond(v2::SetSessionTitleResponse::new(title.clone()));
-                                    let _ = inbox.send(Inbox::Retitled(id, title));
+                                    if let Some(generation) = generation {
+                                        let _ = inbox.send(Inbox::Retitled(id, generation, title));
+                                    }
                                 }
                                 Err(error) => {
                                     let _ = responder.respond_with_error(error);
+                                    if let Some(generation) = generation {
+                                        let _ = inbox.send(Inbox::RetitleFailed(id, generation));
+                                    }
                                 }
                             }
                         });
@@ -460,7 +566,31 @@ impl<B: Backend> State<B> {
                 }
             }
             #[cfg(feature = "session-title")]
-            Inbox::Retitled(session, title) => {
+            Inbox::RetitleFailed(session, generation) => {
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_none_or(|live| live.generation != generation)
+                {
+                    return;
+                }
+                if let Some(live) = self.sessions.get_mut(&session) {
+                    live.retitling = live.retitling.saturating_sub(1);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "session-title")]
+            Inbox::Retitled(session, generation, title) => {
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_none_or(|live| live.generation != generation)
+                {
+                    return;
+                }
+                if let Some(live) = self.sessions.get_mut(&session) {
+                    live.retitling = live.retitling.saturating_sub(1);
+                }
                 self.with_session(&session, |live| live.retitle(title));
                 Ok(())
             }
@@ -515,6 +645,13 @@ impl<B: Backend> State<B> {
                 _ => None,
             })
             .collect();
+        let mut meta = revision_meta();
+        if self.backend.checkpoint_scope().is_some() {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert("checkpoint".into(), json!(1));
+        }
         responder.respond(
             v2::InitializeResponse::new(request.protocol_version, implementation)
                 .capabilities(
@@ -522,7 +659,7 @@ impl<B: Backend> State<B> {
                         .session(session_capabilities(titles, forks, mcp, prompt)),
                 )
                 .auth_methods(auth_methods)
-                .meta(revision_meta()),
+                .meta(meta),
         )
     }
 
@@ -562,6 +699,9 @@ impl<B: Backend> State<B> {
         };
         let id = session_id(&request.session_id);
         if let Some(live) = self.sessions.get(&id) {
+            if live.restoring.is_some() {
+                return self.refuse_restoring(responder);
+            }
             // Already open on this connection: what it retains, then its state.
             let activity = live.activity.clone();
             let config_options = convert::config_options(&live.session.config_options());
@@ -745,7 +885,7 @@ impl<B: Backend> State<B> {
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 if inbox
-                    .send(Inbox::Agent(forwarded.clone(), Box::new(event)))
+                    .send(Inbox::Agent(forwarded.clone(), generation, Box::new(event)))
                     .is_err()
                 {
                     break;
@@ -761,6 +901,11 @@ impl<B: Backend> State<B> {
         self.sessions.insert(
             id.clone(),
             Live {
+                generation,
+                restoring: None,
+                prompted: false,
+                retitling: 0,
+                ended: false,
                 session,
                 commands,
                 cwd,
@@ -805,6 +950,14 @@ impl<B: Backend> State<B> {
         if !self.sessions.contains_key(&id) {
             return responder.respond_with_error(not_found(&id));
         }
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|live| live.restoring.is_some())
+        {
+            return self.refuse_restoring(responder);
+        }
+        self.sessions.get_mut(&id).expect("just found").prompted = true;
         let meta = PromptMeta::read(request.meta.as_ref());
         let request_id = RequestId(self.next_request);
         self.next_request += 1;
@@ -829,6 +982,13 @@ impl<B: Backend> State<B> {
         if !self.sessions.contains_key(&id) {
             return responder.respond_with_error(not_found(&id));
         }
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|live| live.restoring.is_some())
+        {
+            return self.refuse_restoring(responder);
+        }
         let Some(value) = serde_json::to_value(&request.value)
             .ok()
             .and_then(convert::from_json::<v1::SessionConfigOptionValue>)
@@ -839,7 +999,7 @@ impl<B: Backend> State<B> {
         };
         let request_id = RequestId(self.next_request);
         self.next_request += 1;
-        self.configs.insert(request_id, responder);
+        self.configs.insert(request_id, (id.clone(), responder));
         let config = v1::SessionConfigId::new(request.config_id.0.to_string());
         self.with_session(&id, |session| {
             session.set_config_option(request_id, config, value)
@@ -937,7 +1097,10 @@ impl<B: Backend> State<B> {
                 }
             }
             Effect::Configured { request, result } => {
-                let Some(responder) = self.configs.remove(&request) else {
+                if let Some(restored) = self.restored_choice(id, request, &result) {
+                    return restored;
+                }
+                let Some((_, responder)) = self.configs.remove(&request) else {
                     return Ok(());
                 };
                 match result {
@@ -992,10 +1155,15 @@ impl<B: Backend> State<B> {
                 let inbox = self.inbox.clone();
                 let session = id.clone();
                 let elicitation = self.elicitation;
+                let generation = self
+                    .sessions
+                    .get(id)
+                    .map(|live| live.generation)
+                    .unwrap_or(0);
                 let asked = ask.clone();
                 let task = tokio::spawn(async move {
                     let answer = ask_client(&cx, question, elicitation).await;
-                    let _ = inbox.send(Inbox::Answered(session, asked, answer));
+                    let _ = inbox.send(Inbox::Answered(session, generation, asked, answer));
                 });
                 if let Some(live) = self.sessions.get_mut(id) {
                     live.asks.insert(ask, task.abort_handle());

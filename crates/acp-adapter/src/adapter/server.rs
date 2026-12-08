@@ -152,6 +152,13 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// A stable namespace for this backend and its account directory. Checkpoint
+    /// restoration is disabled unless the backend can bind grants to that scope.
+    /// It must change when a different agent or account directory is selected.
+    fn checkpoint_scope(&self) -> Option<String> {
+        None
+    }
+
     /// The id of a new session. A backend whose agent keeps its own session
     /// ids returns one the agent takes.
     fn new_session_id(&self) -> SessionId {
