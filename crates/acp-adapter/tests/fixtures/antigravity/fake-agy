@@ -1,0 +1,24 @@
+#!/usr/bin/env perl
+# Replays Antigravity CLI 1.5.26's initialize answer from an isolated home.
+use strict;
+use warnings;
+use FindBin;
+$| = 1;
+die "expected acp" unless shift(@ARGV) eq 'acp';
+if (my $log = $ENV{FAKE_ENV_LOG}) {
+    open my $out, '>>', $log or die "$log: $!";
+    print {$out} join(' ', 'acp', @ARGV), "\t", ($ENV{ACCOUNT} // ''), "\n";
+    close $out;
+}
+open my $fixture, '<', "$FindBin::Bin/initialize.json" or die $!;
+my $result = do { local $/; <$fixture> };
+$result =~ s/\n//g;
+while (my $line = <STDIN>) {
+    my ($id) = $line =~ /"id"\s*:\s*(\d+|"[^"]*")/;
+    next unless defined $id;
+    if ($line =~ /"method"\s*:\s*"initialize"/) {
+        print qq({"jsonrpc":"2.0","id":$id,"result":$result}\n);
+    } else {
+        print qq({"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"Method not found"}}\n);
+    }
+}

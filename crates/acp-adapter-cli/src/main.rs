@@ -37,6 +37,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Agent {
+    /// Antigravity CLI, through its official ACP server (`agy acp`).
+    Antigravity {
+        /// The `agy` program.
+        #[arg(long, default_value = "agy")]
+        agy: PathBuf,
+        /// Sign in through `agy acp --login` in this terminal and exit.
+        #[arg(long)]
+        login: bool,
+        /// An environment variable the agent runs with; repeat for more.
+        #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
+        env: Vec<(OsString, OsString)>,
+        /// More arguments for Antigravity CLI, after `acp`.
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
     /// Claude Code, driven through its print mode.
     Claude {
         /// The model Claude Code uses.
@@ -222,6 +237,30 @@ async fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse_from(login_first(std::env::args_os().collect()));
+    if let Some(Agent::Antigravity {
+        agy,
+        login: true,
+        env,
+        args,
+    }) = &cli.agent
+    {
+        let mut command = std::process::Command::new(agy);
+        command.arg("acp").args(args).arg("--login");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        return match tokio::process::Command::from(command).status().await {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            Ok(status) => {
+                eprintln!("acp-adapter: Antigravity sign-in failed: {status}");
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("acp-adapter: could not run {}: {error}", agy.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(Agent::Claude {
         login: true,
         console,
@@ -438,8 +477,22 @@ async fn main() -> ExitCode {
             config.env = env;
             serve_wrapped(config).await
         }
+        (false, Some(Agent::Antigravity { agy, env, args, .. })) => {
+            let mut config = acp_adapter::antigravity::config(args);
+            config.program = agy;
+            config.env = env;
+            config.login_methods = vec![
+                acp_adapter::acp::v1::schema::AuthMethodTerminal::new(
+                    "terminal-login", "Log in from the terminal",
+                ).args(vec!["--login".to_string()]),
+            ];
+            match acp_adapter::antigravity::adapter(config).await {
+                Ok(agent) => agent.connect_to(Stdio::new()).await.map_or_else(ended, Ok),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         (false, None) => Err(
-            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter gemini`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter qwen`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
+            "name an agent (`acp-adapter claude`, `acp-adapter codex`, `acp-adapter gemini`, `acp-adapter goose`, `acp-adapter pi`, `acp-adapter opencode`, `acp-adapter qwen`, `acp-adapter antigravity`, `acp-adapter acp -- <command>`) or `--wrap -- <command>`"
                 .into(),
         ),
     };
@@ -545,10 +598,9 @@ fn login_first(mut args: Vec<OsString>) -> Vec<OsString> {
         }
         return args;
     }
-    if !args
-        .get(1)
-        .is_some_and(|agent| agent == "claude" || agent == "codex" || agent == "goose")
-    {
+    if !args.get(1).is_some_and(|agent| {
+        agent == "claude" || agent == "codex" || agent == "goose" || agent == "antigravity"
+    }) {
         return args;
     }
     let Some(dash) = args.iter().position(|arg| arg == "--") else {
@@ -597,6 +649,7 @@ mod tests {
             &["goose"],
             &["pi"],
             &["qwen"],
+            &["antigravity"],
             &["acp", "--", "agent"],
         ] {
             let (name, rest) = agent.split_first().unwrap();
@@ -616,7 +669,8 @@ mod tests {
             )
             .unwrap();
             let env = match cli.agent.unwrap() {
-                Agent::Claude { env, .. }
+                Agent::Antigravity { env, .. }
+                | Agent::Claude { env, .. }
                 | Agent::Codex { env, .. }
                 | Agent::Gemini { env, .. }
                 | Agent::OpenCode { env, .. }

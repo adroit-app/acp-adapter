@@ -80,6 +80,7 @@ Scoped Commits:
 | `adapter` | `crates/acp-adapter/src/adapter/`, the shared ACP Agent side |
 | `claude` | `crates/acp-adapter/src/claude/`, Claude Code |
 | `codex` | `crates/acp-adapter/src/codex/`, Codex |
+| `antigravity` | `crates/acp-adapter/src/antigravity.rs`, Antigravity CLI |
 | `gemini` | `crates/acp-adapter/src/gemini.rs`, Gemini CLI |
 | `goose` | `crates/acp-adapter/src/goose/`, Goose |
 | `pi` | `crates/acp-adapter/src/pi/`, Pi |
