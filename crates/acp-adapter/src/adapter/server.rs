@@ -152,6 +152,11 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// Whether v2 restoration waits for an ordered ConfigurationReady event.
+    fn waits_for_configuration(&self) -> bool {
+        false
+    }
+
     /// A stable namespace for this backend and its account directory. Checkpoint
     /// restoration is disabled unless the backend can bind grants to that scope.
     /// It must change when a different agent or account directory is selected.

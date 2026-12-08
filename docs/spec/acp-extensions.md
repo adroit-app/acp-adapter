@@ -209,7 +209,9 @@ conversation and ACP version must match.
 ```
 
 The response carries `configOptions` as `session/set_config_option` does.
-It succeeds only after the backend accepts every saved configuration choice
+Restoration waits for the backend's startup configuration before deciding
+whether a saved choice is supported. A backend that never becomes ready is
+refused within a bounded wait. It succeeds only after the backend accepts every saved configuration choice
 and the adapter installs the saved session state. While restoring, new
 prompts and configuration or title changes are refused. Closing the session
 cancels restoration. A failure after restoration starts closes the session

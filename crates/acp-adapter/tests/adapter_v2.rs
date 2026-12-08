@@ -40,7 +40,10 @@ enum CheckpointBehavior {
     Wait(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
 }
 
+type ConfigurationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 struct Scripted {
+    configuration: Arc<Mutex<Option<ConfigurationGate>>>,
     checkpoint_behavior: Arc<Mutex<CheckpointBehavior>>,
     config_behavior: Arc<Mutex<ConfigBehavior>>,
     checkpoint_scope: Arc<Mutex<Option<String>>>,
@@ -84,6 +87,9 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn waits_for_configuration(&self) -> bool {
+        self.configuration.lock().unwrap().is_some()
+    }
     fn checkpoint_ready(
         &self,
         _session: acp_adapter::acp::v1::schema::SessionId,
@@ -205,6 +211,20 @@ impl Backend for Scripted {
                 ]),
             ),
         });
+        let configuration = self.configuration.lock().unwrap().clone();
+        let pending_configuration = configuration.is_some();
+        if let Some((started, proceed)) = configuration {
+            let events = events.clone();
+            tokio::spawn(async move {
+                started.notify_one();
+                proceed.notified().await;
+                let _ = events.send(AgentEvent::ConfigOptions {
+                    options: vec![model_option("small")],
+                    change: None,
+                });
+                let _ = events.send(AgentEvent::ConfigurationReady { ready: true });
+            });
+        }
         let config_behavior = self.config_behavior.clone();
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
@@ -322,7 +342,11 @@ impl Backend for Scripted {
                 history: Vec::new(),
                 prompts: Vec::new(),
                 session_id: named,
-                config_options: vec![model_option("small")],
+                config_options: if pending_configuration {
+                    Vec::new()
+                } else {
+                    vec![model_option("small")]
+                },
             })
         })
     }
@@ -342,6 +366,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
     let finish = Arc::new(Mutex::new(None));
     (
         Scripted {
+            configuration: Arc::default(),
             checkpoint_behavior: Arc::default(),
             config_behavior: Arc::default(),
             checkpoint_scope: Arc::new(Mutex::new(Some("scripted-account".into()))),
@@ -1682,6 +1707,71 @@ async fn closing_a_session_cancels_its_native_history_check_before_reopening_the
                 .unwrap()
                 .is_err()
         );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restoration_waits_for_initial_configuration_before_deciding_a_saved_choice_is_unsupported()
+{
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let configuration = backend.configuration.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task()
+            .await?
+            .checkpoint;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *configuration.lock().unwrap() = Some((started.clone(), proceed.clone()));
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        started.notified().await;
+        let mut restoring = Box::pin(
+            cx.send_request(RestoreRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+                checkpoint: saved,
+            })
+            .block_task(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut restoring)
+                .await
+                .is_err(),
+            "restore must wait for native metadata"
+        );
+        let refused = cx
+            .send_request(v2::SetSessionConfigOptionRequest::new(
+                id,
+                "model",
+                v2::SessionConfigOptionValue::id("large"),
+            ))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .data
+                .as_ref()
+                .is_some_and(|data| data.to_string().contains("restoring"))
+        );
+        proceed.notify_one();
+        restoring.await?;
         Ok(())
     })
     .await;

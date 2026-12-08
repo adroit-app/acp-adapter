@@ -65,6 +65,9 @@ pub enum AgentCommand {
 /// What the agent did, as its translation tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
+    /// v2: the backend has settled its initial configuration, or lost that process.
+    #[cfg(feature = "v2")]
+    ConfigurationReady { ready: bool },
     /// v2: observed work that can outlive foreground prompts; `None` is unknown.
     #[cfg(feature = "v2")]
     Background {

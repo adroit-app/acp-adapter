@@ -80,6 +80,7 @@ enum Inbox {
         Responder<CheckpointResponse>,
     ),
     Restore(RestoreRequest, Responder<RestoreResponse>),
+    ConfigurationExpired(v1::SessionId, u64, u64),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
     Agent(v1::SessionId, u64, Box<AgentEvent>),
@@ -306,6 +307,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
 struct Live {
     generation: u64,
     restoring: Option<checkpoint::Restoring>,
+    configuration_ready: bool,
     checking: Option<checkpoint::Checking>,
     prompted: bool,
     retitling: usize,
@@ -462,6 +464,9 @@ impl<B: Backend> State<B> {
                 self.checkpoint_checked(id, generation, scope, result, responder)
             }
             Inbox::Restore(request, responder) => self.restore(request, responder),
+            Inbox::ConfigurationExpired(id, generation, waiting) => {
+                self.configuration_expired(id, generation, waiting)
+            }
             Inbox::QueueList(request, responder) => match self.sessions.get(&request.session_id) {
                 Some(live) => responder.respond(QueueListResponse {
                     prompts: live
@@ -493,6 +498,10 @@ impl<B: Backend> State<B> {
                     .get(&session)
                     .is_none_or(|live| live.generation != generation)
                 {
+                    return;
+                }
+                if let AgentEvent::ConfigurationReady { ready } = &*event {
+                    let _ = self.configuration_ready(&session, *ready);
                     return;
                 }
                 if matches!(&*event, AgentEvent::Exited)
@@ -914,6 +923,7 @@ impl<B: Backend> State<B> {
             Live {
                 generation,
                 restoring: None,
+                configuration_ready: !self.backend.waits_for_configuration(),
                 checking: None,
                 prompted: false,
                 retitling: 0,

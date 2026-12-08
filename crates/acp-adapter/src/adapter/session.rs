@@ -566,6 +566,8 @@ impl Session {
         let mut effects = Vec::new();
         match event {
             #[cfg(feature = "v2")]
+            AgentEvent::ConfigurationReady { .. } => {}
+            #[cfg(feature = "v2")]
             AgentEvent::Background { work } => {
                 self.reported_background |= work.is_some();
                 if self.background != work {

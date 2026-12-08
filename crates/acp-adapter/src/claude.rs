@@ -162,6 +162,10 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn waits_for_configuration(&self) -> bool {
+        true
+    }
+
     fn checkpoint_ready(
         &self,
         session: SessionId,

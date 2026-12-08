@@ -78,6 +78,10 @@ struct Tool {
 #[derive(Debug)]
 pub struct Claude {
     #[cfg(feature = "v2")]
+    initializing: bool,
+    #[cfg(feature = "v2")]
+    configured: bool,
+    #[cfg(feature = "v2")]
     background: crate::claude::background::Background,
     session: SessionId,
     cwd: PathBuf,
@@ -186,6 +190,10 @@ impl Claude {
     pub fn with_clock(session: SessionId, cwd: PathBuf, clock: fn() -> u64) -> Self {
         Self {
             #[cfg(feature = "v2")]
+            initializing: false,
+            #[cfg(feature = "v2")]
+            configured: false,
+            #[cfg(feature = "v2")]
             background: Default::default(),
             session,
             cwd,
@@ -251,6 +259,11 @@ impl Claude {
     /// Claude Code was started: what to write to it before anything else,
     /// to learn the models it offers and the one it runs.
     pub fn started(&mut self) -> Vec<Value> {
+        #[cfg(feature = "v2")]
+        {
+            self.initializing = true;
+            self.configured = false;
+        }
         self.outbox.clear();
         vec![
             self.control(Control::Initialize, json!({ "subtype": "initialize" })),
@@ -552,11 +565,17 @@ impl Claude {
         let ended_something = self.in_turn || !self.pending.is_empty();
         #[cfg(feature = "v2")]
         let reported_background = self.background.reported();
+        #[cfg(feature = "v2")]
+        let had_configuration = self.initializing || self.configured;
         self.forget_process();
         self.pending.clear();
         self.in_turn = false;
         let mut events = Vec::new();
         self.abandon_compaction(&mut events);
+        #[cfg(feature = "v2")]
+        if had_configuration {
+            events.push(AgentEvent::ConfigurationReady { ready: false });
+        }
         #[cfg(feature = "v2")]
         if reported_background {
             events.push(AgentEvent::Background { work: None });
@@ -582,6 +601,8 @@ impl Claude {
         #[cfg(feature = "v2")]
         {
             self.background.lost_process(self.in_turn);
+            self.initializing = false;
+            self.configured = false;
         }
         self.asks.clear();
         self.streamed.clear();
@@ -718,6 +739,17 @@ impl Claude {
                 })
                 .unwrap_or(events.len());
             events.insert(before_end, AgentEvent::Background { work });
+        }
+        #[cfg(feature = "v2")]
+        if self.initializing
+            && !self
+                .controls
+                .values()
+                .any(|control| matches!(control, Control::Initialize | Control::Settings))
+        {
+            self.initializing = false;
+            self.configured = true;
+            events.push(AgentEvent::ConfigurationReady { ready: true });
         }
         events
     }

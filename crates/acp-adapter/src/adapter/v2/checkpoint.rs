@@ -29,6 +29,8 @@ pub(super) struct Restoring {
     plan: Restoration,
     responder: Responder<RestoreResponse>,
     change: Option<RequestId>,
+    waiting: u64,
+    startup: Option<Checking>,
 }
 
 impl Restoring {
@@ -59,7 +61,11 @@ impl<B: Backend> State<B> {
         let Some(live) = self.sessions.get_mut(&request.session_id) else {
             return responder.respond_with_error(not_found(&request.session_id));
         };
-        if live.checking.is_some() || live.restoring.is_some() || live.retitling != 0 || live.ended
+        if !live.configuration_ready
+            || live.checking.is_some()
+            || live.restoring.is_some()
+            || live.retitling != 0
+            || live.ended
         {
             return responder.respond_with_error(invalid("the session is not ready to checkpoint"));
         }
@@ -129,7 +135,11 @@ impl<B: Backend> State<B> {
                 .sessions
                 .get(&request.session_id)
                 .ok_or_else(|| not_found(&request.session_id))?;
-            if live.restoring.is_some() || live.retitling != 0 || live.ended {
+            if !live.configuration_ready
+                || live.restoring.is_some()
+                || live.retitling != 0
+                || live.ended
+            {
                 return Err(invalid("the session is not ready to checkpoint"));
             }
             let saved = Saved {
@@ -187,10 +197,26 @@ impl<B: Backend> State<B> {
             Err(error) => return responder.respond_with_error(error),
         };
         let id = request.session_id;
+        let waiting = self.next_request;
+        self.next_request += 1;
+        let live = self.sessions.get(&id).expect("just found");
+        let startup = if live.configuration_ready {
+            None
+        } else {
+            let inbox = self.inbox.clone();
+            let forwarded = id.clone();
+            let generation = live.generation;
+            Some(Checking(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let _ = inbox.send(Inbox::ConfigurationExpired(forwarded, generation, waiting));
+            })))
+        };
         self.sessions.get_mut(&id).expect("just found").restoring = Some(Restoring {
             plan,
             responder,
             change: None,
+            waiting,
+            startup,
         });
         self.restore_next(&id)
     }
@@ -199,9 +225,13 @@ impl<B: Backend> State<B> {
         let Some(live) = self.sessions.get_mut(id) else {
             return Ok(());
         };
+        if !live.configuration_ready {
+            return Ok(());
+        }
         let Some(mut restoring) = live.restoring.take() else {
             return Ok(());
         };
+        restoring.startup.take();
         match restoring.plan.next(&live.session) {
             Ok(Some((config, value))) => {
                 let request = RequestId(self.next_request);
@@ -229,6 +259,49 @@ impl<B: Backend> State<B> {
                 restoring.responder.respond_with_error(invalid(error))
             }
         }
+    }
+
+    pub(super) fn configuration_ready(
+        &mut self,
+        id: &v1::SessionId,
+        ready: bool,
+    ) -> crate::acp::Result<()> {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        live.configuration_ready = ready;
+        if ready
+            && live
+                .restoring
+                .as_ref()
+                .is_some_and(|restore| restore.change.is_none())
+        {
+            self.restore_next(id)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn configuration_expired(
+        &mut self,
+        id: v1::SessionId,
+        generation: u64,
+        waiting: u64,
+    ) -> crate::acp::Result<()> {
+        let Some(live) = self.sessions.get_mut(&id).filter(|live| {
+            live.generation == generation
+                && !live.configuration_ready
+                && live
+                    .restoring
+                    .as_ref()
+                    .is_some_and(|restore| restore.waiting == waiting)
+        }) else {
+            return Ok(());
+        };
+        let restoring = live.restoring.take().expect("just found");
+        self.with_session(&id, Session::close);
+        self.sessions.remove(&id);
+        restoring.fail("the agent did not report its startup configuration in time")
     }
 
     pub(super) fn restored_choice(

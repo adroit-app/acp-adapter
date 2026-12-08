@@ -1001,6 +1001,11 @@ fn the_models_claude_code_offers_and_the_one_it_runs_are_told_as_the_model_optio
         json!({ "applied": { "model": "claude-opus-5-5", "effort": "medium" }, "effective": {} }),
     ));
 
+    #[cfg(feature = "v2")]
+    let applied: Vec<_> = applied
+        .into_iter()
+        .filter(|event| !matches!(event, AgentEvent::ConfigurationReady { .. }))
+        .collect();
     let [AgentEvent::ConfigOptions { change: None, .. }] = &listed[..] else {
         panic!("{listed:?}");
     };
@@ -1348,7 +1353,11 @@ fn claude_code_that_cannot_say_its_models_keeps_what_the_session_offered() {
         panic!("two requests");
     };
     assert_eq!(claude.message(&refusal(initialize, "unknown subtype")), []);
-    assert_eq!(claude.message(&refusal(settings, "unknown subtype")), []);
+    let events = claude.message(&refusal(settings, "unknown subtype"));
+    #[cfg(feature = "v2")]
+    assert_eq!(events, [AgentEvent::ConfigurationReady { ready: true }]);
+    #[cfg(not(feature = "v2"))]
+    assert!(events.is_empty());
     assert_eq!(claude.config_options(), before);
 }
 
@@ -2049,6 +2058,43 @@ fn unknown_delayed_updates_do_not_make_finished_runs_uncertain() {
         assert!(
             backgrounds(&claude.message(&message)).is_none(),
             "{message}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn configuration_is_ready_only_after_both_startup_control_replies_and_resets_on_exit() {
+    for reversed in [false, true] {
+        let mut claude = claude();
+        let calls = claude.started();
+        let replies = [
+            json!({"type":"control_response","response":{"subtype":"success","request_id":calls[0]["request_id"],"response":{"models":[]}}}),
+            json!({"type":"control_response","response":{"subtype":"success","request_id":calls[1]["request_id"],"response":{"applied":{"model":"opus","effort":"medium"}}}}),
+        ];
+        let first = if reversed { 1 } else { 0 };
+        assert!(
+            !claude
+                .message(&replies[first])
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: true }))
+        );
+        let events = claude.message(&replies[1 - first]);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::ConfigurationReady { ready: true })
+        ));
+        assert!(
+            claude
+                .message(&json!({"type":"ignored"}))
+                .iter()
+                .all(|event| !matches!(event, AgentEvent::ConfigurationReady { .. }))
+        );
+        assert!(
+            claude
+                .exited()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: false }))
         );
     }
 }
