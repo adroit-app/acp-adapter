@@ -32,7 +32,16 @@ enum ConfigBehavior {
     Exit,
 }
 
+#[derive(Clone, Default)]
+enum CheckpointBehavior {
+    #[default]
+    Ready,
+    Refuse,
+    Wait(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+}
+
 struct Scripted {
+    checkpoint_behavior: Arc<Mutex<CheckpointBehavior>>,
     config_behavior: Arc<Mutex<ConfigBehavior>>,
     checkpoint_scope: Arc<Mutex<Option<String>>>,
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
@@ -75,6 +84,24 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn checkpoint_ready(
+        &self,
+        _session: acp_adapter::acp::v1::schema::SessionId,
+        _cwd: std::path::PathBuf,
+    ) -> BoxFuture<'static, Result<(), acp_adapter::acp::Error>> {
+        let behavior = self.checkpoint_behavior.lock().unwrap().clone();
+        Box::pin(async move {
+            match behavior {
+                CheckpointBehavior::Ready => Ok(()),
+                CheckpointBehavior::Refuse => Err(acp_adapter::acp::Error::invalid_params()),
+                CheckpointBehavior::Wait(started, proceed) => {
+                    started.notify_one();
+                    proceed.notified().await;
+                    Ok(())
+                }
+            }
+        })
+    }
     fn checkpoint_scope(&self) -> Option<String> {
         self.checkpoint_scope.lock().unwrap().clone()
     }
@@ -315,6 +342,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
     let finish = Arc::new(Mutex::new(None));
     (
         Scripted {
+            checkpoint_behavior: Arc::default(),
             config_behavior: Arc::default(),
             checkpoint_scope: Arc::new(Mutex::new(Some("scripted-account".into()))),
             finish: finish.clone(),
@@ -1582,4 +1610,79 @@ async fn every_foreground_state_keeps_the_background_snapshot_and_checkpoints_re
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_runtime_checkpoint_requires_native_history_and_checks_current_work_after_the_query() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let request = CheckpointRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+        };
+        *behavior.lock().unwrap() = CheckpointBehavior::Refuse;
+        assert!(cx.send_request(request.clone()).block_task().await.is_err());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(cx.send_request(request.clone()).block_task());
+        started.notified().await;
+        // A slow native-history check must not block prompt delivery.
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        proceed.notify_one();
+        assert!(
+            query.await.unwrap().is_err(),
+            "the session became busy during the check"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_session_cancels_its_native_history_check_before_reopening_the_same_id() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(
+            cx.send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task(),
+        );
+        started.notified().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), query)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        Ok(())
+    })
+    .await;
 }

@@ -159,6 +159,17 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// Verifies that native history can reopen this exact session after the
+    /// process ends. Checkpoint-capable backends opt in explicitly. The future
+    /// runs outside the receive loop and must not block the runtime.
+    fn checkpoint_ready(
+        &self,
+        _session: SessionId,
+        _cwd: PathBuf,
+    ) -> BoxFuture<'static, Result<(), agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
     /// The id of a new session. A backend whose agent keeps its own session
     /// ids returns one the agent takes.
     fn new_session_id(&self) -> SessionId {

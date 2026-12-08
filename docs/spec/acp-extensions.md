@@ -184,6 +184,10 @@ A host may retain adapter-owned session state before stopping an idle
 process. The host must first prevent new work and establish that the backend
 has no background work: a checkpoint only establishes that no foreground
 turn, held prompt, unanswered question or configuration change remains.
+The runtime also requires native history that can reopen the conversation.
+A newly opened conversation without retained history cannot be checkpointed.
+A slow history check does not block other session work; readiness is checked
+again against the current session before returning the token.
 
 ```json
 { "method": "_acp-adapter/session/checkpoint", "params": { "sessionId": "…" } }

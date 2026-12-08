@@ -72,6 +72,13 @@ enum Inbox {
     ),
     Cancel(v2::CancelSessionNotification),
     Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
+    CheckpointChecked(
+        v1::SessionId,
+        u64,
+        String,
+        crate::acp::Result<()>,
+        Responder<CheckpointResponse>,
+    ),
     Restore(RestoreRequest, Responder<RestoreResponse>),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
@@ -299,6 +306,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
 struct Live {
     generation: u64,
     restoring: Option<checkpoint::Restoring>,
+    checking: Option<checkpoint::Checking>,
     prompted: bool,
     retitling: usize,
     ended: bool,
@@ -449,7 +457,10 @@ impl<B: Backend> State<B> {
                 }
                 Ok(())
             }
-            Inbox::Checkpoint(request, responder) => self.checkpoint(request, responder),
+            Inbox::Checkpoint(request, responder) => self.begin_checkpoint(request, responder),
+            Inbox::CheckpointChecked(id, generation, scope, result, responder) => {
+                self.checkpoint_checked(id, generation, scope, result, responder)
+            }
             Inbox::Restore(request, responder) => self.restore(request, responder),
             Inbox::QueueList(request, responder) => match self.sessions.get(&request.session_id) {
                 Some(live) => responder.respond(QueueListResponse {
@@ -903,6 +914,7 @@ impl<B: Backend> State<B> {
             Live {
                 generation,
                 restoring: None,
+                checking: None,
                 prompted: false,
                 retitling: 0,
                 ended: false,

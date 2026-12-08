@@ -206,6 +206,30 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    fn checkpoint_ready(
+        &self,
+        session: SessionId,
+        cwd: PathBuf,
+    ) -> BoxFuture<'static, Result<(), crate::acp::Error>> {
+        let launch = self.config.launch(cwd);
+        Box::pin(async move {
+            let result = process::call(
+                &launch,
+                "thread/read",
+                serde_json::json!({"threadId":session.0,"includeTurns":true}),
+            )
+            .await?;
+            if result["thread"]["id"].as_str() == Some(&session.0)
+                && result["thread"]["turns"].is_array()
+            {
+                Ok(())
+            } else {
+                Err(crate::acp::Error::invalid_params()
+                    .data("Codex has not retained this session yet"))
+            }
+        })
+    }
+
     fn checkpoint_scope(&self) -> Option<String> {
         let home = self
             .config

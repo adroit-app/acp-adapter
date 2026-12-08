@@ -17,6 +17,14 @@ struct Saved {
     session: Checkpoint,
 }
 
+pub(super) struct Checking(tokio::task::JoinHandle<()>);
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(super) struct Restoring {
     plan: Restoration,
     responder: Responder<RestoreResponse>,
@@ -40,6 +48,73 @@ fn invalid(error: impl Into<String>) -> crate::acp::Error {
 }
 
 impl<B: Backend> State<B> {
+    pub(super) fn begin_checkpoint(
+        &mut self,
+        request: CheckpointRequest,
+        responder: Responder<CheckpointResponse>,
+    ) -> crate::acp::Result<()> {
+        let Some(scope) = self.backend.checkpoint_scope() else {
+            return responder.respond_with_error(crate::acp::Error::method_not_found());
+        };
+        let Some(live) = self.sessions.get_mut(&request.session_id) else {
+            return responder.respond_with_error(not_found(&request.session_id));
+        };
+        if live.checking.is_some() || live.restoring.is_some() || live.retitling != 0 || live.ended
+        {
+            return responder.respond_with_error(invalid("the session is not ready to checkpoint"));
+        }
+        if let Err(error) = live.session.checkpoint() {
+            return responder.respond_with_error(invalid(error));
+        }
+        let generation = live.generation;
+        let backend = self.backend.clone();
+        let cwd = live.cwd.clone();
+        let inbox = self.inbox.clone();
+        live.checking = Some(Checking(tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                backend.checkpoint_ready(request.session_id.clone(), cwd),
+            )
+            .await
+            .unwrap_or_else(|_| Err(invalid("native checkpoint history check timed out")));
+            let _ = inbox.send(Inbox::CheckpointChecked(
+                request.session_id,
+                generation,
+                scope,
+                result,
+                responder,
+            ));
+        })));
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_checked(
+        &mut self,
+        id: v1::SessionId,
+        generation: u64,
+        scope: String,
+        result: crate::acp::Result<()>,
+        responder: Responder<CheckpointResponse>,
+    ) -> crate::acp::Result<()> {
+        let Some(live) = self
+            .sessions
+            .get_mut(&id)
+            .filter(|live| live.generation == generation)
+        else {
+            return responder.respond_with_error(crate::acp::Error::request_cancelled());
+        };
+        live.checking.take();
+        if self.backend.checkpoint_scope().as_deref() != Some(&scope) {
+            return responder.respond_with_error(invalid(
+                "the checkpoint account changed during the history check",
+            ));
+        }
+        match result {
+            Ok(()) => self.checkpoint(CheckpointRequest { session_id: id }, responder),
+            Err(error) => responder.respond_with_error(error),
+        }
+    }
+
     pub(super) fn checkpoint(
         &self,
         request: CheckpointRequest,

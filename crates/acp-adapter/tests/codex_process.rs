@@ -557,3 +557,31 @@ async fn a_session_offers_the_thread_s_model_and_effort_and_the_next_turn_sets_t
         "{log}"
     );
 }
+
+#[tokio::test]
+async fn checkpoint_readiness_reads_retained_threads_without_starting_or_resuming_them() {
+    use acp_adapter::acp::v1::schema::SessionId;
+    use acp_adapter::adapter::Backend;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let backend = acp_adapter::codex::CodexBackend::new(config(&log));
+    for (id, retained) in [
+        ("retained-thread", true),
+        ("missing-thread", false),
+        ("wrong-thread", false),
+        ("metadata-only", false),
+    ] {
+        assert_eq!(
+            backend
+                .checkpoint_ready(SessionId::new(id), dir.path().into())
+                .await
+                .is_ok(),
+            retained,
+            "{id}"
+        );
+    }
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("thread/read"));
+    assert!(!calls.contains("thread/start"));
+    assert!(!calls.contains("thread/resume"));
+}

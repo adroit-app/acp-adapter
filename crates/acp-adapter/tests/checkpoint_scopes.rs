@@ -104,3 +104,45 @@ fn relative_account_directories_disable_checkpoints_instead_of_guessing_their_ba
     assert!(ClaudeBackend::new(claude).checkpoint_scope().is_none());
     assert!(CodexBackend::new(codex).checkpoint_scope().is_none());
 }
+
+#[tokio::test]
+async fn claude_checkpoints_require_a_retained_conversation_not_just_a_transcript_file() {
+    use acp_adapter::acp::v1::schema::SessionId;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut config = ClaudeConfig::new(Vec::new());
+    config.config_dir = Some(dir.path().join("claude"));
+    let projects = config
+        .config_dir
+        .as_ref()
+        .unwrap()
+        .join("projects")
+        .join("project");
+    std::fs::create_dir_all(&projects).unwrap();
+    let backend = ClaudeBackend::new(config);
+    let session = SessionId::new("native");
+    assert!(
+        backend
+            .checkpoint_ready(session.clone(), cwd.clone())
+            .await
+            .is_err()
+    );
+    let file = projects.join("native.jsonl");
+    for data in [
+        "",
+        "{not complete",
+        "{\"type\":\"custom-title\",\"customTitle\":\"name\"}\n",
+    ] {
+        std::fs::write(&file, data).unwrap();
+        assert!(
+            backend
+                .checkpoint_ready(session.clone(), cwd.clone())
+                .await
+                .is_err(),
+            "{data}"
+        );
+    }
+    std::fs::write(&file, "{\"type\":\"user\",\"uuid\":\"p1\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n").unwrap();
+    assert!(backend.checkpoint_ready(session, cwd).await.is_ok());
+}
