@@ -1424,3 +1424,137 @@ fn checkpoints_refuse_background_work_and_lost_coverage_until_an_empty_snapshot(
     });
     assert!(live.checkpoint().is_ok());
 }
+
+fn async_question() -> AgentEvent {
+    AgentEvent::Asked {
+        ask: AskId("async-1".into()),
+        question: Question::Prompt {
+            session: SessionId::new("s"),
+            tool_call: ToolCallUpdate::new("q1", ToolCallUpdateFields::new()),
+            questions: vec![crate::adapter::ChoiceQuestion {
+                question: "Where?".into(),
+                header: None,
+                multiple: false,
+                options: vec![crate::adapter::ChoiceOption {
+                    label: "staging".into(),
+                    description: None,
+                }],
+            }],
+        },
+    }
+}
+
+#[test]
+fn async_questions_do_not_block_work_and_survive_normal_turn_completion() {
+    let mut s = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            protocol: Protocol::V2,
+            ..ClientView::default()
+        },
+    );
+    s.prompt(RequestId(1), submit("work"));
+    let asking = s.agent(async_question());
+    assert!(!asking.iter().any(|e| matches!(e, Effect::State(_))));
+    let completed = s.agent(ended());
+    assert!(
+        !completed
+            .iter()
+            .any(|e| matches!(e, Effect::Withdraw { .. }))
+    );
+    assert!(
+        s.checkpoint().is_err(),
+        "an unanswered question is not idle state to checkpoint"
+    );
+    let answer = s.answered(
+        AskId("async-1".into()),
+        Answer::Chosen {
+            answers: vec![vec!["staging".into()]],
+        },
+    );
+    assert_eq!(sent(&answer).len(), 1);
+    assert!(sent(&answer)[0].1.contains("Where?"));
+    assert!(sent(&answer)[0].1.contains("staging"));
+    assert!(
+        responses(&answer).is_empty(),
+        "the reply is not an ACP prompt request"
+    );
+    assert!(
+        s.answered(AskId("async-1".into()), Answer::Cancelled)
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_async_answer_waits_behind_existing_prompts_without_interrupting() {
+    let mut s = session();
+    s.prompt(RequestId(1), submit("work"));
+    s.prompt(RequestId(2), submit("already queued"));
+    s.agent(async_question());
+    let answer = s.answered(
+        AskId("async-1".into()),
+        Answer::Chosen {
+            answers: vec![vec!["staging".into()]],
+        },
+    );
+    assert!(commands(&answer).is_empty());
+    assert_eq!(s.held().len(), 2);
+    assert_eq!(sent(&s.agent(ended()))[0].1, "already queued");
+    assert!(sent(&s.agent(ended()))[0].1.contains("staging"));
+}
+
+#[test]
+fn closing_an_idle_session_with_an_async_question_withdraws_it() {
+    let mut s = session();
+    s.agent(async_question());
+    assert!(
+        s.close()
+            .iter()
+            .any(|e| matches!(e, Effect::Withdraw { .. }))
+    );
+    assert!(
+        s.answered(AskId("async-1".into()), Answer::Cancelled)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_blocking_question_still_requires_action_when_an_async_question_is_open() {
+    let mut s = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            protocol: Protocol::V2,
+            ..ClientView::default()
+        },
+    );
+    s.prompt(RequestId(1), submit("work"));
+    s.agent(async_question());
+    let asking = s.agent(AgentEvent::Asked {
+        ask: AskId("blocking".into()),
+        question: permission(None),
+    });
+    assert!(asking.contains(&Effect::State(Activity::RequiresAction)));
+    let answer = s.answered(AskId("blocking".into()), Answer::Cancelled);
+    assert!(answer.contains(&Effect::State(Activity::Running)));
+}
+
+#[test]
+fn cancelling_a_turn_with_an_async_question_drops_the_question_and_late_answers() {
+    let mut s = session();
+    s.prompt(RequestId(1), submit("work"));
+    s.agent(async_question());
+    assert!(
+        s.cancel()
+            .iter()
+            .any(|e| matches!(e, Effect::Withdraw { .. }))
+    );
+    assert!(
+        s.answered(
+            AskId("async-1".into()),
+            Answer::Chosen {
+                answers: vec![vec!["staging".into()]]
+            }
+        )
+        .is_empty()
+    );
+}

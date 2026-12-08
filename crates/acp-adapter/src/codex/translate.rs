@@ -338,6 +338,15 @@ impl Codex {
     fn replay(&mut self, item: &Value, started: Option<u64>, ended: Option<u64>) {
         let session = self.session.clone();
         let mut step = Step::default();
+        if item["type"] == "agentMessage" && item["delivery"] == "async" {
+            if let Some(text) = item["text"].as_str() {
+                let id = item["id"].as_str().unwrap_or_default();
+                self.history
+                    .history
+                    .push((session, message_chunk(id, text)));
+            }
+            return;
+        }
         if item["type"] == "userMessage" {
             let id = item["clientId"]
                 .as_str()
@@ -922,6 +931,14 @@ impl Codex {
         };
         match item["type"].as_str() {
             Some("agentMessage") => {
+                if let Some(question) = asks::async_question(item, session.clone()) {
+                    self.streamed.remove(id);
+                    step.events.push(AgentEvent::Asked {
+                        ask: AskId(format!("async-{id}")),
+                        question,
+                    });
+                    return;
+                }
                 if !self.streamed.remove(id)
                     && let Some(text) = item["text"].as_str().filter(|text| !text.is_empty())
                 {

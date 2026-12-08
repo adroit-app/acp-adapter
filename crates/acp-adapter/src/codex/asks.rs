@@ -157,6 +157,50 @@ pub fn question(
     }
 }
 
+/// Nonblocking questions are delivered as agent messages, with no server
+/// request waiting for a result. Their answers become ordinary user input.
+pub fn async_question(item: &Value, session: SessionId) -> Option<Question> {
+    let raw = item["questions"]
+        .as_array()
+        .filter(|questions| !questions.is_empty())?;
+    if item["delivery"] != "async" {
+        return None;
+    }
+    let questions: Vec<ChoiceQuestion> = raw
+        .iter()
+        .map(|question| ChoiceQuestion {
+            question: question["title"].as_str().unwrap_or_default().to_string(),
+            header: None,
+            options: question["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|label| ChoiceOption {
+                    label: label.to_string(),
+                    description: None,
+                })
+                .collect(),
+            multiple: false,
+        })
+        .collect();
+    let raw_questions: Vec<Value> = questions.iter().map(|question| json!({
+        "question": question.question, "options": question.options.iter().map(|option| json!({ "label": option.label })).collect::<Vec<_>>()
+    })).collect();
+    let tool_call = ToolCallUpdate::new(
+        item["id"].as_str().unwrap_or_default().to_string(),
+        ToolCallUpdateFields::new()
+            .title(questions[0].question.clone())
+            .kind(ToolKind::Think)
+            .raw_input(json!({ "questions": raw_questions })),
+    );
+    Some(Question::Prompt {
+        session,
+        tool_call,
+        questions,
+    })
+}
+
 /// The result answering a server request with `method` and `params`.
 pub fn reply(method: &str, params: &Value, answer: &Answer) -> Value {
     match method {

@@ -463,6 +463,7 @@ impl Session {
     pub fn close(&mut self) -> Vec<Effect> {
         let mut effects = self.cancel();
         self.finish(Outcome::Stopped(StopReason::Cancelled), &mut effects);
+        self.withdraw_asks(&mut effects);
         effects
     }
 
@@ -520,6 +521,9 @@ impl Session {
         }
         self.paused = false;
         self.interrupt(&mut effects);
+        if self.turn.is_none() {
+            self.withdraw_asks(&mut effects);
+        }
         effects
     }
 
@@ -554,8 +558,52 @@ impl Session {
         {
             self.always.insert(rule.clone());
         }
+        if let Question::Prompt {
+            questions,
+            tool_call,
+            session,
+        } = question
+        {
+            let accepted = matches!(&answer, Answer::Chosen { .. });
+            let mut effects = vec![Effect::Update {
+                session,
+                update: SessionUpdate::ToolCallUpdate(crate::acp::v1::schema::ToolCallUpdate::new(
+                    tool_call.tool_call_id,
+                    crate::acp::v1::schema::ToolCallUpdateFields::new().status(if accepted {
+                        crate::acp::v1::schema::ToolCallStatus::Completed
+                    } else {
+                        crate::acp::v1::schema::ToolCallStatus::Failed
+                    }),
+                )),
+            }];
+            if let Answer::Chosen { answers } = answer {
+                let text = questions
+                    .iter()
+                    .zip(answers)
+                    .map(|(question, answers)| {
+                        format!("{} → {}", question.question, answers.join(", "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    let prompt = Prompt {
+                        id: self.prompt_id(None),
+                        prompt: vec![ContentBlock::from(text)],
+                        key: None,
+                        waiting: Vec::new(),
+                    };
+                    if self.turn.is_none() && self.held.is_empty() {
+                        self.send(prompt, &mut effects);
+                    } else {
+                        self.held.push_back(prompt);
+                        effects.push(Effect::QueueChanged);
+                    }
+                }
+            }
+            return effects;
+        }
         let mut effects = vec![Effect::Agent(AgentCommand::Answer { ask, answer })];
-        if self.v2() && self.asks.is_empty() && self.turn.is_some() {
+        if self.v2() && !self.asks.values().any(Question::blocking) && self.turn.is_some() {
             effects.push(Effect::State(Activity::Running));
         }
         effects
@@ -638,7 +686,10 @@ impl Session {
             AgentEvent::Withdrawn { ask } => {
                 if self.asks.remove(&ask).is_some() {
                     effects.push(Effect::Withdraw { ask });
-                    if self.v2() && self.asks.is_empty() && self.turn.is_some() {
+                    if self.v2()
+                        && !self.asks.values().any(Question::blocking)
+                        && self.turn.is_some()
+                    {
                         effects.push(Effect::State(Activity::Running));
                     }
                 }
@@ -708,12 +759,15 @@ impl Session {
             }));
             return;
         }
+        if self.asks.contains_key(&ask) {
+            return;
+        }
         let question = if self.view.subagents {
             question
         } else {
             self.on_session(question)
         };
-        let first = self.asks.is_empty();
+        let first = question.blocking() && !self.asks.values().any(Question::blocking);
         self.asks.insert(ask.clone(), question.clone());
         effects.push(Effect::Ask { ask, question });
         if first && self.v2() && self.turn.is_some() {
@@ -736,6 +790,15 @@ impl Session {
                 tool_call,
                 options,
                 rule,
+            },
+            Question::Prompt {
+                tool_call,
+                questions,
+                ..
+            } => Question::Prompt {
+                session: id,
+                tool_call,
+                questions,
             },
             Question::Choice {
                 tool_call,
@@ -785,7 +848,16 @@ impl Session {
             return;
         };
         self.cancelling = false;
-        self.withdraw_asks(effects);
+        if matches!(outcome, Outcome::Stopped(StopReason::EndTurn)) {
+            let retained: HashMap<_, _> = self
+                .asks
+                .extract_if(|_, question| !question.blocking())
+                .collect();
+            self.withdraw_asks(effects);
+            self.asks = retained;
+        } else {
+            self.withdraw_asks(effects);
+        }
         let signed_out = matches!(outcome, Outcome::AuthRequired(_));
         let ending = match &outcome {
             Outcome::Stopped(stop) => Ending::Stopped(*stop),

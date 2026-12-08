@@ -95,6 +95,11 @@ approval for the rest of the session. A question a tool asks with options
 reaches the client as an elicitation form, or as a permission request with
 one option per answer, as for Claude Code.
 
+Codex's asynchronous questions reach the same form without stopping work.
+They remain answerable after the turn ends. An answer is a user message,
+queued after prompts already waiting; it does not interrupt the running turn.
+A replayed asynchronous question is history, not a new request to answer.
+
 A cancelled turn answers every approval still open, so Codex never waits on
 one. Its request to the client is withdrawn with `$/cancel_request`, as is
 one still open when Codex settles the approval itself, the turn ends, the

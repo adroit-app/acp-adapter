@@ -129,6 +129,13 @@ pub enum Question {
         rule: Option<String>,
     },
     /// Pick answers to one or more questions, each from its own options.
+    /// A nonblocking question whose answer is a new user prompt. It may
+    /// remain open after the foreground turn finishes.
+    Prompt {
+        session: SessionId,
+        tool_call: ToolCallUpdate,
+        questions: Vec<ChoiceQuestion>,
+    },
     Choice {
         session: SessionId,
         tool_call: ToolCallUpdate,
@@ -137,10 +144,17 @@ pub enum Question {
 }
 
 impl Question {
+    /// Whether the agent waits for this answer before continuing its turn.
+    pub fn blocking(&self) -> bool {
+        !matches!(self, Self::Prompt { .. })
+    }
+
     /// The session the question belongs to.
     pub fn session(&self) -> &SessionId {
         match self {
-            Self::Permission { session, .. } | Self::Choice { session, .. } => session,
+            Self::Permission { session, .. }
+            | Self::Choice { session, .. }
+            | Self::Prompt { session, .. } => session,
         }
     }
 }

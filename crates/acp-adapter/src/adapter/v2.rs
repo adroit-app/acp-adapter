@@ -1358,6 +1358,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             session,
             tool_call,
             questions,
+        }
+        | Question::Prompt {
+            session,
+            tool_call,
+            questions,
         } if elicitation => {
             let request = choice_elicitation(&session, &tool_call.tool_call_id.0, &questions);
             let Some(request) = convert::from_json::<v2::CreateElicitationRequest>(request) else {
@@ -1372,6 +1377,11 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
             }
         }
         Question::Choice {
+            session,
+            tool_call,
+            questions,
+        }
+        | Question::Prompt {
             session,
             tool_call,
             questions,

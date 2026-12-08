@@ -935,3 +935,60 @@ fn limits_codex_refuses_to_read_tell_nothing() {
     assert!(step.events.is_empty());
     assert_eq!(codex.message(&rate_limits_updated()).send.len(), 1);
 }
+
+#[test]
+fn an_async_question_becomes_a_form_instead_of_plain_bullets() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(&json!({ "method": "item/completed", "params": {
+        "threadId": "thr-1", "turnId": "t1", "item": {
+            "type": "agentMessage", "id": "q1", "delivery": "async",
+            "text": "Where?\n- staging\n- production",
+            "questions": [{ "title": "Where?", "options": ["staging", "production"] }]
+        }
+    }}));
+    let [
+        AgentEvent::Asked {
+            ask,
+            question:
+                crate::adapter::Question::Prompt {
+                    questions,
+                    tool_call,
+                    ..
+                },
+        },
+    ] = &step.events[..]
+    else {
+        panic!("a nonblocking form, got {:?}", step.events);
+    };
+    assert_eq!(ask.0, "async-q1");
+    assert_eq!(questions[0].question, "Where?");
+    assert_eq!(questions[0].options[0].label, "staging");
+    assert_eq!(
+        tool_call.fields.raw_input.as_ref().unwrap()["questions"][0]["question"],
+        "Where?"
+    );
+    assert!(step.send.is_empty());
+}
+
+#[test]
+fn a_question_without_options_still_offers_a_text_form() {
+    let (mut codex, _) = opened(start());
+    let step = codex.message(&json!({ "method": "item/completed", "params": {
+        "threadId": "thr-1", "item": { "type": "agentMessage", "id": "q2",
+        "delivery": "async", "text": "Which folder?", "questions": [{ "title": "Which folder?" }] }
+    }}));
+    assert!(
+        matches!(&step.events[..], [AgentEvent::Asked { question: crate::adapter::Question::Prompt { questions, .. }, .. }] if questions[0].options.is_empty())
+    );
+}
+
+#[test]
+fn replayed_async_questions_are_history_and_do_not_ask_again() {
+    let mut codex = Codex::new(start());
+    codex.replay(&json!({ "type": "agentMessage", "id": "old-question", "delivery": "async", "text": "Where?", "questions": [{ "title": "Where?", "options": ["staging"] }] }), Some(1), Some(2));
+    assert_eq!(codex.history.history.len(), 1);
+    assert!(matches!(
+        &codex.history.history[0].1,
+        SessionUpdate::AgentMessageChunk(_)
+    ));
+}
