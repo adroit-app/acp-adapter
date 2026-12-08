@@ -62,6 +62,7 @@ provider set up. `acp-adapter opencode` needs
 ```sh
 acp-adapter claude [--model <model>] [--resume <session>] [--permission-mode <mode>]
 acp-adapter codex [--model <model>] [--resume <thread>] [--codex-home <dir>] [-- <codex args>…]
+acp-adapter antigravity [--agy <program>] [-- <agy acp args>…]
 acp-adapter gemini [--gemini <program>] [-- <gemini args>…]
 acp-adapter goose [-- <goose args>…]
 acp-adapter opencode [--opencode <program>] [-- <opencode acp args>…]
@@ -147,25 +148,31 @@ for limit in usage.limits {
 What a client can rely on is in [docs/spec/](docs/spec/), including the ACP
 extensions acp-adapter defines.
 
+Antigravity CLI is available with `acp-adapter antigravity`; install
+[`agy`](https://antigravity.google/docs/ide/extensions/acp/) first.
+Use `acp-adapter antigravity --login` to sign in from a terminal.
+The library entry point is `antigravity::adapter(antigravity::config(args))`.
+See [Antigravity CLI](docs/spec/antigravity.md) for its shared ACP behaviour.
+
 ## Agents
 
 What a client gets from each agent; each heading links to the agent's spec.
 
-| | [Claude Code](docs/spec/claude.md) | [Codex](docs/spec/codex.md) | [Pi](docs/spec/pi.md) | [Gemini CLI](docs/spec/gemini.md) | [Qwen Code](docs/spec/qwen.md) | [OpenCode](docs/spec/opencode.md) | [Goose](docs/spec/goose.md) | [Other ACP agents](docs/spec/acp.md) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| List sessions¹ | yes | yes | yes | — | yes | yes | yes | if advertised |
-| Load a session, replaying it | yes | yes | yes | yes | yes | yes | yes | if advertised |
-| Fork a session | yes | yes | yes | — | — | yes | — | if advertised |
-| Title from the agent | yes | yes | yes | — | yes | — | yes | if it gives one |
-| Title set by the client | yes | yes | — | — | — | — | — | — |
-| Config options | model, effort, mode | model, effort | model, thinking | — | the agent's² | model, mode | the agent's² | the agent's² |
-| Images in prompts | yes | yes | yes | yes | yes | yes | yes | if advertised |
-| Sign-in³ | terminal | terminal | — | in ACP | terminal | — | terminal⁴ | the agent's |
-| Sign-out | yes | yes | — | — | — | — | — | if advertised |
-| Context usage | yes | yes | yes | — | if sent | yes | yes | if sent |
-| Usage limits⁵ | yes | yes | — | — | — | — | — | — |
-| Subagents⁶ | yes | yes | — | — | — | — | — | — |
-| Elicitation forms⁷ | yes | yes | — | — | — | — | — | — |
+| | [Claude Code](docs/spec/claude.md) | [Codex](docs/spec/codex.md) | [Pi](docs/spec/pi.md) | [Gemini CLI](docs/spec/gemini.md) | [Qwen Code](docs/spec/qwen.md) | [OpenCode](docs/spec/opencode.md) | [Goose](docs/spec/goose.md) | [Antigravity CLI](docs/spec/antigravity.md) | [Other ACP agents](docs/spec/acp.md) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| List sessions¹ | yes | yes | yes | — | yes | yes | yes | yes | if advertised |
+| Load a session, replaying it | yes | yes | yes | yes | yes | yes | yes | yes | if advertised |
+| Fork a session | yes | yes | yes | — | — | yes | — | yes | if advertised |
+| Title from the agent | yes | yes | yes | — | yes | — | yes | if sent | if it gives one |
+| Title set by the client | yes | yes | — | — | — | — | — | — | — |
+| Config options | model, effort, mode | model, effort | model, thinking | — | the agent's² | model, mode | the agent's² | the agent's² | the agent's² |
+| Images in prompts | yes | yes | yes | yes | yes | yes | yes | yes | if advertised |
+| Sign-in³ | terminal | terminal | — | in ACP | terminal | — | terminal⁴ | the agent's | the agent's |
+| Sign-out | yes | yes | — | — | — | — | — | yes | if advertised |
+| Context usage | yes | yes | yes | — | if sent | yes | yes | if sent | if sent |
+| Usage limits⁵ | yes | yes | — | — | — | — | — | — | — |
+| Subagents⁶ | yes | yes | — | — | — | — | — | — | — |
+| Elicitation forms⁷ | yes | yes | — | — | — | — | — | — | — |
 
 1. On ACP v2, `session/list` also lists the sessions open on the connection,
    whatever the agent.

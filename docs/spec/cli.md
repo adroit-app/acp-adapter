@@ -59,6 +59,11 @@ as it starts any ACP agent.
   go to Qwen Code, after `--acp`.
 - `acp-adapter qwen --login=<method>` runs Qwen Code's own terminal
   sign-in `<method>`, as `acp-adapter acp --login` does.
+- `acp-adapter antigravity [--agy <program>] [-- <agy acp args>…]`
+  serves Antigravity CLI through its official ACP server, as
+  [antigravity.md](antigravity.md) describes.
+- `acp-adapter antigravity --login` signs in through Antigravity's terminal
+  flow and exits. Extra agent arguments and `--env` apply to sign-in too.
 - `acp-adapter --wrap -- <command>…` runs an agent that already speaks ACP
   and passes its ACP through unchanged.
 

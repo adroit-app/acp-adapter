@@ -10,6 +10,7 @@
 //! - [`pi`] puts Pi behind it.
 //! - [`opencode`] puts OpenCode behind it.
 //! - [`gemini`] puts Gemini CLI behind it.
+//! - [`antigravity`] puts Antigravity CLI behind it, through [`wrap`].
 //! - [`wrap`] puts an agent that already speaks ACP behind it, or passes
 //!   its ACP through.
 //! - [`qwen`] puts Qwen Code behind it, through [`wrap`].
@@ -38,6 +39,7 @@
 //! ```
 
 pub mod adapter;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod command;
