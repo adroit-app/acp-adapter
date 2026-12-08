@@ -40,7 +40,7 @@ enum Agent {
     /// Antigravity CLI, through its official ACP server (`agy acp`).
     Antigravity {
         /// The `agy` program.
-        #[arg(long, default_value = "agy")]
+        #[arg(long, default_value = acp_adapter::antigravity::PROGRAM)]
         agy: PathBuf,
         /// Sign in through `agy acp --login` in this terminal and exit.
         #[arg(long)]
@@ -244,11 +244,10 @@ async fn main() -> ExitCode {
         args,
     }) = &cli.agent
     {
-        let mut command = std::process::Command::new(agy);
-        command.arg("acp").args(args).arg("--login");
-        for (name, value) in env {
-            command.env(name, value);
-        }
+        let mut config = acp_adapter::antigravity::config(args.iter().cloned());
+        config.program = agy.clone();
+        config.env = env.clone();
+        let command = acp_adapter::antigravity::login_command(&config);
         return match tokio::process::Command::from(command).status().await {
             Ok(status) if status.success() => ExitCode::SUCCESS,
             Ok(status) => {
