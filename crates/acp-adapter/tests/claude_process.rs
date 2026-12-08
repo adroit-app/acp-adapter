@@ -274,6 +274,13 @@ async fn a_session_offers_the_model_claude_code_runs_and_sets_it_and_the_mode_th
             );
             assert_eq!(listed[0]["options"][0]["name"], "Default (Opus 5.5)");
 
+            while !waited.lock().unwrap().iter().any(|options| {
+                options
+                    .iter()
+                    .any(|option| option.id.0.as_ref() == "thought_level")
+            }) {
+                tokio::task::yield_now().await;
+            }
             let id = session.session_id.clone();
             let set = cx
                 .send_request(SetSessionConfigOptionRequest::new(
