@@ -53,3 +53,8 @@ workflows:
 
 # Everything CI runs.
 ci: fmt-check lint test stamp-check package
+
+# Compare the installed CLI's native messages and fields with the reviewed
+# inventory. No account, agent turn or network port is needed.
+codex-schema-check program="codex":
+    tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT && {{ program }} app-server generate-json-schema --experimental --out "$tmp" && CODEX_SCHEMA_DIR="$tmp" cargo test -p acp-adapter --test codex_schema -- --include-ignored

@@ -1,0 +1,814 @@
+{
+  "dispositions": {
+    "items": {
+      "agentMessage": "content: message, history or thought",
+      "collabAgentToolCall": "tool: ACP call with native kind, title and completion",
+      "commandExecution": "tool: ACP call with native kind, title and completion",
+      "contextCompaction": "lifecycle: compaction or child session",
+      "dynamicToolCall": "tool: ACP call with native kind, title and completion",
+      "enteredReviewMode": "ignored: native hook context, internal tool output or review-entry metadata",
+      "exitedReviewMode": "content: message, history or thought",
+      "fileChange": "tool: ACP call with native kind, title and completion",
+      "functionCallOutput": "ignored: native hook context, internal tool output or review-entry metadata",
+      "hookPrompt": "ignored: native hook context, internal tool output or review-entry metadata",
+      "imageGeneration": "tool: ACP call with native kind, title and completion",
+      "imageView": "tool: ACP call with native kind, title and completion",
+      "mcpToolCall": "tool: ACP call with native kind, title and completion",
+      "plan": "content: message, history or thought",
+      "reasoning": "content: message, history or thought",
+      "sleep": "tool: ACP call with native kind, title and completion",
+      "subAgentActivity": "lifecycle: compaction or child session",
+      "userMessage": "content: message, history or thought",
+      "webSearch": "tool: ACP call with native kind, title and completion"
+    },
+    "notifications": {
+      "account/gatewayOAuth/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "account/login/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "account/rateLimits/updated": "translated: session update or lifecycle",
+      "account/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "app/list/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "autoApprovalReview/strictReviewRequired": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "command/exec/outputDelta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "configWarning": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "deprecationNotice": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "error": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "externalAgentConfig/import/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "externalAgentConfig/import/progress": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "fs/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "fuzzyFileSearch/sessionCompleted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "fuzzyFileSearch/sessionUpdated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "guardianWarning": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "hook/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "hook/started": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/agentMessage/delta": "translated: session update or lifecycle",
+      "item/autoApprovalReview/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/autoApprovalReview/started": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/commandExecution/outputDelta": "translated: session update or lifecycle",
+      "item/commandExecution/terminalInteraction": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/completed": "translated: session update or lifecycle",
+      "item/fileChange/outputDelta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/fileChange/patchUpdated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/mcpToolCall/progress": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/plan/delta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/reasoning/summaryPartAdded": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "item/reasoning/summaryTextDelta": "translated: session update or lifecycle",
+      "item/reasoning/textDelta": "translated: session update or lifecycle",
+      "item/started": "translated: session update or lifecycle",
+      "mcpServer/event/stream/notification": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "mcpServer/oauthLogin/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "mcpServer/startupStatus/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "model/rerouted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "model/safetyBuffering/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "model/verification": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "modelProvider/authRecoveryCompleted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "modelProvider/authRecoveryStarted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "process/exited": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "process/outputDelta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "project/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "remoteControl/status/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "serverRequest/resolved": "translated: session update or lifecycle",
+      "skills/changed": "translated: session update or lifecycle",
+      "thread/archived": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/attachment/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/closed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/compacted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/deleted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/environment/connected": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/environment/disconnected": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/goal/cleared": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/goal/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/name/updated": "translated: session update or lifecycle",
+      "thread/prediction/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/project/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/queue/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/readState/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/closed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/error": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/item/completed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/item/started": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/item/transcript/delta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/itemAdded": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/outputAudio/delta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/sdp": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/started": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/transcript/delta": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/realtime/transcript/done": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/reverted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/search/partial": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/section/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/settings/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/started": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/status/changed": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "thread/tokenUsage/updated": "translated: session update or lifecycle",
+      "thread/unarchived": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "turn/completed": "translated: session update or lifecycle",
+      "turn/diff/updated": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "turn/moderationMetadata": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "turn/plan/updated": "translated: session update or lifecycle",
+      "turn/started": "translated: session update or lifecycle",
+      "warning": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "windows/worldWritableWarning": "ignored: outside advertised ACP surface; terminal turn status remains authoritative",
+      "windowsSandbox/setupCompleted": "ignored: outside advertised ACP surface; terminal turn status remains authoritative"
+    },
+    "requests": {
+      "account/chatgptAuthTokens/refresh": "rejected: no advertised adapter capability; JSON-RPC method-not-found",
+      "applyPatchApproval": "rejected: no advertised adapter capability; JSON-RPC method-not-found",
+      "attestation/generate": "rejected: no advertised adapter capability; JSON-RPC method-not-found",
+      "execCommandApproval": "rejected: no advertised adapter capability; JSON-RPC method-not-found",
+      "item/commandExecution/requestApproval": "translated: shared question lifecycle; MCP supports forms only",
+      "item/fileChange/requestApproval": "translated: shared question lifecycle; MCP supports forms only",
+      "item/permissions/requestApproval": "translated: shared question lifecycle; MCP supports forms only",
+      "item/tool/call": "rejected: no advertised adapter capability; JSON-RPC method-not-found",
+      "item/tool/requestUserInput": "translated: shared question lifecycle; MCP supports forms only",
+      "mcpServer/elicitation/request": "translated: shared question lifecycle; MCP supports forms only"
+    }
+  },
+  "producer": "codex-cli 0.174.0-alpha.17 --experimental",
+  "surface": {
+    "items": {
+      "agentMessage": [
+        "delivery",
+        "id",
+        "memoryCitation",
+        "moderation",
+        "phase",
+        "questions",
+        "text",
+        "type"
+      ],
+      "collabAgentToolCall": [
+        "agentsStates",
+        "id",
+        "model",
+        "prompt",
+        "reasoningEffort",
+        "receiverThreadIds",
+        "senderThreadId",
+        "status",
+        "tool",
+        "type"
+      ],
+      "commandExecution": [
+        "aggregatedOutput",
+        "command",
+        "commandActions",
+        "cwd",
+        "durationMs",
+        "exitCode",
+        "id",
+        "pluginId",
+        "processId",
+        "scriptPath",
+        "source",
+        "status",
+        "type"
+      ],
+      "contextCompaction": [
+        "id",
+        "type"
+      ],
+      "dynamicToolCall": [
+        "arguments",
+        "contentItems",
+        "durationMs",
+        "id",
+        "namespace",
+        "status",
+        "success",
+        "tool",
+        "type"
+      ],
+      "enteredReviewMode": [
+        "id",
+        "review",
+        "type"
+      ],
+      "exitedReviewMode": [
+        "id",
+        "review",
+        "type"
+      ],
+      "fileChange": [
+        "changes",
+        "id",
+        "status",
+        "type"
+      ],
+      "functionCallOutput": [
+        "id",
+        "name",
+        "namespace",
+        "output",
+        "type"
+      ],
+      "hookPrompt": [
+        "fragments",
+        "id",
+        "type"
+      ],
+      "imageGeneration": [
+        "failure",
+        "fileId",
+        "generationId",
+        "id",
+        "imageMetadata",
+        "inputImages",
+        "result",
+        "revisedPrompt",
+        "savedPath",
+        "status",
+        "transparentBackground",
+        "type"
+      ],
+      "imageView": [
+        "id",
+        "path",
+        "type"
+      ],
+      "mcpToolCall": [
+        "appContext",
+        "arguments",
+        "durationMs",
+        "environmentId",
+        "error",
+        "id",
+        "mcpAppResourceUri",
+        "mcpAppUi",
+        "pluginId",
+        "readOnlyHint",
+        "result",
+        "server",
+        "status",
+        "tool",
+        "type"
+      ],
+      "plan": [
+        "id",
+        "text",
+        "type"
+      ],
+      "reasoning": [
+        "content",
+        "id",
+        "summary",
+        "type"
+      ],
+      "sleep": [
+        "durationMs",
+        "id",
+        "type"
+      ],
+      "subAgentActivity": [
+        "agentPath",
+        "agentThreadId",
+        "id",
+        "kind",
+        "model",
+        "reasoningEffort",
+        "type"
+      ],
+      "userMessage": [
+        "clientId",
+        "content",
+        "id",
+        "type"
+      ],
+      "webSearch": [
+        "action",
+        "id",
+        "query",
+        "results",
+        "type"
+      ]
+    },
+    "notifications": {
+      "account/gatewayOAuth/changed": [
+        "authUrl",
+        "error",
+        "loginId",
+        "providerId",
+        "status"
+      ],
+      "account/login/completed": [
+        "error",
+        "loginId",
+        "onboardingEntrypoint",
+        "success"
+      ],
+      "account/rateLimits/updated": [
+        "rateLimits"
+      ],
+      "account/updated": [
+        "authMode",
+        "planType",
+        "reason"
+      ],
+      "app/list/updated": [
+        "data"
+      ],
+      "autoApprovalReview/strictReviewRequired": [
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "command/exec/outputDelta": [
+        "capReached",
+        "deltaBase64",
+        "processId",
+        "stream"
+      ],
+      "configWarning": [
+        "details",
+        "path",
+        "range",
+        "summary"
+      ],
+      "deprecationNotice": [
+        "details",
+        "summary"
+      ],
+      "error": [
+        "error",
+        "threadId",
+        "turnId",
+        "willRetry"
+      ],
+      "externalAgentConfig/import/completed": [
+        "importId",
+        "itemTypeResults"
+      ],
+      "externalAgentConfig/import/progress": [
+        "importId",
+        "itemTypeResults"
+      ],
+      "fs/changed": [
+        "changedPaths",
+        "watchId"
+      ],
+      "fuzzyFileSearch/sessionCompleted": [
+        "sessionId"
+      ],
+      "fuzzyFileSearch/sessionUpdated": [
+        "files",
+        "query",
+        "sessionId"
+      ],
+      "guardianWarning": [
+        "message",
+        "threadId"
+      ],
+      "hook/completed": [
+        "run",
+        "threadId",
+        "turnId"
+      ],
+      "hook/started": [
+        "run",
+        "threadId",
+        "turnId"
+      ],
+      "item/agentMessage/delta": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/autoApprovalReview/completed": [
+        "action",
+        "completedAtMs",
+        "decisionSource",
+        "review",
+        "reviewId",
+        "startedAtMs",
+        "targetItemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/autoApprovalReview/started": [
+        "action",
+        "review",
+        "reviewId",
+        "startedAtMs",
+        "targetItemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/commandExecution/outputDelta": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/commandExecution/terminalInteraction": [
+        "itemId",
+        "processId",
+        "stdin",
+        "threadId",
+        "turnId"
+      ],
+      "item/completed": [
+        "completedAtMs",
+        "contentTokenCount",
+        "item",
+        "threadId",
+        "turnId"
+      ],
+      "item/fileChange/outputDelta": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/fileChange/patchUpdated": [
+        "changes",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/mcpToolCall/progress": [
+        "itemId",
+        "message",
+        "threadId",
+        "turnId"
+      ],
+      "item/plan/delta": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/reasoning/summaryPartAdded": [
+        "itemId",
+        "summaryIndex",
+        "threadId",
+        "turnId"
+      ],
+      "item/reasoning/summaryTextDelta": [
+        "delta",
+        "itemId",
+        "summaryIndex",
+        "threadId",
+        "turnId"
+      ],
+      "item/reasoning/textDelta": [
+        "contentIndex",
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "item/started": [
+        "item",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "mcpServer/event/stream/notification": [
+        "notification",
+        "subscriptionId"
+      ],
+      "mcpServer/oauthLogin/completed": [
+        "error",
+        "loginId",
+        "name",
+        "success",
+        "threadId"
+      ],
+      "mcpServer/startupStatus/updated": [
+        "durationMs",
+        "environmentId",
+        "error",
+        "failureReason",
+        "name",
+        "status",
+        "threadId"
+      ],
+      "model/rerouted": [
+        "fromModel",
+        "reason",
+        "threadId",
+        "toModel",
+        "turnId"
+      ],
+      "model/safetyBuffering/updated": [
+        "fasterModel",
+        "model",
+        "reasons",
+        "showBufferingUi",
+        "threadId",
+        "turnId",
+        "useCases"
+      ],
+      "model/verification": [
+        "threadId",
+        "turnId",
+        "verifications"
+      ],
+      "modelProvider/authRecoveryCompleted": [
+        "message",
+        "provider",
+        "threadId",
+        "turnId"
+      ],
+      "modelProvider/authRecoveryStarted": [
+        "message",
+        "provider",
+        "threadId",
+        "turnId"
+      ],
+      "process/exited": [
+        "exitCode",
+        "outputDrainTimedOut",
+        "processHandle",
+        "stderr",
+        "stderrCapReached",
+        "stdout",
+        "stdoutCapReached"
+      ],
+      "process/outputDelta": [
+        "capReached",
+        "deltaBase64",
+        "processHandle",
+        "stream"
+      ],
+      "project/changed": [
+        "changeType",
+        "projectId"
+      ],
+      "remoteControl/status/changed": [
+        "environmentId",
+        "installationId",
+        "serverName",
+        "status"
+      ],
+      "serverRequest/resolved": [
+        "requestId",
+        "threadId"
+      ],
+      "skills/changed": [],
+      "thread/archived": [
+        "threadId"
+      ],
+      "thread/attachment/updated": [
+        "attachmentId",
+        "attachmentType",
+        "identityKey",
+        "operation",
+        "threadId"
+      ],
+      "thread/closed": [
+        "threadId"
+      ],
+      "thread/compacted": [
+        "threadId",
+        "turnId"
+      ],
+      "thread/deleted": [
+        "threadId"
+      ],
+      "thread/environment/connected": [
+        "environmentId",
+        "threadId"
+      ],
+      "thread/environment/disconnected": [
+        "environmentId",
+        "threadId"
+      ],
+      "thread/goal/cleared": [
+        "threadId"
+      ],
+      "thread/goal/updated": [
+        "goal",
+        "threadId",
+        "turnId"
+      ],
+      "thread/name/updated": [
+        "threadId",
+        "threadName"
+      ],
+      "thread/prediction/updated": [
+        "result",
+        "sourceTurnId",
+        "threadId"
+      ],
+      "thread/project/updated": [
+        "projectId",
+        "threadId"
+      ],
+      "thread/queue/changed": [
+        "threadId"
+      ],
+      "thread/readState/changed": [
+        "readState",
+        "threadId"
+      ],
+      "thread/realtime/closed": [
+        "reason",
+        "threadId"
+      ],
+      "thread/realtime/error": [
+        "message",
+        "threadId"
+      ],
+      "thread/realtime/item/completed": [
+        "item",
+        "threadId"
+      ],
+      "thread/realtime/item/started": [
+        "item",
+        "threadId"
+      ],
+      "thread/realtime/item/transcript/delta": [
+        "delta",
+        "itemId",
+        "threadId"
+      ],
+      "thread/realtime/itemAdded": [
+        "item",
+        "threadId"
+      ],
+      "thread/realtime/outputAudio/delta": [
+        "audio",
+        "threadId"
+      ],
+      "thread/realtime/sdp": [
+        "sdp",
+        "threadId"
+      ],
+      "thread/realtime/started": [
+        "realtimeSessionId",
+        "threadId",
+        "version"
+      ],
+      "thread/realtime/transcript/delta": [
+        "delta",
+        "role",
+        "threadId"
+      ],
+      "thread/realtime/transcript/done": [
+        "role",
+        "text",
+        "threadId"
+      ],
+      "thread/reverted": [
+        "threadId"
+      ],
+      "thread/search/partial": [
+        "data",
+        "requestId"
+      ],
+      "thread/section/changed": [
+        "sectionId",
+        "threadId"
+      ],
+      "thread/settings/updated": [
+        "threadId",
+        "threadSettings"
+      ],
+      "thread/started": [
+        "thread"
+      ],
+      "thread/status/changed": [
+        "status",
+        "threadId"
+      ],
+      "thread/tokenUsage/updated": [
+        "threadId",
+        "tokenUsage",
+        "turnId"
+      ],
+      "thread/unarchived": [
+        "threadId"
+      ],
+      "turn/completed": [
+        "threadId",
+        "turn"
+      ],
+      "turn/diff/updated": [
+        "diff",
+        "threadId",
+        "turnId"
+      ],
+      "turn/moderationMetadata": [
+        "metadata",
+        "threadId",
+        "turnId"
+      ],
+      "turn/plan/updated": [
+        "explanation",
+        "plan",
+        "threadId",
+        "turnId"
+      ],
+      "turn/started": [
+        "threadId",
+        "turn"
+      ],
+      "warning": [
+        "message",
+        "threadId"
+      ],
+      "windows/worldWritableWarning": [
+        "extraCount",
+        "failedScan",
+        "samplePaths"
+      ],
+      "windowsSandbox/setupCompleted": [
+        "error",
+        "mode",
+        "success"
+      ]
+    },
+    "requests": {
+      "account/chatgptAuthTokens/refresh": [
+        "previousAccountId",
+        "reason"
+      ],
+      "applyPatchApproval": [
+        "callId",
+        "conversationId",
+        "fileChanges",
+        "grantRoot",
+        "reason"
+      ],
+      "attestation/generate": [],
+      "execCommandApproval": [
+        "approvalId",
+        "callId",
+        "command",
+        "conversationId",
+        "cwd",
+        "parsedCmd",
+        "reason"
+      ],
+      "item/commandExecution/requestApproval": [
+        "additionalPermissions",
+        "approvalId",
+        "availableDecisions",
+        "command",
+        "commandActions",
+        "cwd",
+        "environmentId",
+        "itemId",
+        "kind",
+        "networkApprovalContext",
+        "proposedExecpolicyAmendment",
+        "proposedNetworkPolicyAmendments",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "item/fileChange/requestApproval": [
+        "grantRoot",
+        "itemId",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "item/permissions/requestApproval": [
+        "cwd",
+        "environmentId",
+        "itemId",
+        "permissions",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "item/tool/call": [
+        "arguments",
+        "callId",
+        "namespace",
+        "supportedResultFormat",
+        "threadId",
+        "tool",
+        "turnId"
+      ],
+      "item/tool/requestUserInput": [
+        "autoResolutionMs",
+        "isBlocking",
+        "itemId",
+        "questions",
+        "threadId",
+        "turnId"
+      ],
+      "mcpServer/elicitation/request": [
+        "_meta",
+        "challenge",
+        "description",
+        "elicitationId",
+        "environmentId",
+        "message",
+        "mode",
+        "requestedSchema",
+        "serverName",
+        "threadId",
+        "title",
+        "turnId",
+        "url"
+      ]
+    }
+  }
+}

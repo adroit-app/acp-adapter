@@ -31,6 +31,25 @@ pub struct Ended {
     pub raw_output: Option<Value>,
 }
 
+/// A local path as a file URI, without reading the image or its directory.
+pub(crate) fn file_uri(path: &str) -> String {
+    let windows = path.as_bytes().get(1) == Some(&b':');
+    let path = if windows {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.to_string()
+    };
+    let mut uri = "file://".to_string();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 /// The item types that are tool calls. Messages, reasoning and the user's
 /// own input are not.
 pub fn is_tool(item: &Value) -> bool {
@@ -496,7 +515,7 @@ pub fn ended(item: &Value) -> Ended {
                         vec![
                             ContentBlock::ResourceLink(crate::acp::v1::schema::ResourceLink::new(
                                 "Generated image",
-                                path,
+                                file_uri(path),
                             ))
                             .into(),
                         ]
@@ -566,6 +585,12 @@ mod tests {
 
     fn command(command: &str, actions: Value) -> Value {
         json!({ "type": "commandExecution", "id": "c1", "command": command, "cwd": "/work", "commandActions": actions, "status": "inProgress" })
+    }
+
+    #[test]
+    fn replayed_image_links_use_file_uris_with_escaped_paths() {
+        assert_eq!(file_uri("/work/a b#c.png"), "file:///work/a%20b%23c.png");
+        assert_eq!(file_uri(r"C:\work\a.png"), "file:///C:/work/a.png");
     }
 
     #[test]

@@ -1131,3 +1131,30 @@ fn compaction_in_progress_ends_cancelled_when_its_turn_is_interrupted() {
     let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "interrupted" } } }));
     assert!(step.events.iter().any(|e| matches!(e, AgentEvent::Update { update: SessionUpdate::CompactionUpdate(c), .. } if c.status == CompactionStatus::Cancelled)));
 }
+
+#[test]
+fn deferred_history_output_is_read_before_later_items_are_replayed() {
+    let mut codex = Codex::new(Start {
+        thread: Some("thr-1".into()),
+        replay: true,
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    let entry = json!({ "turnId": "old-turn", "outputDeferred": true, "startedAtMs": 10, "completedAtMs": 20,
+        "item": { "id": "cmd", "type": "commandExecution", "command": "ls", "status": "completed", "aggregatedOutput": null } });
+    let step = codex.message(&json!({ "id": 3, "result": { "data": [entry, { "turnId": "old-turn", "item": { "type": "agentMessage", "id": "after", "text": "Done" } }], "nextCursor": null } }));
+    assert!(step.opened.is_none());
+    assert_eq!(step.send[0]["method"], "thread/items/read");
+    let step = codex.message(&json!({ "id": step.send[0]["id"], "result": { "data": [{ "turnId": "old-turn", "item": { "id": "cmd", "type": "commandExecution", "command": "ls", "status": "completed", "aggregatedOutput": "a.rs", "exitCode": 0 } }] } }));
+    let thread = step.opened.unwrap().unwrap();
+    assert_eq!(thread.history.len(), 3);
+    assert!(
+        matches!(&thread.history[1].1, SessionUpdate::ToolCallUpdate(c) if c.fields.content.is_some())
+    );
+    assert!(matches!(
+        &thread.history[2].1,
+        SessionUpdate::AgentMessageChunk(_)
+    ));
+}

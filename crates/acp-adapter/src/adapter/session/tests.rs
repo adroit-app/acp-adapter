@@ -1571,3 +1571,21 @@ fn a_finished_turn_cancels_native_questions_as_well_as_the_client_request() {
         }
     )));
 }
+
+#[test]
+fn an_async_question_has_a_titled_transcript_call_before_and_after_answering() {
+    let mut s = session();
+    let question = crate::codex::asks::async_question(&serde_json::json!({ "id": "q1", "delivery": "async", "questions": [{ "title": "Where?", "options": ["staging"] }] }), SessionId::new("s")).unwrap();
+    let asking = s.agent(AgentEvent::Asked {
+        ask: AskId("q1".into()),
+        question,
+    });
+    assert!(asking.iter().any(|e| matches!(e, Effect::Update { update: SessionUpdate::ToolCall(call), .. } if call.title == "Where?" && call.raw_input.is_some())));
+    let answered = s.answered(
+        AskId("q1".into()),
+        Answer::Chosen {
+            answers: vec![vec!["staging".into()]],
+        },
+    );
+    assert!(answered.iter().any(|e| matches!(e, Effect::Update { update: SessionUpdate::ToolCallUpdate(call), .. } if call.fields.raw_output.is_some())));
+}

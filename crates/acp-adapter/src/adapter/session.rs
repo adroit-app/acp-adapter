@@ -492,6 +492,25 @@ impl Session {
 
     /// Withdraws questions and releases native agents still waiting on them.
     fn cancel_asks(&mut self, effects: &mut Vec<Effect>) {
+        for question in self.asks.values() {
+            if let Question::Prompt {
+                session, tool_call, ..
+            } = question
+            {
+                let fields = crate::acp::v1::schema::ToolCallUpdateFields::new()
+                    .status(crate::acp::v1::schema::ToolCallStatus::Failed)
+                    .raw_output(serde_json::json!({ "cancelled": true }));
+                effects.push(Effect::Update {
+                    session: session.clone(),
+                    update: SessionUpdate::ToolCallUpdate(
+                        crate::acp::v1::schema::ToolCallUpdate::new(
+                            tool_call.tool_call_id.clone(),
+                            fields,
+                        ),
+                    ),
+                });
+            }
+        }
         for ask in self.withdraw_asks(effects) {
             effects.push(Effect::Agent(AgentCommand::Answer {
                 ask,
@@ -575,15 +594,24 @@ impl Session {
         } = question
         {
             let accepted = matches!(&answer, Answer::Chosen { .. });
+            let output = match &answer {
+                Answer::Chosen { answers } => {
+                    let answers: Vec<_> = questions.iter().zip(answers).map(|(question, chosen)| serde_json::json!({ "question": question.question, "chosen": chosen })).collect();
+                    serde_json::json!({ "answers": answers })
+                }
+                _ => serde_json::json!({ "cancelled": true }),
+            };
             let mut effects = vec![Effect::Update {
                 session,
                 update: SessionUpdate::ToolCallUpdate(crate::acp::v1::schema::ToolCallUpdate::new(
                     tool_call.tool_call_id,
-                    crate::acp::v1::schema::ToolCallUpdateFields::new().status(if accepted {
-                        crate::acp::v1::schema::ToolCallStatus::Completed
-                    } else {
-                        crate::acp::v1::schema::ToolCallStatus::Failed
-                    }),
+                    crate::acp::v1::schema::ToolCallUpdateFields::new()
+                        .raw_output(output)
+                        .status(if accepted {
+                            crate::acp::v1::schema::ToolCallStatus::Completed
+                        } else {
+                            crate::acp::v1::schema::ToolCallStatus::Failed
+                        }),
                 )),
             }];
             if let Answer::Chosen { answers } = answer {
@@ -777,6 +805,21 @@ impl Session {
         } else {
             self.on_session(question)
         };
+        if let Question::Prompt {
+            session, tool_call, ..
+        } = &question
+        {
+            let mut call = crate::acp::v1::schema::ToolCall::new(
+                tool_call.tool_call_id.clone(),
+                tool_call.fields.title.clone().unwrap_or_default(),
+            );
+            call.update(tool_call.fields.clone());
+            call.status = crate::acp::v1::schema::ToolCallStatus::InProgress;
+            effects.push(Effect::Update {
+                session: session.clone(),
+                update: SessionUpdate::ToolCall(call),
+            });
+        }
         let first = question.blocking() && !self.asks.values().any(Question::blocking);
         self.asks.insert(ask.clone(), question.clone());
         effects.push(Effect::Ask { ask, question });
@@ -791,9 +834,11 @@ impl Session {
         let id = self.id.clone();
         match question {
             Question::Form { mut request, .. } => {
-                if let crate::acp::v1::schema::ElicitationMode::Form(form) = &mut request.mode {
-                    form.scope =
-                        crate::acp::v1::schema::ElicitationSessionScope::new(id.clone()).into();
+                if let crate::acp::v1::schema::ElicitationMode::Form(form) = &mut request.mode
+                    && let crate::acp::v1::schema::ElicitationScope::Session(scope) =
+                        &mut form.scope
+                {
+                    scope.session_id = id.clone();
                 }
                 Question::Form {
                     session: id,

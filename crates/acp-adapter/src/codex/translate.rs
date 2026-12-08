@@ -106,6 +106,11 @@ enum Call {
     Skills,
     /// A page of the thread's items, for its history.
     Items,
+    ItemsRead {
+        entry: Value,
+        remaining: Vec<Value>,
+        next: Option<String>,
+    },
     /// The thread with its turns, for the history of a thread whose items
     /// cannot be listed.
     Read,
@@ -372,9 +377,12 @@ impl Codex {
                         let (mime, data) = inline.unwrap_or(("image/png", ""));
                         ContentBlock::Image(ImageContent::new(data, mime).uri(url.to_string()))
                     }),
-                    Some("localImage") => part["path"]
-                        .as_str()
-                        .map(|path| ContentBlock::ResourceLink(ResourceLink::new("Image", path))),
+                    Some("localImage") => part["path"].as_str().map(|path| {
+                        ContentBlock::ResourceLink(ResourceLink::new(
+                            "Image",
+                            items::file_uri(path),
+                        ))
+                    }),
                     Some("mention") => part["path"].as_str().map(|path| {
                         ContentBlock::from(format!(
                             "[{}]({path})",
@@ -418,7 +426,7 @@ impl Codex {
                     "title": "acp-adapter",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "capabilities": { "experimentalApi": false },
+                "capabilities": { "experimentalApi": true },
             }),
         );
         Step {
@@ -708,18 +716,9 @@ impl Codex {
             },
             Call::Items => match error {
                 None => {
-                    for entry in result["data"].as_array().into_iter().flatten() {
-                        let started = entry["startedAtMs"].as_u64();
-                        let ended = entry["completedAtMs"].as_u64().or(started);
-                        self.replay(&entry["item"], started, ended);
-                    }
-                    match result["nextCursor"].as_str() {
-                        Some(cursor) => {
-                            let request = self.items_request(Some(cursor.to_string()));
-                            step.send.push(request);
-                        }
-                        None => self.ready(step),
-                    }
+                    let entries = result["data"].as_array().cloned().unwrap_or_default();
+                    let next = result["nextCursor"].as_str().map(str::to_string);
+                    self.history_entries(entries, next, step);
                 }
                 Some(error) => {
                     tracing::debug!(%error, "Codex did not list the thread's items; reading its turns");
@@ -729,6 +728,26 @@ impl Codex {
                     step.send.push(request);
                 }
             },
+            Call::ItemsRead {
+                mut entry,
+                remaining,
+                next,
+            } => {
+                let full = result["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|full| full["item"]["id"] == entry["item"]["id"]);
+                if error.is_some() || full.is_none_or(|full| full["outputDeferred"] == true) {
+                    step.opened = Some(Err(Refused::Failed(
+                        "Codex could not read deferred history output".into(),
+                    )));
+                    return;
+                }
+                entry["item"] = full.unwrap()["item"].clone();
+                self.replay_entry(&entry);
+                self.history_entries(remaining, next, step);
+            }
             Call::Read => {
                 if let Some(error) = error {
                     step.opened = Some(Err(Refused::Failed(format!(
@@ -797,6 +816,39 @@ impl Codex {
                     });
                 }
             }
+        }
+    }
+
+    fn replay_entry(&mut self, entry: &Value) {
+        let started = entry["startedAtMs"].as_u64();
+        let ended = entry["completedAtMs"].as_u64().or(started);
+        self.replay(&entry["item"], started, ended);
+    }
+
+    fn history_entries(&mut self, entries: Vec<Value>, next: Option<String>, step: &mut Step) {
+        let mut entries = entries.into_iter();
+        while let Some(entry) = entries.next() {
+            if entry["outputDeferred"] == true {
+                let params = json!({ "threadId": self.thread, "turnId": entry["turnId"], "itemIds": [entry["item"]["id"]] });
+                let request = self.request(
+                    Call::ItemsRead {
+                        entry,
+                        remaining: entries.collect(),
+                        next,
+                    },
+                    "thread/items/read",
+                    params,
+                );
+                step.send.push(request);
+                return;
+            }
+            self.replay_entry(&entry);
+        }
+        if let Some(cursor) = next {
+            let request = self.items_request(Some(cursor));
+            step.send.push(request);
+        } else {
+            self.ready(step);
         }
     }
 
