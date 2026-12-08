@@ -55,6 +55,8 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::ConfigRefused { change, error } => {
             json!({ "configRefused": error, "change": change.0 })
         }
+        #[cfg(feature = "v2")]
+        AgentEvent::Background { work } => json!({"background": work}),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }

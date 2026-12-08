@@ -65,6 +65,11 @@ pub enum AgentCommand {
 /// What the agent did, as its translation tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
+    /// v2: observed work that can outlive foreground prompts; `None` is unknown.
+    #[cfg(feature = "v2")]
+    Background {
+        work: Option<Vec<agent_client_protocol::v2::schema::BackgroundWork>>,
+    },
     /// The agent took the prompt: it is now part of the conversation and its
     /// turn runs.
     Taken { id: PromptId },

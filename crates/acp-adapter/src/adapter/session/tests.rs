@@ -1408,3 +1408,19 @@ fn checkpoints_wait_until_configuration_requests_are_answered() {
     });
     assert!(live.checkpoint().is_ok());
 }
+
+#[cfg(feature = "v2")]
+#[test]
+fn checkpoints_refuse_background_work_and_lost_coverage_until_an_empty_snapshot() {
+    let mut live = session();
+    live.agent(AgentEvent::Background {
+        work: Some(vec![unknown_background()]),
+    });
+    assert!(live.checkpoint().is_err());
+    live.agent(AgentEvent::Background { work: None });
+    assert!(live.checkpoint().is_err());
+    live.agent(AgentEvent::Background {
+        work: Some(Vec::new()),
+    });
+    assert!(live.checkpoint().is_ok());
+}

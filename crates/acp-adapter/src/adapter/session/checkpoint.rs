@@ -47,6 +47,10 @@ fn selected(option: &SessionConfigOption) -> Result<SessionConfigOptionValue, St
 
 impl Session {
     fn checkpoint_idle(&self) -> Result<(), String> {
+        #[cfg(feature = "v2")]
+        if self.background().is_some_and(|work| !work.is_empty()) {
+            return Err("the agent has background work or cannot account for it".into());
+        }
         if self.turn.is_some()
             || !self.held.is_empty()
             || !self.asks.is_empty()

@@ -94,6 +94,8 @@ impl Ledger {
                     self.idles += 1;
                 }
                 Effect::State(_) => self.foreground = true,
+                #[cfg(feature = "v2")]
+                Effect::Background => {}
             }
         }
     }

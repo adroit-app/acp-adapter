@@ -211,3 +211,31 @@ prompts and configuration or title changes are refused. Closing the session
 cancels restoration. A failure after restoration starts closes the session
 rather than letting it accept prompts with partially restored settings.
 An invalid token is refused before restoration starts.
+
+## Background work (v2)
+
+Background work uses ACP v2's `state_update.background` complete snapshot.
+An omitted list means that the adapter cannot account for background work;
+it must not be read as an empty list. Once reporting starts, every state
+snapshot keeps the list. If coverage is lost, a conservative unknown-work
+item remains until the backend can account for its work again. Checkpoints
+are refused while that list is non-empty.
+
+For native work without an announced ACP terminal, tool call or subagent,
+the adapter defines these custom ACP background items:
+
+```json
+{ "type": "_acp-adapter/task", "taskId": "native-task", "runId": "native-run", "taskType": "local_bash", "description": "Build the project" }
+```
+
+`taskId` identifies the backend's task. `runId`, `taskType` and `description`
+are optional, supplied when the backend knows them; `runId` distinguishes
+successive runs of one task. These ids do not name ACP sessions or terminals.
+
+```json
+{ "type": "_acp-adapter/unreported-work" }
+```
+
+This item means that work was observed but the adapter cannot account for
+its lifetime. Hosts must preserve the session until the backend supplies a
+complete safe snapshot or the user explicitly ends it.

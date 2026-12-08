@@ -220,6 +220,17 @@ impl Backend for Scripted {
                                 .message_id(MessageId::new(format!("reply-{id}"))),
                         ),
                     });
+                    if matches!(text.as_str(), "background" | "background_done") {
+                        let work = if text == "background_done" {
+                            Vec::new()
+                        } else {
+                            vec![v2::BackgroundWork::Other(v2::OtherBackgroundWork::new(
+                                "_scripted/task",
+                                Default::default(),
+                            ))]
+                        };
+                        let _ = events.send(AgentEvent::Background { work: Some(work) });
+                    }
                     if text == "compact" {
                         let _ = events.send(AgentEvent::Update {
                             session: session.clone(),
@@ -1508,4 +1519,67 @@ async fn a_backend_without_a_checkpoint_scope_does_not_advertise_checkpoints() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn every_foreground_state_keeps_the_background_snapshot_and_checkpoints_refuse_live_tasks() {
+    use acp_adapter::adapter::ext::CheckpointRequest;
+    let (backend, _) = scripted();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        cx.send_request(prompt(&id, "background"))
+            .block_task()
+            .await?;
+        assert!(
+            cx.send_request(CheckpointRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone())
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        cx.send_request(prompt(&id, "another turn"))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&id, "background_done"))
+            .block_task()
+            .await?;
+        cx.send_request(CheckpointRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone()),
+        })
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let states: Vec<_> = seen
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update")
+        .collect();
+    let first = states
+        .iter()
+        .position(|update| update["background"].is_array())
+        .unwrap();
+    assert!(
+        states[first..]
+            .iter()
+            .all(|update| update["background"].is_array())
+    );
+    assert!(
+        states[first..]
+            .iter()
+            .any(|update| update["state"] == "running"
+                && update["background"].as_array().unwrap().len() == 1)
+    );
+    assert!(
+        states.last().unwrap()["background"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

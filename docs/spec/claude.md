@@ -166,6 +166,21 @@ signed in with an API key or through a cloud provider, has none.
   Claude Code says during a turn that they moved, with the configuration
   directory the adapter is given as the account.
 
+## Background work
+
+On v2, the adapter reports Claude Code's live background work through ACP's
+background snapshots. Foreground completion does not clear detached shell,
+agent or watcher work. Paused work and work absent from the native inventory
+stay guarded until their terminal notification. Scheduled wakeups whose
+lifetime is not exposed remain conservatively guarded for the session's
+lifetime. Losing the native process does not clear unresolved work. Ambient tasks
+are retained too: hiding activity does not authorize stopping it.
+
+Older Claude Code versions that cannot account for background work leave
+it unreported rather than claiming an empty list. The session process is
+started with native state notifications enabled, so autonomous work outside
+a submitted prompt is guarded as well.
+
 ## Idle-session state
 
 ACP v2 hosts can retain and restore the adapter's session-local state with

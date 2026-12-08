@@ -7,6 +7,8 @@
 //! serves it by calling [`permission::serve`] when started that way.
 
 pub mod auth;
+#[cfg(feature = "v2")]
+mod background;
 pub mod commands;
 mod options;
 pub mod permission;

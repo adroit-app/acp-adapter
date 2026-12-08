@@ -1018,7 +1018,25 @@ impl<B: Backend> State<B> {
         }
     }
 
-    fn send(&self, session: &v1::SessionId, update: v2::SessionUpdate) -> crate::acp::Result<()> {
+    fn send(
+        &self,
+        session: &v1::SessionId,
+        mut update: v2::SessionUpdate,
+    ) -> crate::acp::Result<()> {
+        if let v2::SessionUpdate::StateUpdate(state) = &mut update
+            && let Some(work) = self
+                .sessions
+                .get(session)
+                .and_then(|live| live.session.background())
+        {
+            match state {
+                v2::StateUpdate::Running(state) => state.background = Some(work),
+                v2::StateUpdate::Idle(state) => state.background = Some(work),
+                v2::StateUpdate::RequiresAction(state) => state.background = Some(work),
+                v2::StateUpdate::Unknown(state) => state.background = Some(work),
+                _ => {}
+            }
+        }
         self.cx
             .send_notification(v2::UpdateSessionNotification::new(
                 v2_session(session),
@@ -1110,6 +1128,14 @@ impl<B: Backend> State<B> {
                     Err(error) => responder
                         .respond_with_error(crate::acp::Error::invalid_params().data(error)),
                 }
+            }
+            Effect::Background => {
+                let activity = self
+                    .sessions
+                    .get(id)
+                    .map(|live| live.activity.clone())
+                    .unwrap_or_else(idle);
+                self.tell(id, activity)
             }
             Effect::State(activity) => {
                 if let Some(live) = self.sessions.get_mut(id) {

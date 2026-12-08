@@ -1056,6 +1056,8 @@ impl<B: Backend> State<B> {
             }
             // v2 only.
             Effect::Inserted { .. } | Effect::State(_) => Ok(()),
+            #[cfg(feature = "v2")]
+            Effect::Background => Ok(()),
             Effect::Update { session, update } => self
                 .cx
                 .send_notification(SessionNotification::new(session, update)),
