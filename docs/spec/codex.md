@@ -60,6 +60,10 @@ is not used.
   command's output as a fenced code block (a file Codex reads, in its
   language); when each started and ended, from Codex's own times.
 - Codex's plan as the session's plan.
+- Context compaction as it starts and finishes, including cancellation or
+  failure before completion.
+- Command output while the command runs, and the final file changes and
+  rich MCP results when a tool finishes.
 - A subagent Codex spawns as a child session of its own, with its state,
   for a client that advertises `subagents`; otherwise its tool calls show
   on the session.

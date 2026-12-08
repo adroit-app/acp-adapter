@@ -992,3 +992,142 @@ fn replayed_async_questions_are_history_and_do_not_ask_again() {
         SessionUpdate::AgentMessageChunk(_)
     ));
 }
+
+#[test]
+fn compaction_items_report_their_lifecycle_to_acp() {
+    let (mut codex, _) = opened(start());
+    for (method, status) in [
+        ("item/started", "in_progress"),
+        ("item/completed", "completed"),
+    ] {
+        let step = codex.message(&json!({ "method": method, "params": { "threadId": "thr-1", "item": { "type": "contextCompaction", "id": "compact-1" } } }));
+        let values: Vec<Value> = step
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Update { update, .. } => Some(serde_json::to_value(update).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            values
+                .iter()
+                .any(|v| v["sessionUpdate"] == "compaction_update" && v["status"] == status),
+            "{values:?}"
+        );
+    }
+}
+
+#[test]
+fn a_final_file_patch_replaces_the_incomplete_patch_seen_at_start() {
+    let (mut codex, _) = opened(start());
+    codex.message(&json!({ "method": "item/started", "params": { "threadId": "thr-1", "item": { "type": "fileChange", "id": "edit-1", "changes": [] } } }));
+    let step = codex.message(&json!({ "method": "item/completed", "params": { "threadId": "thr-1", "item": { "type": "fileChange", "id": "edit-1", "status": "completed", "changes": [{ "path": "/work/a", "kind": { "type": "add" }, "diff": "hello\n" }] } } }));
+    let [
+        AgentEvent::Update {
+            update: SessionUpdate::ToolCallUpdate(call),
+            ..
+        },
+    ] = &step.events[..]
+    else {
+        panic!("{:?}", step.events)
+    };
+    assert_eq!(call.fields.title.as_deref(), Some("Write /work/a"));
+    assert_eq!(call.fields.content.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        call.fields.locations.as_ref().unwrap()[0].path,
+        PathBuf::from("/work/a")
+    );
+}
+
+#[test]
+fn an_unreadable_history_refuses_to_open_instead_of_claiming_an_empty_replay() {
+    let mut codex = Codex::new(Start {
+        thread: Some("thr-1".into()),
+        replay: true,
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    codex.message(&json!({ "id": 3, "error": { "code": -32601, "message": "not supported" } }));
+    let step = codex.message(
+        &json!({ "id": 4, "error": { "code": -32000, "message": "cannot read history" } }),
+    );
+    assert!(
+        matches!(step.opened, Some(Err(Refused::Failed(_)))),
+        "{:?}",
+        step.opened
+    );
+}
+
+#[test]
+fn user_images_and_mentions_are_not_lost_when_history_is_replayed() {
+    let mut codex = Codex::new(start());
+    codex.replay(
+        &json!({ "type": "userMessage", "id": "u1", "content": [
+        { "type": "image", "url": "data:image/png;base64,aGk=" },
+        { "type": "localImage", "path": "/work/a.png" },
+        { "type": "mention", "name": "Docs", "path": "https://example.com/docs" }
+    ] }),
+        None,
+        None,
+    );
+    assert_eq!(codex.history.history.len(), 3);
+    assert!(
+        matches!(&codex.history.history[0].1, SessionUpdate::UserMessageChunk(chunk) if matches!(&chunk.content, ContentBlock::Image(_)))
+    );
+    assert!(!format!("{:?}", codex.history.history[2]).contains("$Docs"));
+}
+
+#[test]
+fn an_idle_server_exit_with_an_open_question_is_still_reported() {
+    let (mut codex, _) = opened(start());
+    assert!(codex.exited().events.contains(&AgentEvent::Exited));
+    assert!(
+        codex.exited().events.is_empty(),
+        "the exit is reported once"
+    );
+}
+
+#[test]
+fn command_output_is_visible_before_the_command_finishes() {
+    let (mut codex, _) = opened(start());
+    codex.message(&json!({ "method": "item/started", "params": { "threadId": "thr-1", "item": { "id": "cmd", "type": "commandExecution", "command": "cargo test", "status": "inProgress" } } }));
+    for delta in ["first\n", "second\n"] {
+        let step = codex.message(&json!({ "method": "item/commandExecution/outputDelta", "params": { "threadId": "thr-1", "itemId": "cmd", "delta": delta } }));
+        assert!(
+            matches!(&step.events[..], [AgentEvent::Update { update: SessionUpdate::ToolCallUpdate(call), .. }] if call.fields.content.is_some())
+        );
+    }
+}
+
+#[test]
+fn native_subagent_activity_creates_a_child_and_reports_its_state() {
+    let (mut codex, _) = opened(start());
+    let item = json!({ "type": "subAgentActivity", "id": "child-start", "kind": "started", "agentThreadId": "child", "agentPath": "/root/review", "model": "gpt-test" });
+    let started = codex.message(
+        &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "item": item } }),
+    );
+    assert!(started.events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Update {
+            update: SessionUpdate::SubagentUpdate(_),
+            ..
+        }
+    )));
+    let text = codex.message(&json!({ "method": "item/agentMessage/delta", "params": { "threadId": "child", "itemId": "m", "delta": "review done" } }));
+    assert!(
+        matches!(&text.events[..], [AgentEvent::Update { session, .. }] if session == &SessionId::new("child"))
+    );
+}
+
+#[test]
+fn compaction_in_progress_ends_cancelled_when_its_turn_is_interrupted() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "work");
+    codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    codex.message(&json!({ "method": "item/started", "params": { "threadId": "thr-1", "item": { "type": "contextCompaction", "id": "c1" } } }));
+    let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "interrupted" } } }));
+    assert!(step.events.iter().any(|e| matches!(e, AgentEvent::Update { update: SessionUpdate::CompactionUpdate(c), .. } if c.status == CompactionStatus::Cancelled)));
+}

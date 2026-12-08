@@ -44,6 +44,8 @@ pub fn is_tool(item: &Value) -> bool {
                 | "webSearch"
                 | "imageView"
                 | "collabAgentToolCall"
+                | "sleep"
+                | "imageGeneration"
         )
     )
 }
@@ -189,6 +191,24 @@ pub fn describe(item: &Value) -> Described {
                 item["arguments"].clone(),
             )
         }
+        Some("sleep") => (
+            format!("Wait {} ms", item["durationMs"].as_u64().unwrap_or(0)),
+            ToolKind::Think,
+            Vec::new(),
+            Vec::new(),
+            json!({ "durationMs": item["durationMs"] }),
+        ),
+        Some("imageGeneration") => (
+            "Generate an image".to_string(),
+            ToolKind::Other,
+            item["savedPath"]
+                .as_str()
+                .map(ToolCallLocation::new)
+                .into_iter()
+                .collect(),
+            Vec::new(),
+            json!({ "prompt": item["revisedPrompt"], "inputImages": item["inputImages"] }),
+        ),
         Some("webSearch") => {
             let action = &item["action"];
             let (title, kind) = match action["type"].as_str() {
@@ -382,7 +402,19 @@ fn shown_output(item: &Value, output: &str) -> String {
     fenced(output.strip_suffix('\n').unwrap_or(output), language)
 }
 
-/// The text of MCP or dynamic tool content blocks.
+/// MCP content that ACP can render, preserving images and resources too.
+fn content_blocks(blocks: &Value) -> Option<Vec<ToolCallContent>> {
+    let content: Vec<_> = blocks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| serde_json::from_value::<ContentBlock>(block.clone()).ok())
+        .map(ToolCallContent::from)
+        .collect();
+    (!content.is_empty()).then_some(content)
+}
+
+/// Dynamic tool text content.
 fn content_text(blocks: &Value) -> String {
     blocks
         .as_array()
@@ -433,7 +465,7 @@ pub fn ended(item: &Value) -> Ended {
             },
             None => Ended {
                 status,
-                content: shown(content_text(&item["result"]["content"])),
+                content: content_blocks(&item["result"]["content"]),
                 raw_output: Some(item["result"].clone()),
             },
         },
@@ -446,6 +478,40 @@ pub fn ended(item: &Value) -> Ended {
             content: shown(content_text(&item["contentItems"])),
             raw_output: Some(item["contentItems"].clone()),
         },
+        Some("imageGeneration") => {
+            let content = item["result"]
+                .as_str()
+                .filter(|data| !data.is_empty())
+                .map(|data| {
+                    vec![
+                        ContentBlock::Image(crate::acp::v1::schema::ImageContent::new(
+                            data,
+                            "image/png",
+                        ))
+                        .into(),
+                    ]
+                })
+                .or_else(|| {
+                    item["savedPath"].as_str().map(|path| {
+                        vec![
+                            ContentBlock::ResourceLink(crate::acp::v1::schema::ResourceLink::new(
+                                "Generated image",
+                                path,
+                            ))
+                            .into(),
+                        ]
+                    })
+                });
+            Ended {
+                status: if !item["failure"].is_null() {
+                    ToolCallStatus::Failed
+                } else {
+                    status
+                },
+                content,
+                raw_output: Some(item.clone()),
+            }
+        }
         Some("collabAgentToolCall") => {
             let messages: Vec<&str> = item["agentsStates"]
                 .as_object()
@@ -500,6 +566,22 @@ mod tests {
 
     fn command(command: &str, actions: Value) -> Value {
         json!({ "type": "commandExecution", "id": "c1", "command": command, "cwd": "/work", "commandActions": actions, "status": "inProgress" })
+    }
+
+    #[test]
+    fn mcp_images_are_content_and_not_only_hidden_in_raw_output() {
+        let result = ended(
+            &json!({ "type": "mcpToolCall", "status": "completed", "result": { "content": [
+            { "type": "text", "text": "Look" }, { "type": "image", "data": "aGk=", "mimeType": "image/png" }
+        ] } }),
+        );
+        assert_eq!(result.content.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sleep_and_image_generation_are_visible_tool_calls() {
+        assert!(is_tool(&json!({ "type": "sleep" })));
+        assert!(is_tool(&json!({ "type": "imageGeneration" })));
     }
 
     #[test]
