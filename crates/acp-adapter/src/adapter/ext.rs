@@ -121,6 +121,27 @@ pub struct UsageLimitsChangedNotification {
     pub usage: AccountUsage,
 }
 
+/// Describes how to resume an idle conversation in its native UI (ACP v2 only).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/tui", response = TuiResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct TuiRequest {
+    pub session_id: SessionId,
+}
+
+/// Describes a private native continuation, not a conversation update. The
+/// caller must release the ACP writer before executing it in a terminal.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+pub struct TuiResponse {
+    pub terminal: agent_client_protocol::v1::schema::CreateTerminalRequest,
+}
+
+impl std::fmt::Debug for TuiResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TuiResponse(<private command>)")
+    }
+}
+
 /// Captures the adapter-owned state of an idle session (ACP v2 only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_acp-adapter/session/checkpoint", response = CheckpointResponse)]

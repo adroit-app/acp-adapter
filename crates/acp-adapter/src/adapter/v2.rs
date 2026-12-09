@@ -8,6 +8,7 @@
 //! queue methods and `_meta.acpAdapter.steer`.
 
 mod checkpoint;
+mod tui;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ use crate::adapter::convert;
 use crate::adapter::ext::{
     CheckpointRequest, CheckpointResponse, HeldPrompt, PromptMeta, QueueChangedNotification,
     QueueListRequest, QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest,
-    RestoreResponse, UsageLimitsChangedNotification,
+    RestoreResponse, TuiRequest, TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
@@ -72,6 +73,8 @@ enum Inbox {
     ),
     Cancel(v2::CancelSessionNotification),
     Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
+    Tui(TuiRequest, Responder<TuiResponse>),
+    TuiChecked(Box<tui::Checked>),
     CheckpointChecked(
         v1::SessionId,
         u64,
@@ -199,6 +202,10 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
             )
             .on_receive_request(
                 forward!(RestoreRequest, Inbox::Restore),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(TuiRequest, Inbox::Tui),
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
@@ -460,6 +467,8 @@ impl<B: Backend> State<B> {
                 Ok(())
             }
             Inbox::Checkpoint(request, responder) => self.begin_checkpoint(request, responder),
+            Inbox::Tui(request, responder) => self.begin_tui(request, responder),
+            Inbox::TuiChecked(checked) => self.tui_checked(*checked),
             Inbox::CheckpointChecked(id, generation, scope, result, responder) => {
                 self.checkpoint_checked(id, generation, scope, result, responder)
             }
@@ -666,6 +675,12 @@ impl<B: Backend> State<B> {
             })
             .collect();
         let mut meta = revision_meta();
+        if self.backend.supports_tui() && self.backend.checkpoint_scope().is_some() {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert("tui".into(), json!(1));
+        }
         if self.backend.checkpoint_scope().is_some() {
             meta["acpAdapter"]
                 .as_object_mut()

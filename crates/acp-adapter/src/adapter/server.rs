@@ -152,6 +152,23 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// Whether the backend can describe a native terminal continuation.
+    fn supports_tui(&self) -> bool {
+        false
+    }
+
+    /// Describes the native UI for this conversation, without starting it.
+    /// The caller checks native history and idle state, then releases the ACP
+    /// writer before running the command. Arguments and environment are private.
+    fn tui_command(
+        &self,
+        _session: &SessionId,
+        _cwd: &std::path::Path,
+        _options: &[SessionConfigOption],
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        Err(crate::acp::Error::method_not_found())
+    }
+
     /// Whether v2 restoration waits for an ordered ConfigurationReady event.
     fn waits_for_configuration(&self) -> bool {
         false

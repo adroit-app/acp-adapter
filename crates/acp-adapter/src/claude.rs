@@ -162,6 +162,40 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn supports_tui(&self) -> bool {
+        self.checkpoint_scope().is_some()
+    }
+
+    fn tui_command(
+        &self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        options: &[crate::acp::v1::schema::SessionConfigOption],
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        if !self.supports_tui() {
+            return Err(crate::acp::Error::method_not_found());
+        }
+        let mut args = self.config.args.clone();
+        args.extend(["--resume".into(), session.0.as_ref().into()]);
+        for (id, flag) in [
+            (options::MODEL, "--model"),
+            (options::THOUGHT_LEVEL, "--effort"),
+            (options::MODE, "--permission-mode"),
+        ] {
+            if let Some(value) = crate::command::selected(options, id)
+                .filter(|value| id != options::MODEL || *value != "default")
+            {
+                args.extend([flag.into(), value.into()]);
+            }
+        }
+        let env = crate::command::with_dir(
+            &self.config.env,
+            "CLAUDE_CONFIG_DIR",
+            self.config_dir().as_deref(),
+        );
+        crate::command::terminal(session, &self.config.program, args, env, cwd)
+    }
+
     fn waits_for_configuration(&self) -> bool {
         true
     }
