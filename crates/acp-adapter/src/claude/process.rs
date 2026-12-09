@@ -639,6 +639,135 @@ pub async fn read_usage(
         .unwrap_or_else(|_| Err(failed("Claude Code did not tell its usage in time".into())))
 }
 
+/// Resolve native startup settings in a disposable runtime, without a turn.
+#[cfg(feature = "session-options")]
+pub(super) async fn read_options(
+    config: &crate::claude::ClaudeConfig,
+    cwd: PathBuf,
+    additional: Vec<PathBuf>,
+    resume: Option<crate::acp::v1::schema::SessionId>,
+) -> Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error> {
+    let directory = crate::command::options_directory(&cwd).await?;
+    let mut arguments = Vec::new();
+    let mut extra = config.args.iter().peekable();
+    while let Some(argument) = extra.next() {
+        let text = argument.to_string_lossy();
+        if text == "--" {
+            return Err(crate::acp::Error::invalid_params()
+                .data("options cannot be read with positional agent arguments"));
+        }
+        if text == "--mcp-config" {
+            while extra
+                .peek()
+                .is_some_and(|next| !next.to_string_lossy().starts_with('-'))
+            {
+                extra.next();
+            }
+        } else if text == "--permission-prompt-tool" {
+            extra.next();
+        } else if !text.starts_with("--mcp-config=")
+            && !text.starts_with("--permission-prompt-tool=")
+        {
+            arguments.push(argument.clone());
+        }
+    }
+    let mut command = Command::new(&config.program);
+    crate::command::set(&mut command, &config.process_env());
+    command.args(arguments).args(USAGE_ARGS).args([
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+    ]);
+    if let Some(model) = &config.model {
+        command.args(["--model", model]);
+    }
+    if let Some(mode) = &config.permission_mode {
+        command.args(["--permission-mode", mode]);
+    }
+    for path in additional {
+        command.arg("--add-dir").arg(path);
+    }
+    if let Some(resume) = &resume {
+        command.arg("--resume").arg(resume.0.as_ref());
+    }
+    let mut child = command
+        .current_dir(directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            crate::acp::Error::internal_error()
+                .data(format!("could not read Claude Code options: {error}"))
+        })?;
+    let mut input = child.stdin.take().expect("piped");
+    let mut output = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut claude = crate::claude::translate::Claude::new(
+        crate::acp::v1::schema::SessionId::new("options"),
+        cwd,
+    );
+    claude.configure(config.model.clone(), config.permission_mode.clone());
+    let asked = async {
+        for request in claude.started() {
+            let mut line = serde_json::to_vec(&request)
+                .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?;
+            line.push(b'\n');
+            input
+                .write_all(&line)
+                .await
+                .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?;
+        }
+        input
+            .flush()
+            .await
+            .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?;
+        while let Some(line) = output
+            .next_line()
+            .await
+            .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?
+        {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["type"] == "control_response" && message["response"]["subtype"] != "success"
+            {
+                return Err(crate::acp::Error::internal_error().data(
+                    message["response"]["error"]
+                        .as_str()
+                        .unwrap_or("Claude Code refused to report its options")
+                        .to_string(),
+                ));
+            }
+            let events = claude.message(&message);
+            if events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: true }))
+            {
+                return Ok(claude.config_options());
+            }
+            if events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Asked { .. }))
+            {
+                return Err(crate::acp::Error::internal_error()
+                    .data("Claude Code requested an action while its options were read"));
+            }
+        }
+        Err(crate::acp::Error::internal_error()
+            .data("Claude Code ended without reporting its options"))
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::acp::Error::internal_error()
+                .data("Claude Code did not report its options in time"))
+        });
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

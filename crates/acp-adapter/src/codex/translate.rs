@@ -173,6 +173,7 @@ pub struct Codex {
     options: Options,
     /// The models listed so far, while Codex lists them page by page.
     listing: Vec<options::Model>,
+    options_ready: bool,
     /// The model and the effort the client chose, which each turn started
     /// from then on sets.
     chosen_model: Option<String>,
@@ -264,6 +265,7 @@ impl Codex {
             history: Thread::default(),
             options: Options::default(),
             listing: Vec::new(),
+            options_ready: false,
             chosen_model: None,
             chosen_effort: None,
             account: None,
@@ -275,6 +277,11 @@ impl Codex {
     /// and reasoning effort.
     pub fn config_options(&self) -> Vec<SessionConfigOption> {
         self.options.offered()
+    }
+
+    /// Whether the native model catalog finished loading for setup.
+    pub fn options_ready(&self) -> bool {
+        self.options_ready
     }
 
     fn models_request(&mut self, cursor: Option<String>) -> Value {
@@ -798,6 +805,7 @@ impl Codex {
                     // The session keeps offering the model the thread has.
                     tracing::debug!(%error, "Codex did not list its models");
                     self.listing.clear();
+                    self.options_ready = true;
                     return;
                 }
                 self.listing.extend(options::page(result));
@@ -806,6 +814,7 @@ impl Codex {
                     step.send.push(request);
                     return;
                 }
+                self.options_ready = true;
                 let before = self.options.offered();
                 self.options.listed(std::mem::take(&mut self.listing));
                 let options = self.options.offered();

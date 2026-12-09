@@ -152,6 +152,22 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// Whether the backend resolves setup options without opening a session.
+    #[cfg(feature = "session-options")]
+    fn supports_options(&self) -> bool {
+        false
+    }
+
+    /// Reads the options a new or resumed conversation would start with.
+    /// This must not create, resume or change a conversation, or connect MCP servers.
+    #[cfg(feature = "session-options")]
+    fn session_options(
+        &self,
+        _request: crate::acp::v1::schema::SessionOptionsRequest,
+    ) -> BoxFuture<'static, Result<Vec<SessionConfigOption>, agent_client_protocol::Error>> {
+        Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
     /// Whether the backend can describe a native terminal continuation.
     fn supports_tui(&self) -> bool {
         false

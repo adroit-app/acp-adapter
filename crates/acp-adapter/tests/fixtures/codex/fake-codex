@@ -92,13 +92,23 @@ while (my $line = <STDIN>) {
         my $account = $signed_out ? undef : $api_key ? { type => 'apiKey' }
             : { type => 'chatgpt', email => 'user@example.com', planType => 'plus' };
         send_message({ id => $id, result => { account => $account, requiresOpenaiAuth => JSON::PP::true } });
+     } elsif ($method eq 'config/read') {
+        my $config = { model => 'gpt-5.5', model_reasoning_effort => 'high' };
+        my $path = ($ENV{CODEX_HOME} // '') . '/options-config.json';
+        if (-e $path) {
+            open my $in, '<', $path or die "$path: $!";
+            $config = $json->decode(do { local $/; <$in> });
+        }
+        send_message({ id => $id, result => { config => $config, origins => {} } });
     } elsif ($method eq 'thread/start' || $method eq 'thread/resume') {
         $threads++;
         $thread = $params->{threadId} // "thr-fake-$threads";
         send_message({ id => $id, result => { thread => { id => $thread, cwd => $params->{cwd}, turns => [] },
             model => 'gpt-5.5', reasoningEffort => 'high', approvalPolicy => 'on-request' } });
     } elsif ($method eq 'thread/read') {
-        if ($params->{threadId} eq 'metadata-only') {
+        if ($params->{threadId} eq 'unloaded-thread') {
+            send_message({ id => $id, error => { code => -32600, message => "thread not loaded: $params->{threadId}" } });
+        } elsif ($params->{threadId} eq 'metadata-only') {
             if ($params->{includeTurns}) {
                 send_message({ id => $id, error => { code => -32602, message => 'no retained rollout' } });
             } else {
@@ -106,21 +116,29 @@ while (my $line = <STDIN>) {
             }
         } elsif ($params->{threadId} eq 'retained-thread' || $params->{threadId} eq 'wrong-thread') {
             my $id_read = $params->{threadId} eq 'wrong-thread' ? 'another-thread' : $params->{threadId};
-            send_message({ id => $id, result => { thread => { id => $id_read, turns => [] } } });
+            send_message({ id => $id, result => { thread => { id => $id_read, model => 'gpt-5.5-mini', reasoningEffort => 'low', turns => [] } } });
         } else {
-            send_message({ id => $id, error => { code => -32602, message => 'no retained thread' } });
+            send_message({ id => $id, error => { code => -32600, message => "thread not found: $params->{threadId}" } });
         }
     } elsif ($method eq 'model/list') {
         my $model = sub {
             my ($name, $default, @efforts) = @_;
             return { id => $name, model => $name, displayName => uc $name, description => "$name for work",
-              hidden => JSON::PP::false, isDefault => JSON::PP::false, defaultReasoningEffort => $default,
+              hidden => JSON::PP::false, isDefault => ($name eq 'gpt-5.5' ? JSON::PP::true : JSON::PP::false), defaultReasoningEffort => $default,
               supportedReasoningEfforts => [ map { +{ reasoningEffort => $_, description => "$_ effort" } } @efforts ] };
         };
-        send_message({ id => $id, result => { data => [
+        my @models = (
             $model->('gpt-5.5', 'medium', qw(low medium high xhigh)),
             $model->('gpt-5.5-mini', 'medium', qw(low medium)),
-        ], nextCursor => undef } });
+        );
+        my $home = $ENV{CODEX_HOME} // '';
+        my $next;
+        if (-e "$home/paged-models") {
+            @models = ($params->{cursor} ? $models[1] : $models[0]);
+            $next = 'page-two' unless $params->{cursor};
+        }
+        $next = 'cycle' if -e "$home/model-cycle";
+        send_message({ id => $id, result => { data => \@models, nextCursor => $next } });
     } elsif ($method eq 'thread/fork') {
         $threads++;
         $thread = "thr-fork-$threads";

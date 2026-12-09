@@ -142,15 +142,25 @@ pub async fn open(launch: &Launch, mut codex: Codex) -> Result<Opened, crate::ac
     let mut events = Vec::new();
     let mut step = codex.begin();
     let opening = async {
+        let mut thread = None;
         loop {
             server.write(&step.send).await;
             events.append(&mut step.events);
             if let Some(opened) = step.opened.take() {
-                return opened;
+                thread = Some(opened?);
+            }
+            if codex.options_ready()
+                && let Some(thread) = thread.take()
+            {
+                return Ok(thread);
             }
             step = match server.read().await {
                 Some(message) => codex.message(&message),
-                None => codex.exited(),
+                None => {
+                    return Err(Refused::Failed(
+                        "Codex's app server ended before setup completed".into(),
+                    ));
+                }
             };
         }
     };
@@ -340,13 +350,17 @@ pub async fn read_usage(
                 "version": env!("CARGO_PKG_VERSION"),
             },
         } });
-        ask(&mut server, 1, initialize).await?;
+        ask(&mut server, 1, initialize)
+            .await
+            .map_err(|error| UsageError::Failed(error.message))?;
         server
             .write(&[serde_json::json!({ "method": "initialized" })])
             .await;
         let account =
             serde_json::json!({ "method": "account/read", "params": { "refreshToken": false } });
-        let account = ask(&mut server, 2, account).await?;
+        let account = ask(&mut server, 2, account)
+            .await
+            .map_err(|error| UsageError::Failed(error.message))?;
         if crate::codex::auth::signed_out(&account) {
             return Err(UsageError::Failed("Codex is not signed in".into()));
         }
@@ -354,7 +368,11 @@ pub async fn read_usage(
             return Ok(usage(Vec::new()));
         }
         let read = serde_json::json!({ "method": usage::METHOD, "params": null });
-        Ok(usage(usage::limits(&ask(&mut server, 3, read).await?)))
+        Ok(usage(usage::limits(
+            &ask(&mut server, 3, read)
+                .await
+                .map_err(|error| UsageError::Failed(error.message))?,
+        )))
     };
     let read = tokio::time::timeout(timeout, asking)
         .await
@@ -367,33 +385,145 @@ pub async fn read_usage(
     read
 }
 
+/// Read native configuration and models without creating or loading a thread.
+#[cfg(feature = "session-options")]
+pub async fn read_options(
+    launch: &Launch,
+    cwd: &Path,
+    resume: Option<&str>,
+    model: Option<&str>,
+    check_sign_in: bool,
+) -> Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error> {
+    use serde_json::json;
+    let failed = |error: String| crate::acp::Error::internal_error().data(error);
+    let mut server = Server::start(launch).map_err(|error| failed(error.to_string()))?;
+    let reading = async {
+        ask(&mut server, 1, json!({"method":"initialize", "params":{
+            "clientInfo":{"name":crate::codex::translate::CLIENT_NAME, "version":env!("CARGO_PKG_VERSION")}
+        }})).await.map_err(|error| failed(error.message))?;
+        server.write(&[json!({"method":"initialized"})]).await;
+        if check_sign_in {
+            let account = ask(
+                &mut server,
+                2,
+                json!({"method":"account/read", "params":{"refreshToken":false}}),
+            )
+            .await
+            .map_err(|error| failed(error.message))?;
+            if crate::codex::auth::signed_out(&account) {
+                return Err(crate::acp::Error::auth_required().data("Codex is not signed in"));
+            }
+        }
+        let config = ask(
+            &mut server,
+            3,
+            json!({"method":"config/read", "params":{"cwd":cwd, "includeLayers":false}}),
+        )
+        .await
+        .map_err(|error| failed(error.message))?;
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut id = 4;
+        loop {
+            let page = ask(
+                &mut server,
+                id,
+                json!({"method":"model/list", "params":{"cursor":cursor}}),
+            )
+            .await
+            .map_err(|error| failed(error.message))?;
+            let rows = page["data"]
+                .as_array()
+                .ok_or_else(|| failed("Codex did not report its models".into()))?;
+            models.extend(rows.iter().cloned());
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            let Some(next) = &cursor else {
+                break;
+            };
+            if !seen.insert(next.clone()) || seen.len() >= 100 {
+                return Err(failed(
+                    "Codex returned a cyclic or excessive model catalog".into(),
+                ));
+            }
+            id += 1;
+        }
+        let saved = if let Some(thread) = resume {
+            let saved = ask(
+                &mut server,
+                id + 1,
+                json!({"method":"thread/read", "params":{"threadId":thread, "includeTurns":false}}),
+            )
+            .await
+            .map_err(|error| {
+                if matches!(error.code, Some(-32600 | -32602))
+                    && [
+                        "thread not found:",
+                        "thread not loaded:",
+                        "no rollout found for",
+                    ]
+                    .iter()
+                    .any(|prefix| error.message.starts_with(prefix))
+                {
+                    crate::acp::v2::schema::Error::session_not_found(
+                        crate::acp::v2::schema::SessionId::new(thread),
+                    )
+                    .into()
+                } else {
+                    failed(error.message)
+                }
+            })?;
+            if saved["thread"]["id"].as_str() != Some(thread) {
+                return Err(failed(
+                    "Codex returned another thread's configuration".into(),
+                ));
+            }
+            Some(saved)
+        } else {
+            None
+        };
+        crate::codex::options::for_setup(&config, &json!({"data":models}), saved.as_ref(), model)
+            .map_err(&failed)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), reading)
+        .await
+        .unwrap_or_else(|_| Err(failed("Codex did not report its options in time".into())));
+    server.stop().await;
+    result
+}
+
+struct NativeError {
+    #[cfg(feature = "session-options")]
+    code: Option<i64>,
+    message: String,
+}
+
 /// Sends `request` under `id` and gives its result, passing over what else
 /// the app server says meanwhile.
-async fn ask(
-    server: &mut Server,
-    id: u64,
-    mut request: Value,
-) -> Result<Value, crate::usage::UsageError> {
-    use crate::usage::UsageError;
+async fn ask(server: &mut Server, id: u64, mut request: Value) -> Result<Value, NativeError> {
     request["id"] = id.into();
     let method = request["method"].as_str().unwrap_or_default().to_string();
     server.write(&[request]).await;
     loop {
         let Some(message) = server.read().await else {
-            return Err(UsageError::Failed(format!(
-                "Codex's app server ended before answering {method}"
-            )));
+            return Err(NativeError {
+                #[cfg(feature = "session-options")]
+                code: None,
+                message: format!("Codex's app server ended before answering {method}"),
+            });
         };
         if message.get("method").is_some() || message["id"].as_u64() != Some(id) {
             continue;
         }
         return match message.get("error") {
-            Some(error) => Err(UsageError::Failed(
-                error["message"]
+            Some(error) => Err(NativeError {
+                #[cfg(feature = "session-options")]
+                code: error["code"].as_i64(),
+                message: error["message"]
                     .as_str()
                     .unwrap_or("the app server refused")
                     .to_string(),
-            )),
+            }),
             None => Ok(message["result"].clone()),
         };
     }

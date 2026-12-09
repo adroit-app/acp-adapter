@@ -144,6 +144,30 @@ where
         .collect()
 }
 
+/// A future workspace inherits its configuration from the directory above it.
+#[cfg(feature = "session-options")]
+pub(crate) async fn options_directory(
+    cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, crate::acp::Error> {
+    if !cwd.is_absolute() {
+        return Err(
+            crate::acp::Error::invalid_params().data("the options workspace must be absolute")
+        );
+    }
+    for parent in cwd.ancestors() {
+        match tokio::fs::metadata(parent).await {
+            Ok(meta) if meta.is_dir() => return Ok(parent.to_path_buf()),
+            Ok(_) => {
+                return Err(crate::acp::Error::invalid_params()
+                    .data("the options workspace is not a directory"));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(crate::acp::Error::internal_error().data(error.to_string())),
+        }
+    }
+    Err(crate::acp::Error::invalid_params().data("the options workspace has no existing parent"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

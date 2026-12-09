@@ -63,7 +63,7 @@ impl<B: Backend> State<B> {
         };
         if !live.configuration_ready
             || live.checking.is_some()
-            || live.restoring.is_some()
+            || (live.restoring.is_some() || live.applying_initial())
             || live.retitling != 0
             || live.ended
         {
@@ -136,7 +136,7 @@ impl<B: Backend> State<B> {
                 .get(&request.session_id)
                 .ok_or_else(|| not_found(&request.session_id))?;
             if !live.configuration_ready
-                || live.restoring.is_some()
+                || (live.restoring.is_some() || live.applying_initial())
                 || live.retitling != 0
                 || live.ended
             {
@@ -175,7 +175,11 @@ impl<B: Backend> State<B> {
                 .sessions
                 .get(&request.session_id)
                 .ok_or_else(|| not_found(&request.session_id))?;
-            if live.restoring.is_some() || live.prompted || live.retitling != 0 || live.ended {
+            if (live.restoring.is_some() || live.applying_initial())
+                || live.prompted
+                || live.retitling != 0
+                || live.ended
+            {
                 return Err(invalid(
                     "restore before delivering any prompt or other work",
                 ));

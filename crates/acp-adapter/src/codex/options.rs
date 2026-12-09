@@ -188,3 +188,108 @@ impl Options {
         options
     }
 }
+
+/// Resolve startup choices from the native configuration and retained thread.
+#[cfg(feature = "session-options")]
+pub fn for_setup(
+    config: &Value,
+    catalog: &Value,
+    saved: Option<&Value>,
+    override_model: Option<&str>,
+) -> Result<Vec<SessionConfigOption>, String> {
+    let configured = &config["config"];
+    let (model, effort) = if let Some(model) = override_model {
+        (Some(model), configured["model_reasoning_effort"].as_str())
+    } else if let Some(saved) = saved {
+        let model = saved["thread"]["model"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .ok_or("Codex did not report the retained thread's model")?;
+        (Some(model), saved["thread"]["reasoningEffort"].as_str())
+    } else {
+        let model = configured["model"].as_str().or_else(|| {
+            catalog["data"].as_array()?.iter().find_map(|row| {
+                (row["isDefault"] == true && row["hidden"] != true)
+                    .then(|| row["model"].as_str().or(row["id"].as_str()))
+                    .flatten()
+            })
+        });
+        (model, configured["model_reasoning_effort"].as_str())
+    };
+    let model = model
+        .filter(|model| !model.is_empty())
+        .ok_or("Codex did not report a default model")?;
+    let mut options = Options::default();
+    options.opened(Some(model), effort);
+    options.listed(page(catalog));
+    Ok(options.offered())
+}
+
+#[cfg(all(test, feature = "session-options"))]
+mod startup_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn catalog() -> Value {
+        json!({"data":[
+            {"model":"native-large", "isDefault":true, "defaultReasoningEffort":"medium", "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]},
+            {"model":"native-small", "isDefault":false, "defaultReasoningEffort":"low", "supportedReasoningEfforts":[{"reasoningEffort":"low"}]}
+        ]})
+    }
+
+    fn values(options: Vec<SessionConfigOption>) -> Vec<String> {
+        options
+            .iter()
+            .map(|option| {
+                serde_json::to_value(option).unwrap()["currentValue"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn startup_uses_the_configured_model_or_the_catalogs_default_without_guessing() {
+        assert_eq!(
+            values(for_setup(&json!({"config":{}}), &catalog(), None, None).unwrap()),
+            ["native-large", "medium"]
+        );
+        assert_eq!(
+            values(
+                for_setup(
+                    &json!({"config":{"model":"native-small", "model_reasoning_effort":"low"}}),
+                    &catalog(),
+                    None,
+                    None
+                )
+                .unwrap()
+            ),
+            ["native-small", "low"]
+        );
+        assert!(for_setup(&json!({"config":{}}), &json!({"data":[]}), None, None).is_err());
+    }
+
+    #[test]
+    fn resume_uses_the_threads_reported_values_instead_of_the_new_session_defaults() {
+        let config = json!({"config":{"model":"native-large", "model_reasoning_effort":"high"}});
+        let saved = json!({"thread":{"model":"native-small", "reasoningEffort":"low"}});
+        assert_eq!(
+            values(for_setup(&config, &catalog(), Some(&saved), None).unwrap()),
+            ["native-small", "low"]
+        );
+        assert_eq!(
+            values(for_setup(&config, &catalog(), Some(&saved), Some("native-large")).unwrap()),
+            ["native-large", "high"]
+        );
+        assert!(
+            for_setup(
+                &config,
+                &catalog(),
+                Some(&json!({"thread":{"id":"old"}})),
+                None
+            )
+            .is_err()
+        );
+    }
+}
