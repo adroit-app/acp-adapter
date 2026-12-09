@@ -206,6 +206,39 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    fn supports_tui(&self) -> bool {
+        self.checkpoint_scope().is_some()
+    }
+
+    fn tui_command(
+        &self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        options: &[crate::acp::v1::schema::SessionConfigOption],
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        if !self.supports_tui() {
+            return Err(crate::acp::Error::method_not_found());
+        }
+        let mut args = self.config.args.clone();
+        args.push("resume".into());
+        if let Some(model) = crate::command::selected(options, options::MODEL) {
+            args.extend(["--model".into(), model.into()]);
+        }
+        if let Some(effort) = crate::command::selected(options, options::THOUGHT_LEVEL) {
+            args.extend([
+                "-c".into(),
+                format!("model_reasoning_effort={}", serde_json::json!(effort)).into(),
+            ]);
+        }
+        args.extend(["--".into(), session.0.as_ref().into()]);
+        let home = self
+            .config
+            .home_dir()
+            .or_else(|| crate::command::home(&self.config.env).map(|home| home.join(".codex")));
+        let env = crate::command::with_dir(&self.config.env, usage::HOME_VAR, home.as_deref());
+        crate::command::terminal(session, &self.config.program, args, env, cwd)
+    }
+
     fn checkpoint_ready(
         &self,
         session: SessionId,

@@ -15,6 +15,7 @@ use.
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
+| `_acp-adapter/session/tui` | not served | optional |
 
 These are a format acp-adapter defines for others, so they are described in
 full.
@@ -217,6 +218,45 @@ prompts and configuration or title changes are refused. Closing the session
 cancels restoration. A failure after restoration starts closes the session
 rather than letting it accept prompts with partially restored settings.
 An invalid token is refused before restoration starts.
+
+## Native terminal continuations (v2)
+
+A backend that can resume its conversations in its native terminal interface
+advertises `_meta.acpAdapter.tui: 1` in `initialize`. Claude Code and Codex
+offer it when their account directory is known and absolute. Other backends
+do not advertise it.
+
+```json
+{ "method": "_acp-adapter/session/tui", "params": { "sessionId": "…" } }
+```
+
+```json
+{ "terminal": { "sessionId": "…", "command": "codex", "args": ["resume", "--", "…"], "env": [], "cwd": "/work" } }
+```
+
+`terminal` has ACP v1's `terminal/create` request shape. It describes the
+command to run on the adapter's machine, with separate arguments, environment
+overrides and the session's working directory. It continues the same native
+conversation and preserves the current model and effort choices, and Claude
+Code's permission mode. It adds no trust bypass or sign-in approval.
+
+The request requires a retained native conversation and an idle session,
+without held prompts, unanswered questions, configuration changes or known
+background work. Preparation is bounded and does not block other requests.
+Changes while native history is checked may invalidate the result; retry
+after the session becomes idle. Unsupported backends return method-not-found;
+sessions that are not ready return an error rather than a guessed command.
+
+This request neither stops the ACP process nor starts a terminal. The host
+must prevent new session work before requesting it, release the ACP writer
+before executing the command, and prevent another writer until the native
+interface exits. It can then resume the native conversation through ACP.
+Restoring an old checkpoint also restores its old agent choices; a host that
+retains changes made in the native interface must not overwrite them that way.
+
+The response may contain private arguments and environment values. Keep it
+outside conversation logs, agent tools and diagnostic output. Execute the
+argument vector directly, without turning it into a shell command string.
 
 ## Background work (v2)
 

@@ -87,6 +87,24 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn supports_tui(&self) -> bool {
+        self.checkpoint_scope().is_some()
+    }
+
+    fn tui_command(
+        &self,
+        session: &acp_adapter::acp::v1::schema::SessionId,
+        cwd: &std::path::Path,
+        _options: &[acp_adapter::acp::v1::schema::SessionConfigOption],
+    ) -> Result<acp_adapter::acp::v1::schema::CreateTerminalRequest, acp_adapter::acp::Error> {
+        Ok(acp_adapter::acp::v1::schema::CreateTerminalRequest::new(
+            session.clone(),
+            "native-agent",
+        )
+        .args(vec!["resume".into(), session.0.to_string()])
+        .cwd(cwd.to_path_buf()))
+    }
+
     fn waits_for_configuration(&self) -> bool {
         self.configuration.lock().unwrap().is_some()
     }
@@ -691,6 +709,14 @@ async fn a_permission_open_when_the_turn_is_cancelled_is_withdrawn_from_a_v2_cli
             let id = session.session_id;
             cx.send_request(prompt(&id, "ask")).block_task().await?;
             let request = arrived.recv().await.expect("the permission was asked");
+            assert!(
+                cx.send_request(acp_adapter::adapter::ext::TuiRequest {
+                    session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone()),
+                })
+                .block_task()
+                .await
+                .is_err()
+            );
             cx.send_notification(v2::CancelSessionNotification::new(id.clone()))?;
             assert_eq!(cancelled.recv().await, Some(request));
             cx.send_request(v2::CloseSessionRequest::new(id))
@@ -1589,6 +1615,14 @@ async fn every_foreground_state_keeps_the_background_snapshot_and_checkpoints_re
             .block_task()
             .await?;
         assert!(
+            cx.send_request(acp_adapter::adapter::ext::TuiRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone()),
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        assert!(
             cx.send_request(CheckpointRequest {
                 session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.clone())
             })
@@ -1665,6 +1699,145 @@ async fn a_runtime_checkpoint_requires_native_history_and_checks_current_work_af
         assert!(
             query.await.unwrap().is_err(),
             "the session became busy during the check"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_tui_commands_are_private_optional_and_require_retained_idle_sessions() {
+    use acp_adapter::adapter::ext::TuiRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    let seen = run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(initialized.meta.unwrap()["acpAdapter"]["tui"], 1);
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let request = TuiRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+        };
+        let command = cx
+            .send_request(request.clone())
+            .block_task()
+            .await?
+            .terminal;
+        assert_eq!(command.command, "native-agent");
+        assert_eq!(command.args, ["resume", id.0.as_ref()]);
+        assert_eq!(command.cwd.unwrap(), std::path::Path::new("/work"));
+        *behavior.lock().unwrap() = CheckpointBehavior::Refuse;
+        assert!(cx.send_request(request.clone()).block_task().await.is_err());
+        *behavior.lock().unwrap() = CheckpointBehavior::Ready;
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        assert!(cx.send_request(request).block_task().await.is_err());
+        assert!(
+            cx.send_request(TuiRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new("missing")
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        Ok(())
+    })
+    .await;
+    assert!(
+        !serde_json::to_string(&seen)
+            .unwrap()
+            .contains("native-agent")
+    );
+    let (backend, _) = scripted();
+    *backend.checkpoint_scope.lock().unwrap() = None;
+    run(backend, async move |cx| {
+        let meta = cx
+            .send_request(initialize())
+            .block_task()
+            .await?
+            .meta
+            .unwrap();
+        assert!(meta["acpAdapter"].get("tui").is_none());
+        assert!(
+            cx.send_request(TuiRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new("missing")
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_tui_preparation_refuses_work_started_during_the_history_check() {
+    use acp_adapter::adapter::ext::TuiRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(
+            cx.send_request(TuiRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task(),
+        );
+        started.notified().await;
+        cx.send_request(prompt(&id, "wait")).block_task().await?;
+        proceed.notify_one();
+        assert!(query.await.unwrap().is_err());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_session_cancels_its_native_tui_preparation() {
+    use acp_adapter::adapter::ext::TuiRequest;
+    let (backend, _) = scripted();
+    let behavior = backend.checkpoint_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *behavior.lock().unwrap() = CheckpointBehavior::Wait(started.clone(), proceed.clone());
+        let query = tokio::spawn(
+            cx.send_request(TuiRequest {
+                session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+            })
+            .block_task(),
+        );
+        started.notified().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/work"))
+            .block_task()
+            .await?;
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), query)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
         );
         Ok(())
     })

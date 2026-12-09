@@ -58,6 +58,57 @@ pub(crate) fn checkpoint_scope(agent: &str, directory: PathBuf) -> Option<String
     serde_json::to_string(&(agent, directory)).ok()
 }
 
+/// An ACP command must round-trip exactly; lossy paths could select a different
+/// executable or account. Do not shell-join arguments.
+pub(crate) fn terminal(
+    session: &crate::acp::v1::schema::SessionId,
+    program: &Path,
+    args: Vec<OsString>,
+    env: Env,
+    cwd: &Path,
+) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+    use crate::acp::v1::schema::{CreateTerminalRequest, EnvVariable};
+    fn text(value: &OsStr) -> Result<String, crate::acp::Error> {
+        value
+            .to_str()
+            .filter(|value| !value.contains('\0'))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                crate::acp::Error::invalid_params()
+                    .data("the terminal command cannot be represented as ACP strings")
+            })
+    }
+    if !cwd.is_absolute() {
+        return Err(crate::acp::Error::invalid_params()
+            .data("the terminal working directory must be absolute"));
+    }
+    text(cwd.as_os_str())?;
+    Ok(
+        CreateTerminalRequest::new(session.clone(), text(program.as_os_str())?)
+            .args(args.iter().map(|arg| text(arg)).collect::<Result<_, _>>()?)
+            .env(
+                env.iter()
+                    .map(|(name, value)| Ok(EnvVariable::new(text(name)?, text(value)?)))
+                    .collect::<Result<_, crate::acp::Error>>()?,
+            )
+            .cwd(cwd.to_path_buf()),
+    )
+}
+
+pub(crate) fn selected<'a>(
+    options: &'a [crate::acp::v1::schema::SessionConfigOption],
+    id: &str,
+) -> Option<&'a str> {
+    use crate::acp::v1::schema::SessionConfigKind;
+    options
+        .iter()
+        .find(|option| option.id.0.as_ref() == id)
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => Some(select.current_value.0.as_ref()),
+            _ => None,
+        })
+}
+
 /// A command that signs an agent in, run in a terminal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoginCommand {

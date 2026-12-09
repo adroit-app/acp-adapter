@@ -17,7 +17,7 @@ struct Saved {
     session: Checkpoint,
 }
 
-pub(super) struct Checking(tokio::task::JoinHandle<()>);
+pub(super) struct Checking(pub(super) tokio::task::JoinHandle<()>);
 
 impl Drop for Checking {
     fn drop(&mut self) {
