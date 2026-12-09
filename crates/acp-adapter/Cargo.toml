@@ -19,6 +19,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [features]
+# Options before setup and initial values, from the SDK's unstable API.
+session-options = ["v2", "agent-client-protocol/unstable_session_options"]
 # The ACP v2 front. It enables the SDK's `unstable_protocol_v2`, whose API may
 # change in any minor release of the SDK.
 v2 = ["agent-client-protocol/unstable_protocol_v2"]

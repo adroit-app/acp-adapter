@@ -206,6 +206,42 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    #[cfg(feature = "session-options")]
+    fn supports_options(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "session-options")]
+    fn session_options(
+        &self,
+        request: crate::acp::v1::schema::SessionOptionsRequest,
+    ) -> BoxFuture<
+        'static,
+        Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
+    > {
+        let config = self.config.clone();
+        let checked = self.checked.clone();
+        let resume = request
+            .session_id
+            .map(|id| id.0.to_string())
+            .or_else(|| self.resume.lock().ok().and_then(|pending| pending.clone()));
+        Box::pin(async move {
+            let directory = crate::command::options_directory(&request.cwd).await?;
+            let launch = config.launch(directory);
+            if config.check_version {
+                check_version(&launch, &checked).await?;
+            }
+            process::read_options(
+                &launch,
+                &request.cwd,
+                resume.as_deref(),
+                config.model.as_deref(),
+                config.check_sign_in,
+            )
+            .await
+        })
+    }
+
     fn supports_tui(&self) -> bool {
         self.checkpoint_scope().is_some()
     }
@@ -374,8 +410,7 @@ impl Backend for CodexBackend {
             for event in opened.events {
                 let _ = events.send(event);
             }
-            // The thread's model and effort; the models Codex lists follow
-            // as an update.
+            // The native catalog is settled before startup choices are checked.
             let config_options = opened.codex.config_options();
             tokio::spawn(process::drive(
                 opened.server,

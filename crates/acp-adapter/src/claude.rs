@@ -162,6 +162,49 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    #[cfg(feature = "session-options")]
+    fn supports_options(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "session-options")]
+    fn session_options(
+        &self,
+        request: crate::acp::v1::schema::SessionOptionsRequest,
+    ) -> BoxFuture<
+        'static,
+        Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
+    > {
+        let config = self.config.clone();
+        let env = config.process_env();
+        let home = self.config_dir();
+        let resume = request.session_id.or_else(|| {
+            self.resume
+                .lock()
+                .ok()
+                .and_then(|pending| pending.clone())
+                .map(SessionId::new)
+        });
+        Box::pin(async move {
+            if config.check_sign_in
+                && process::sign_in(&config.program, &env).await == auth::SignIn::SignedOut
+            {
+                return Err(crate::acp::Error::auth_required().data("Claude Code is not signed in"));
+            }
+            if let Some(session) = &resume
+                && find_transcript(home, request.cwd.clone(), session)
+                    .await
+                    .is_none()
+            {
+                return Err(crate::acp::v2::schema::Error::session_not_found(
+                    crate::acp::v2::schema::SessionId::new(session.0.to_string()),
+                )
+                .into());
+            }
+            process::read_options(&config, request.cwd, request.additional_directories, resume)
+                .await
+        })
+    }
     fn supports_tui(&self) -> bool {
         self.checkpoint_scope().is_some()
     }

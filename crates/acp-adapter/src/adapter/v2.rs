@@ -8,6 +8,8 @@
 //! queue methods and `_meta.acpAdapter.steer`.
 
 mod checkpoint;
+#[cfg(feature = "session-options")]
+mod options;
 mod tui;
 
 use std::collections::HashMap;
@@ -48,6 +50,17 @@ enum Inbox {
         Box<v2::InitializeRequest>,
         Responder<v2::InitializeResponse>,
     ),
+    #[cfg(feature = "session-options")]
+    Options(
+        Box<v2::SessionOptionsRequest>,
+        Responder<v2::SessionOptionsResponse>,
+    ),
+    #[cfg(feature = "session-options")]
+    OptionsRead(
+        u64,
+        crate::acp::Result<Vec<v1::SessionConfigOption>>,
+        Responder<v2::SessionOptionsResponse>,
+    ),
     New(
         Box<v2::NewSessionRequest>,
         Responder<v2::NewSessionResponse>,
@@ -84,6 +97,10 @@ enum Inbox {
     ),
     Restore(RestoreRequest, Responder<RestoreResponse>),
     ConfigurationExpired(v1::SessionId, u64, u64),
+    #[cfg(feature = "session-options")]
+    InitialExpired(v1::SessionId, u64, u64),
+    #[cfg(feature = "session-options")]
+    InitialNext(v1::SessionId, u64, u64),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
     Agent(v1::SessionId, u64, Box<AgentEvent>),
@@ -114,6 +131,11 @@ struct Opening {
 
 /// The request an opening session answers once open.
 enum Then {
+    #[cfg(feature = "session-options")]
+    Initial {
+        then: Box<Then>,
+        values: Vec<v2::InitialSessionConfigOption>,
+    },
     New(Responder<v2::NewSessionResponse>),
     Resume {
         responder: Responder<v2::ResumeSessionResponse>,
@@ -124,8 +146,22 @@ enum Then {
 }
 
 impl Then {
+    #[cfg(feature = "session-options")]
+    fn with_initial(self, values: Vec<v2::InitialSessionConfigOption>) -> Self {
+        if values.is_empty() {
+            self
+        } else {
+            Self::Initial {
+                then: Box::new(self),
+                values,
+            }
+        }
+    }
+
     fn fail(self, error: crate::acp::Error) -> crate::acp::Result<()> {
         match self {
+            #[cfg(feature = "session-options")]
+            Then::Initial { then, .. } => then.fail(error),
             Then::New(responder) => responder.respond_with_error(error),
             Then::Resume { responder, .. } => responder.respond_with_error(error),
             #[cfg(feature = "session-fork")]
@@ -269,6 +305,13 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 },
                 agent_client_protocol::on_receive_notification!(),
             );
+        #[cfg(feature = "session-options")]
+        let builder = builder.on_receive_request(
+            forward!(v2::SessionOptionsRequest, |request, responder| {
+                Inbox::Options(Box::new(request), responder)
+            }),
+            agent_client_protocol::on_receive_request!(),
+        );
         #[cfg(feature = "session-title")]
         let builder = builder.on_receive_request(
             forward!(v2::SetSessionTitleRequest, Inbox::SetTitle),
@@ -294,6 +337,8 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     generation: 0,
                     prompts: HashMap::new(),
                     configs: HashMap::new(),
+                    #[cfg(feature = "session-options")]
+                    option_queries: HashMap::new(),
                     next_request: 0,
                 };
                 loop {
@@ -315,6 +360,8 @@ struct Live {
     generation: u64,
     restoring: Option<checkpoint::Restoring>,
     configuration_ready: bool,
+    #[cfg(feature = "session-options")]
+    initial: Option<options::Setup>,
     checking: Option<checkpoint::Checking>,
     prompted: bool,
     retitling: usize,
@@ -331,6 +378,19 @@ struct Live {
     asks: HashMap<AskId, AbortHandle>,
 }
 
+impl Live {
+    fn applying_initial(&self) -> bool {
+        #[cfg(feature = "session-options")]
+        {
+            self.initial.is_some()
+        }
+        #[cfg(not(feature = "session-options"))]
+        {
+            false
+        }
+    }
+}
+
 struct State<B> {
     backend: Arc<B>,
     cx: ConnectionTo<Client>,
@@ -342,6 +402,8 @@ struct State<B> {
     generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
     configs: HashMap<RequestId, (v1::SessionId, Responder<v2::SetSessionConfigOptionResponse>)>,
+    #[cfg(feature = "session-options")]
+    option_queries: HashMap<u64, AbortHandle>,
     next_request: u64,
 }
 
@@ -435,6 +497,12 @@ impl<B: Backend> State<B> {
                 {
                     let _ = restoring.cancel();
                 }
+                #[cfg(feature = "session-options")]
+                let _ = self.fail_initial(
+                    &id,
+                    crate::acp::Error::request_cancelled()
+                        .data("the session was closed while applying initial options"),
+                );
                 self.with_session(&id, Session::close);
                 let pending: Vec<_> = self
                     .configs
@@ -451,6 +519,25 @@ impl<B: Backend> State<B> {
                 // Dropping the link ends the agent's process.
                 self.sessions.remove(&id);
                 responder.respond(v2::CloseSessionResponse::new())
+            }
+            #[cfg(feature = "session-options")]
+            Inbox::Options(request, responder) => self.read_options(*request, responder),
+            #[cfg(feature = "session-options")]
+            Inbox::InitialNext(id, generation, key) => self.initial_continue(&id, generation, key),
+            #[cfg(feature = "session-options")]
+            Inbox::InitialExpired(id, generation, key) => {
+                self.initial_expired(&id, generation, key)
+            }
+            #[cfg(feature = "session-options")]
+            Inbox::OptionsRead(key, result, responder) => {
+                self.option_queries.remove(&key);
+                match result {
+                    Ok(options) => responder.respond(
+                        v2::SessionOptionsResponse::new()
+                            .config_options(convert::config_options(&options)),
+                    ),
+                    Err(error) => responder.respond_with_error(error),
+                }
             }
             Inbox::List(request, responder) => self.list(*request, responder),
             Inbox::Prompt(request, responder) => self.prompt(request, responder),
@@ -511,7 +598,27 @@ impl<B: Backend> State<B> {
                 }
                 if let AgentEvent::ConfigurationReady { ready } = &*event {
                     let _ = self.configuration_ready(&session, *ready);
+                    #[cfg(feature = "session-options")]
+                    if *ready {
+                        let _ = self.initial_next(&session);
+                    }
                     return;
+                }
+                #[cfg(feature = "session-options")]
+                if matches!(&*event, AgentEvent::Exited)
+                    && self
+                        .sessions
+                        .get(&session)
+                        .is_some_and(Live::applying_initial)
+                {
+                    let _ = self.fail_initial(
+                        &session,
+                        crate::acp::Error::internal_error()
+                            .data("the agent exited while applying its initial options"),
+                    );
+                    if !self.sessions.contains_key(&session) {
+                        return;
+                    }
                 }
                 if matches!(&*event, AgentEvent::Exited)
                     && let Some(restoring) = self
@@ -687,12 +794,16 @@ impl<B: Backend> State<B> {
                 .expect("revision metadata")
                 .insert("checkpoint".into(), json!(1));
         }
+        let session = session_capabilities(titles, forks, mcp, prompt);
+        #[cfg(feature = "session-options")]
+        let session = session.options(
+            self.backend
+                .supports_options()
+                .then(v2::SessionOptionsCapabilities::new),
+        );
         responder.respond(
             v2::InitializeResponse::new(request.protocol_version, implementation)
-                .capabilities(
-                    v2::AgentCapabilities::new()
-                        .session(session_capabilities(titles, forks, mcp, prompt)),
-                )
+                .capabilities(v2::AgentCapabilities::new().session(session))
                 .auth_methods(auth_methods)
                 .meta(meta),
         )
@@ -703,6 +814,10 @@ impl<B: Backend> State<B> {
         request: v2::NewSessionRequest,
         responder: Responder<v2::NewSessionResponse>,
     ) -> crate::acp::Result<()> {
+        #[cfg(feature = "session-options")]
+        if let Err(error) = self.validate_initial(&request.config_options) {
+            return responder.respond_with_error(error);
+        }
         let open = Open {
             session_id: self.backend.new_session_id(),
             cwd: request.cwd.into_inner(),
@@ -714,7 +829,10 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
         };
-        self.open(open, Then::New(responder))
+        let then = Then::New(responder);
+        #[cfg(feature = "session-options")]
+        let then = then.with_initial(request.config_options);
+        self.open(open, then)
     }
 
     fn resume(
@@ -722,6 +840,10 @@ impl<B: Backend> State<B> {
         request: v2::ResumeSessionRequest,
         responder: Responder<v2::ResumeSessionResponse>,
     ) -> crate::acp::Result<()> {
+        #[cfg(feature = "session-options")]
+        if let Err(error) = self.validate_initial(&request.config_options) {
+            return responder.respond_with_error(error);
+        }
         let replay = match &request.replay_from {
             None => false,
             Some(v2::ReplayFrom::Start(_)) => true,
@@ -733,19 +855,24 @@ impl<B: Backend> State<B> {
             }
         };
         let id = session_id(&request.session_id);
+        let then = Then::Resume { responder, replay };
+        #[cfg(feature = "session-options")]
+        let then = then.with_initial(request.config_options);
         if let Some(live) = self.sessions.get(&id) {
             if live.restoring.is_some() {
-                return self.refuse_restoring(responder);
+                return then.fail(
+                    crate::acp::Error::invalid_params()
+                        .data("the session is restoring its checkpoint"),
+                );
             }
-            // Already open on this connection: what it retains, then its state.
-            let activity = live.activity.clone();
-            let config_options = convert::config_options(&live.session.config_options());
-            if replay {
-                self.replay(&id)?;
+            #[cfg(feature = "session-options")]
+            if live.initial.is_some() {
+                return then.fail(
+                    crate::acp::Error::invalid_params()
+                        .data("the session is applying initial options"),
+                );
             }
-            self.tell(&id, activity)?;
-            return responder
-                .respond(v2::ResumeSessionResponse::new().config_options(config_options));
+            return self.complete_setup(&id, then, false);
         }
         let open = Open {
             session_id: id,
@@ -758,7 +885,7 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
         };
-        self.open(open, Then::Resume { responder, replay })
+        self.open(open, then)
     }
 
     /// `session/fork`: a new session with a copy of the session's history,
@@ -769,6 +896,10 @@ impl<B: Backend> State<B> {
         request: v2::ForkSessionRequest,
         responder: Responder<v2::ForkSessionResponse>,
     ) -> crate::acp::Result<()> {
+        #[cfg(feature = "session-options")]
+        if let Err(error) = self.validate_initial(&request.config_options) {
+            return responder.respond_with_error(error);
+        }
         if !self.backend.info().fork_session {
             return responder.respond_with_error(crate::acp::Error::method_not_found());
         }
@@ -783,7 +914,10 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
         };
-        self.open(open, Then::Fork(responder))
+        let then = Then::Fork(responder);
+        #[cfg(feature = "session-options")]
+        let then = then.with_initial(request.config_options);
+        self.open(open, then)
     }
 
     /// `session/list`: the agent's own sessions when it lists them, with the
@@ -856,6 +990,13 @@ impl<B: Backend> State<B> {
     /// so it runs off the receive loop and comes back as [`Inbox::Opened`];
     /// the other sessions are served meanwhile.
     fn open(&mut self, open: Open, then: Then) -> crate::acp::Result<()> {
+        #[cfg(feature = "session-options")]
+        if matches!(&then, Then::Initial { .. }) && !self.backend.supports_options() {
+            return then.fail(
+                crate::acp::Error::invalid_params()
+                    .data("the agent does not accept initial options"),
+            );
+        }
         let proposed = open.session_id.clone();
         if self.sessions.contains_key(&proposed) || self.opening.contains_key(&proposed) {
             return then.fail(already_open(&proposed));
@@ -907,7 +1048,6 @@ impl<B: Backend> State<B> {
         if self.sessions.contains_key(&id) {
             return then.fail(already_open(&id));
         }
-        let config_options = convert::config_options(&opened.config_options);
         let mut session = Session::new(id.clone(), VIEW);
         session.offer(opened.config_options);
         session.remember(opened.prompts);
@@ -939,6 +1079,8 @@ impl<B: Backend> State<B> {
                 generation,
                 restoring: None,
                 configuration_ready: !self.backend.waits_for_configuration(),
+                #[cfg(feature = "session-options")]
+                initial: None,
                 checking: None,
                 prompted: false,
                 retitling: 0,
@@ -951,18 +1093,48 @@ impl<B: Backend> State<B> {
                 asks: HashMap::new(),
             },
         );
+        self.complete_setup(&id, then, true)
+    }
+
+    fn complete_setup(
+        &mut self,
+        id: &v1::SessionId,
+        then: Then,
+        newly_opened: bool,
+    ) -> crate::acp::Result<()> {
+        #[cfg(feature = "session-options")]
+        let then = match then {
+            Then::Initial { then, values } => {
+                return self.begin_initial(id, *then, values, newly_opened);
+            }
+            then => then,
+        };
+        #[cfg(not(feature = "session-options"))]
+        let _ = newly_opened;
+        self.finish_setup(id, then)
+    }
+
+    fn finish_setup(&mut self, id: &v1::SessionId, then: Then) -> crate::acp::Result<()> {
+        let Some(live) = self.sessions.get(id) else {
+            return then.fail(not_found(id));
+        };
+        let config_options = convert::config_options(&live.session.config_options());
+        let activity = live.activity.clone();
         match then {
+            #[cfg(feature = "session-options")]
+            Then::Initial { then, .. } => then
+                .fail(crate::acp::Error::internal_error().data("initial options were not applied")),
             Then::New(responder) => {
                 responder.respond(
-                    v2::NewSessionResponse::new(v2_session(&id)).config_options(config_options),
+                    v2::NewSessionResponse::new(v2_session(id)).config_options(config_options),
                 )?;
-                self.tell(&id, idle())
+                self.tell(id, activity)
             }
             Then::Resume { responder, replay } => {
                 if replay {
-                    self.replay(&id)?;
+                    self.replay(id)?;
                 }
-                self.tell(&id, idle())?;
+                self.tell(id, activity)?;
                 responder.respond(v2::ResumeSessionResponse::new().config_options(config_options))
             }
             #[cfg(feature = "session-fork")]
@@ -970,10 +1142,10 @@ impl<B: Backend> State<B> {
                 // The client learns the copy's id from the answer, so its
                 // history follows the answer rather than going before it.
                 responder.respond(
-                    v2::ForkSessionResponse::new(v2_session(&id)).config_options(config_options),
+                    v2::ForkSessionResponse::new(v2_session(id)).config_options(config_options),
                 )?;
-                self.replay(&id)?;
-                self.tell(&id, idle())
+                self.replay(id)?;
+                self.tell(id, activity)
             }
         }
     }
@@ -986,6 +1158,11 @@ impl<B: Backend> State<B> {
         let id = session_id(&request.session_id);
         if !self.sessions.contains_key(&id) {
             return responder.respond_with_error(not_found(&id));
+        }
+        if self.sessions.get(&id).is_some_and(Live::applying_initial) {
+            return responder.respond_with_error(
+                crate::acp::Error::invalid_params().data("the session is applying initial options"),
+            );
         }
         if self
             .sessions
@@ -1018,6 +1195,11 @@ impl<B: Backend> State<B> {
         let id = session_id(&request.session_id);
         if !self.sessions.contains_key(&id) {
             return responder.respond_with_error(not_found(&id));
+        }
+        if self.sessions.get(&id).is_some_and(Live::applying_initial) {
+            return responder.respond_with_error(
+                crate::acp::Error::invalid_params().data("the session is applying initial options"),
+            );
         }
         if self
             .sessions
@@ -1152,6 +1334,10 @@ impl<B: Backend> State<B> {
                 }
             }
             Effect::Configured { request, result } => {
+                #[cfg(feature = "session-options")]
+                if let Some(initial) = self.initial_choice(id, request, &result) {
+                    return initial;
+                }
                 if let Some(restored) = self.restored_choice(id, request, &result) {
                     return restored;
                 }
@@ -1180,6 +1366,10 @@ impl<B: Backend> State<B> {
                 }
                 self.tell(id, activity)
             }
+            Effect::Update {
+                session: _,
+                update: v1::SessionUpdate::ConfigOptionUpdate(_),
+            } if self.sessions.get(id).is_some_and(Live::applying_initial) => Ok(()),
             Effect::Update { session, update } => match convert::update(&update) {
                 Some(update) => self.said(id, session, update),
                 None => Ok(()),

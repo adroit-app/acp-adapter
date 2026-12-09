@@ -43,7 +43,15 @@ enum CheckpointBehavior {
 type ConfigurationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 struct Scripted {
+    #[cfg(feature = "session-options")]
+    offers_options: bool,
+    #[cfg(feature = "session-options")]
+    option_wait: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(feature = "session-options")]
+    option_queries: Arc<Mutex<Vec<Value>>>,
     configuration: Arc<Mutex<Option<ConfigurationGate>>>,
+    allocated: Arc<std::sync::atomic::AtomicUsize>,
+    interrupted: Arc<tokio::sync::Notify>,
     checkpoint_behavior: Arc<Mutex<CheckpointBehavior>>,
     config_behavior: Arc<Mutex<ConfigBehavior>>,
     checkpoint_scope: Arc<Mutex<Option<String>>>,
@@ -87,6 +95,40 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn new_session_id(&self) -> acp_adapter::acp::v1::schema::SessionId {
+        self.allocated
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        acp_adapter::acp::v1::schema::SessionId::new(uuid::Uuid::new_v4().to_string())
+    }
+    #[cfg(feature = "session-options")]
+    fn supports_options(&self) -> bool {
+        self.offers_options
+    }
+
+    #[cfg(feature = "session-options")]
+    fn session_options(
+        &self,
+        request: acp_adapter::acp::v1::schema::SessionOptionsRequest,
+    ) -> BoxFuture<
+        'static,
+        Result<Vec<acp_adapter::acp::v1::schema::SessionConfigOption>, acp_adapter::acp::Error>,
+    > {
+        self.option_queries
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(request).unwrap());
+        let waiting = self.option_wait.clone();
+        let count = self.stalled.clone();
+        Box::pin(async move {
+            if let Some(entered) = waiting {
+                let _alive = Stalled::new(count);
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![model_option("small")])
+        })
+    }
+
     fn supports_tui(&self) -> bool {
         self.checkpoint_scope().is_some()
     }
@@ -233,9 +275,14 @@ impl Backend for Scripted {
         let pending_configuration = configuration.is_some();
         if let Some((started, proceed)) = configuration {
             let events = events.clone();
+            let behavior = self.config_behavior.lock().unwrap().clone();
             tokio::spawn(async move {
                 started.notify_one();
                 proceed.notified().await;
+                if matches!(behavior, ConfigBehavior::Exit) {
+                    let _ = events.send(AgentEvent::Exited);
+                    return;
+                }
                 let _ = events.send(AgentEvent::ConfigOptions {
                     options: vec![model_option("small")],
                     change: None,
@@ -244,6 +291,7 @@ impl Backend for Scripted {
             });
         }
         let config_behavior = self.config_behavior.clone();
+        let interrupted = self.interrupted.clone();
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
                 if let AgentCommand::SetConfigOption { change, value, .. } = &command {
@@ -263,6 +311,13 @@ impl Backend for Scripted {
                     let _ = events.send(AgentEvent::ConfigOptions {
                         options: vec![model_option(model.as_str().unwrap_or_default())],
                         change: Some(*change),
+                    });
+                    continue;
+                }
+                if let AgentCommand::Interrupt = command {
+                    interrupted.notify_one();
+                    let _ = events.send(AgentEvent::TurnEnded {
+                        stop: StopReason::Cancelled,
                     });
                     continue;
                 }
@@ -339,6 +394,9 @@ impl Backend for Scripted {
                         let _ = events.send(AgentEvent::Exited);
                         continue;
                     }
+                    if text == "hold" {
+                        continue;
+                    }
                     if text == "wait" {
                         let _ = finished.recv().await;
                     }
@@ -384,7 +442,15 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
     let finish = Arc::new(Mutex::new(None));
     (
         Scripted {
+            #[cfg(feature = "session-options")]
+            offers_options: false,
+            #[cfg(feature = "session-options")]
+            option_wait: None,
+            #[cfg(feature = "session-options")]
+            option_queries: Arc::default(),
             configuration: Arc::default(),
+            allocated: Arc::default(),
+            interrupted: Arc::default(),
             checkpoint_behavior: Arc::default(),
             config_behavior: Arc::default(),
             checkpoint_scope: Arc::new(Mutex::new(Some("scripted-account".into()))),
@@ -444,6 +510,311 @@ async fn run(
         .expect("timed out")
         .expect("the connection failed");
     seen.lock().unwrap().clone()
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn options_are_read_without_opening_or_changing_a_conversation() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let queries = backend.option_queries.clone();
+    let opened = backend.given_up.clone();
+    let seen = run(backend, async move |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        let init = serde_json::to_value(init).unwrap();
+        assert!(init["capabilities"]["session"]["options"].is_object());
+        for session in [None, Some("listed")] {
+            let mut params =
+                serde_json::json!({"cwd":"/work", "additionalDirectories":["/shared"]});
+            if let Some(session) = session {
+                params["sessionId"] = session.into();
+            }
+            let request: v2::SessionOptionsRequest = serde_json::from_value(params).unwrap();
+            let options = cx.send_request(request).block_task().await?;
+            let options = serde_json::to_value(options).unwrap();
+            assert_eq!(options["configOptions"][0]["currentValue"], "small");
+        }
+        let listed = cx
+            .send_request(v2::ListSessionsRequest::new())
+            .block_task()
+            .await?;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id.0.as_ref(), "listed");
+        Ok(())
+    })
+    .await;
+    assert!(seen.is_empty());
+    assert!(opened.lock().unwrap().is_none());
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0]["cwd"], "/work");
+    assert_eq!(
+        queries[0]["additionalDirectories"],
+        serde_json::json!(["/shared"])
+    );
+    assert_eq!(queries[1]["sessionId"], "listed");
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_values_are_applied_before_a_new_session_is_answered() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request: v2::NewSessionRequest = serde_json::from_value(serde_json::json!({
+            "cwd":"/work", "configOptions":[{"configId":"model", "type":"id", "value":"large"}]
+        }))
+        .unwrap();
+        let started = cx.send_request(request).block_task().await?;
+        let options = serde_json::to_value(&started).unwrap();
+        assert_eq!(options["configOptions"][0]["currentValue"], "large");
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_values_do_not_let_a_prompt_or_another_config_change_overtake_setup() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    backend.names = Some("initializing");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *backend.config_behavior.lock().unwrap() =
+        ConfigBehavior::Wait(entered.clone(), release.clone());
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let mut setup = Box::pin(cx.send_request(request).block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut setup => panic!("setup answered before configuration: {result:?}"),
+        }
+        let id = v2::SessionId::new("initializing");
+        let prompt = tokio::time::timeout(
+            Duration::from_millis(200),
+            cx.send_request(prompt(&id, "must not run")).block_task(),
+        )
+        .await;
+        assert!(
+            prompt.is_ok_and(|result| result.is_err()),
+            "setup must refuse a prompt at once"
+        );
+        let change = tokio::time::timeout(
+            Duration::from_millis(200),
+            cx.send_request(v2::SetSessionConfigOptionRequest::new(
+                id,
+                "model",
+                v2::SessionConfigOptionValue::id("small"),
+            ))
+            .block_task(),
+        )
+        .await;
+        assert!(
+            change.is_ok_and(|result| result.is_err()),
+            "setup must refuse a competing change at once"
+        );
+        release.notify_one();
+        let started = setup.await?;
+        assert_eq!(
+            serde_json::to_value(started).unwrap()["configOptions"][0]["currentValue"],
+            "large"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_values_are_refused_before_opening_when_the_capability_is_not_offered() {
+    let (backend, _) = scripted();
+    let opened = backend.given_up.clone();
+    let allocated = backend.allocated.clone();
+    run(backend, async |cx| {
+        let init = cx.send_request(initialize()).block_task().await?;
+        assert!(
+            serde_json::to_value(init).unwrap()["capabilities"]["session"]["options"].is_null()
+        );
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let error = cx.send_request(request).block_task().await.unwrap_err();
+        assert_eq!(i32::from(error.code), -32602);
+        Ok(())
+    })
+    .await;
+    assert!(opened.lock().unwrap().is_none());
+    assert_eq!(allocated.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_values_can_change_an_already_open_conversation_on_resume() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let request = v2::ResumeSessionRequest::new(id, "/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let resumed = cx.send_request(request).block_task().await?;
+        assert_eq!(
+            serde_json::to_value(resumed).unwrap()["configOptions"][0]["currentValue"],
+            "large"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_setup_waits_for_the_native_configuration_snapshot() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *backend.configuration.lock().unwrap() = Some((entered.clone(), release.clone()));
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let mut setup = Box::pin(cx.send_request(request).block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut setup => panic!("setup answered before native options: {result:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut setup)
+                .await
+                .is_err()
+        );
+        release.notify_one();
+        let started = setup.await?;
+        assert_eq!(
+            serde_json::to_value(started).unwrap()["configOptions"][0]["currentValue"],
+            "large"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_setup_can_be_closed_while_a_native_change_is_pending() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    backend.names = Some("initializing");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *backend.config_behavior.lock().unwrap() =
+        ConfigBehavior::Wait(entered.clone(), release.clone());
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let mut setup = Box::pin(cx.send_request(request).block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut setup => panic!("setup answered before native choice: {result:?}"),
+        }
+        cx.send_request(v2::CloseSessionRequest::new("initializing"))
+            .block_task()
+            .await?;
+        let error = setup.await.unwrap_err();
+        assert_eq!(i32::from(error.code), -32800);
+        release.notify_one();
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_setup_ignores_a_stale_value_and_keeps_the_actual_configuration() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new(
+                "model",
+                v2::SessionConfigOptionValue::id("unoffered"),
+            ),
+            v2::InitialSessionConfigOption::new(
+                "no-longer-offered",
+                v2::SessionConfigOptionValue::id("old"),
+            ),
+        ]);
+        let started = cx.send_request(request).block_task().await?;
+        assert_eq!(
+            serde_json::to_value(started).unwrap()["configOptions"][0]["currentValue"],
+            "small"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn duplicate_initial_options_are_refused_before_allocating_a_session() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let allocated = backend.allocated.clone();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("small")),
+        ]);
+        let error = cx.send_request(request).block_task().await.unwrap_err();
+        assert_eq!(i32::from(error.code), -32602);
+        Ok(())
+    })
+    .await;
+    assert_eq!(allocated.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_choice_is_reported_when_the_open_conversation_options_are_read() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let queries = backend.option_queries.clone();
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let id = cx.send_request(request).block_task().await?.session_id;
+        let request: v2::SessionOptionsRequest =
+            serde_json::from_value(serde_json::json!({"cwd":"/work", "sessionId":id})).unwrap();
+        let options = cx.send_request(request).block_task().await?;
+        assert_eq!(
+            serde_json::to_value(options).unwrap()["configOptions"][0]["currentValue"],
+            "large"
+        );
+        Ok(())
+    })
+    .await;
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "an open conversation is already authoritative"
+    );
 }
 
 #[tokio::test]
@@ -1945,6 +2316,131 @@ async fn restoration_waits_for_initial_configuration_before_deciding_a_saved_cho
         );
         proceed.notify_one();
         restoring.await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn initial_setup_fails_promptly_if_the_agent_exits_before_reporting_its_options() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *backend.configuration.lock().unwrap() = Some((entered.clone(), release.clone()));
+    *backend.config_behavior.lock().unwrap() = ConfigBehavior::Exit;
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let request = v2::NewSessionRequest::new("/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let mut setup = Box::pin(cx.send_request(request).block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut setup => panic!("setup answered before native options: {result:?}"),
+        }
+        release.notify_one();
+        let error = tokio::time::timeout(Duration::from_secs(1), setup)
+            .await
+            .expect("native exit fails setup promptly")
+            .unwrap_err();
+        assert!(serde_json::to_string(&error).unwrap().contains("exited"));
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn cancelling_an_options_query_drops_its_work_before_the_deadline() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    backend.option_wait = Some(entered.clone());
+    let count = backend.stalled.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let query = cx.send_request(v2::SessionOptionsRequest::new("/work"));
+        let cancellation = query.cancellation_handle();
+        let mut query = Box::pin(query.block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut query => panic!("query answered early: {result:?}"),
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        cancellation.cancel()?;
+        let error = tokio::time::timeout(Duration::from_secs(1), query)
+            .await
+            .expect("query cancellation releases work")
+            .unwrap_err();
+        assert_eq!(i32::from(error.code), -32800);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn cancelling_an_active_turn_still_works_during_resume_initial_configuration() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    let interrupted = backend.interrupted.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *backend.config_behavior.lock().unwrap() =
+        ConfigBehavior::Wait(entered.clone(), release.clone());
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        cx.send_request(prompt(&id, "hold")).block_task().await?;
+        let request = v2::ResumeSessionRequest::new(id.clone(), "/work").config_options(vec![
+            v2::InitialSessionConfigOption::new("model", v2::SessionConfigOptionValue::id("large")),
+        ]);
+        let mut setup = Box::pin(cx.send_request(request).block_task());
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut setup => panic!("setup answered early: {result:?}"),
+        }
+        cx.send_notification(v2::CancelSessionNotification::new(id))?;
+        release.notify_one();
+        setup.await?;
+        tokio::time::timeout(Duration::from_secs(1), interrupted.notified())
+            .await
+            .expect("cancel reaches existing turn");
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-options")]
+#[tokio::test]
+async fn many_stale_initial_values_do_not_recurse_on_the_actors_stack() {
+    let (mut backend, _) = scripted();
+    backend.offers_options = true;
+    run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let values = (0..10_000)
+            .map(|index| {
+                v2::InitialSessionConfigOption::new(
+                    format!("retired-{index}"),
+                    v2::SessionConfigOptionValue::id("old"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let started = cx
+            .send_request(v2::NewSessionRequest::new("/work").config_options(values))
+            .block_task()
+            .await?;
+        assert_eq!(
+            serde_json::to_value(started).unwrap()["configOptions"][0]["currentValue"],
+            "small"
+        );
         Ok(())
     })
     .await;

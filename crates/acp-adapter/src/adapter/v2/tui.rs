@@ -17,7 +17,11 @@ fn invalid(message: impl Into<String>) -> crate::acp::Error {
 }
 
 fn ready(live: &Live) -> crate::acp::Result<Checkpoint> {
-    if !live.configuration_ready || live.restoring.is_some() || live.retitling != 0 || live.ended {
+    if !live.configuration_ready
+        || (live.restoring.is_some() || live.applying_initial())
+        || live.retitling != 0
+        || live.ended
+    {
         return Err(invalid("the session is not ready for its native interface"));
     }
     live.session.checkpoint().map_err(invalid)
