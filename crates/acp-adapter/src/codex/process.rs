@@ -49,18 +49,26 @@ pub struct Server {
 impl Server {
     /// Starts `codex app-server` as `launch` says.
     pub fn start(launch: &Launch) -> std::io::Result<Self> {
+        Self::start_with_stderr(launch, Stdio::piped())
+    }
+
+    fn start_with_stderr(launch: &Launch, stderr: Stdio) -> std::io::Result<Self> {
         let mut command = Command::new(&launch.program);
         crate::command::set(&mut command, &launch.env);
         command.args(arguments(launch)).current_dir(&launch.cwd);
-        Self::spawn(command)
+        Self::spawn_with_stderr(command, stderr)
     }
 
     /// Starts the app server `command` runs.
-    fn spawn(mut command: Command) -> std::io::Result<Self> {
+    fn spawn(command: Command) -> std::io::Result<Self> {
+        Self::spawn_with_stderr(command, Stdio::piped())
+    }
+
+    fn spawn_with_stderr(mut command: Command, stderr: Stdio) -> std::io::Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()?;
         if let Some(stderr) = child.stderr.take() {
@@ -228,7 +236,30 @@ pub async fn call(
     method: &str,
     params: Value,
 ) -> Result<Value, crate::acp::Error> {
-    let mut server = Server::start(launch).map_err(|error| {
+    call_with_stderr(launch, method, params, Stdio::piped()).await
+}
+
+pub(super) async fn read_auth_status(launch: &Launch) -> crate::auth::SignIn {
+    match call_with_stderr(
+        launch,
+        "account/read",
+        serde_json::json!({"refreshToken":false}),
+        Stdio::null(),
+    )
+    .await
+    {
+        Ok(account) => crate::codex::auth::sign_in(&account),
+        Err(_) => crate::auth::SignIn::Unknown,
+    }
+}
+
+async fn call_with_stderr(
+    launch: &Launch,
+    method: &str,
+    params: Value,
+    stderr: Stdio,
+) -> Result<Value, crate::acp::Error> {
+    let mut server = Server::start_with_stderr(launch, stderr).map_err(|error| {
         crate::acp::Error::internal_error().data(format!(
             "could not start {}: {error}",
             launch.program.display()

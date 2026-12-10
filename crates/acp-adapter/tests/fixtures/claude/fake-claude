@@ -38,9 +38,10 @@ if (my $record = $ENV{FAKE_ENV_LOG}) {
 }
 my $json = JSON::PP->new->canonical;
 # `claude auth …`: signed in; logout and login succeed.
-if (@ARGV && $ARGV[0] eq 'auth') {
-    if ($ARGV[1] eq 'status') { print qq({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n); exit 0 }
-    print "auth $ARGV[1]: @ARGV[2..$#ARGV]\n";
+my ($auth) = grep { $ARGV[$_] eq 'auth' && defined $ARGV[$_+1] && $ARGV[$_+1] =~ /^(status|login|logout)$/ } 0..$#ARGV;
+if (defined $auth) {
+    if ($ARGV[$auth+1] eq 'status') { print qq({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n); exit 0 }
+    print "auth $ARGV[$auth+1]: @ARGV[$auth+2..$#ARGV]\n";
     exit 0;
 }
 my ($log, $exit_after_turn, $record, $session_id, $resumed, $usage);

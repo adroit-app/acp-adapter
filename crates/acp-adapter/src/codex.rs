@@ -76,6 +76,16 @@ impl Default for CodexConfig {
 }
 
 impl CodexConfig {
+    /// Whether the configured native account has credentials, without a thread.
+    pub async fn auth_status(&self) -> crate::auth::SignIn {
+        let launch = process::Launch {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            cwd: std::env::temp_dir(),
+            env: self.process_env(),
+        };
+        process::read_auth_status(&launch).await
+    }
     /// Runs `codex` from `PATH`.
     pub fn new() -> Self {
         Self {

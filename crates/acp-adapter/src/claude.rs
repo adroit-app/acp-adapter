@@ -77,6 +77,10 @@ pub struct ClaudeConfig {
 }
 
 impl ClaudeConfig {
+    /// Whether the configured native account has credentials, without a conversation.
+    pub async fn auth_status(&self) -> crate::auth::SignIn {
+        process::sign_in_with_args(&self.program, &self.args, &self.process_env()).await
+    }
     /// Runs `claude` from `PATH`, with the permission prompt tool served by
     /// `helper` (a program and the arguments that make it call
     /// [`permission::serve`]).
@@ -219,7 +223,8 @@ impl Backend for ClaudeBackend {
             };
             let env = config.process_env();
             if config.check_sign_in
-                && process::sign_in(&config.program, &env).await == auth::SignIn::SignedOut
+                && process::sign_in_with_args(&config.program, &config.args, &env).await
+                    == auth::SignIn::SignedOut
             {
                 return Err(crate::acp::Error::auth_required().data("Claude Code is not signed in"));
             }
@@ -449,7 +454,8 @@ impl Backend for ClaudeBackend {
                 forks.insert(open.session_id.0.to_string(), original.clone());
             }
             if config.check_sign_in
-                && process::sign_in(&config.program, &env).await == auth::SignIn::SignedOut
+                && process::sign_in_with_args(&config.program, &config.args, &env).await
+                    == auth::SignIn::SignedOut
             {
                 return Err(crate::acp::Error::auth_required()
                     .data("Claude Code is not signed in".to_string()));
