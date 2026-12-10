@@ -46,6 +46,16 @@ fn selected(option: &SessionConfigOption) -> Result<SessionConfigOptionValue, St
 }
 
 impl Session {
+    /// Whether no prompt, question or configuration change is in flight.
+    /// This does not read native history or encode private checkpoint state.
+    pub fn is_idle(&self) -> bool {
+        self.checkpoint_idle().is_ok()
+            && self
+                .keys
+                .values()
+                .all(|value| matches!(value, Key::Done(_)))
+    }
+
     fn checkpoint_idle(&self) -> Result<(), String> {
         #[cfg(feature = "v2")]
         if self.background().is_some_and(|work| !work.is_empty()) {

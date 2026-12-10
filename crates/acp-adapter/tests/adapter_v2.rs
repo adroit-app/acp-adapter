@@ -2077,6 +2077,59 @@ async fn a_runtime_checkpoint_requires_native_history_and_checks_current_work_af
 }
 
 #[tokio::test]
+async fn idle_queries_need_no_native_history_and_observe_accepted_work() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, IdleRequest};
+    for scope in [None, Some("test".to_string())] {
+        let (backend, finish) = scripted();
+        *backend.checkpoint_scope.lock().unwrap() = scope;
+        *backend.checkpoint_behavior.lock().unwrap() = CheckpointBehavior::Refuse;
+        run(backend, async move |cx| {
+            let initialized = cx.send_request(initialize()).block_task().await?;
+            let id = cx
+                .send_request(v2::NewSessionRequest::new("/work"))
+                .block_task()
+                .await?
+                .session_id;
+            let native = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+            assert!(
+                cx.send_request(CheckpointRequest {
+                    session_id: native.clone()
+                })
+                .block_task()
+                .await
+                .is_err()
+            );
+            let query = IdleRequest { session_id: native };
+            let first = cx.send_request(query.clone()).block_task().await?;
+            assert_eq!(
+                serde_json::to_value(first).unwrap(),
+                serde_json::json!({"idle":true})
+            );
+            assert_eq!(initialized.meta.unwrap()["acpAdapter"]["idle"], 1);
+            cx.send_request(prompt(&id, "wait")).block_task().await?;
+            assert!(!cx.send_request(query.clone()).block_task().await?.idle);
+            finish.lock().unwrap().as_ref().unwrap().send(()).unwrap();
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    if cx.send_request(query.clone()).block_task().await?.idle {
+                        return Ok::<(), acp_adapter::acp::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()?;
+            cx.send_request(v2::CloseSessionRequest::new(id))
+                .block_task()
+                .await?;
+            assert!(cx.send_request(query).block_task().await.is_err());
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn native_tui_commands_are_private_optional_and_require_retained_idle_sessions() {
     use acp_adapter::adapter::ext::TuiRequest;
     let (backend, _) = scripted();

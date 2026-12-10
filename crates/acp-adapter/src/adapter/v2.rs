@@ -27,9 +27,10 @@ use crate::acp::v1::schema as v1;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 use crate::adapter::convert;
 use crate::adapter::ext::{
-    CheckpointRequest, CheckpointResponse, HeldPrompt, PromptMeta, QueueChangedNotification,
-    QueueListRequest, QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest,
-    RestoreResponse, TuiRequest, TuiResponse, UsageLimitsChangedNotification,
+    CheckpointRequest, CheckpointResponse, HeldPrompt, IdleRequest, IdleResponse, PromptMeta,
+    QueueChangedNotification, QueueListRequest, QueueListResponse, QueueRemoveRequest,
+    QueueRemoveResponse, RestoreRequest, RestoreResponse, TuiRequest, TuiResponse,
+    UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
@@ -85,6 +86,7 @@ enum Inbox {
         Responder<v2::SetSessionConfigOptionResponse>,
     ),
     Cancel(v2::CancelSessionNotification),
+    Idle(IdleRequest, Responder<IdleResponse>),
     Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
     Tui(TuiRequest, Responder<TuiResponse>),
     TuiChecked(Box<tui::Checked>),
@@ -230,6 +232,10 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 forward!(v2::SetSessionConfigOptionRequest, |request, responder| {
                     Inbox::SetConfig(Box::new(request), responder)
                 }),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(IdleRequest, Inbox::Idle),
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
@@ -553,6 +559,19 @@ impl<B: Backend> State<B> {
                 }
                 Ok(())
             }
+            Inbox::Idle(request, responder) => match self.sessions.get(&request.session_id) {
+                Some(live) => responder.respond(IdleResponse {
+                    idle: live.configuration_ready
+                        && live.restoring.is_none()
+                        && !live.applying_initial()
+                        && live.checking.is_none()
+                        && live.retitling == 0
+                        && !live.ended
+                        && live.asks.is_empty()
+                        && live.session.is_idle(),
+                }),
+                None => responder.respond_with_error(not_found(&request.session_id)),
+            },
             Inbox::Checkpoint(request, responder) => self.begin_checkpoint(request, responder),
             Inbox::Tui(request, responder) => self.begin_tui(request, responder),
             Inbox::TuiChecked(checked) => self.tui_checked(*checked),
@@ -782,6 +801,10 @@ impl<B: Backend> State<B> {
             })
             .collect();
         let mut meta = revision_meta();
+        meta["acpAdapter"]
+            .as_object_mut()
+            .expect("revision metadata")
+            .insert("idle".into(), json!(1));
         if self.backend.supports_tui() && self.backend.checkpoint_scope().is_some() {
             meta["acpAdapter"]
                 .as_object_mut()

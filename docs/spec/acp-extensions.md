@@ -14,6 +14,7 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
+| `_acp-adapter/session/idle` | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
 
@@ -29,6 +30,31 @@ turn's stop reason; a prompt dropped before it ran is answered with
 `stopReason: "cancelled"`.
 
 `session/cancel` stops the turn in flight and drops every held prompt.
+
+## `_acp-adapter/session/idle`
+
+The ACP v2 front advertises `_meta.acpAdapter.idle: 1` in `initialize`.
+A client can query whether the adapter has no work in flight for a session:
+
+```json
+{ "method": "_acp-adapter/session/idle", "params": { "sessionId": "…" } }
+```
+
+```json
+{ "idle": true }
+```
+
+An accepted prompt waiting to run, an open question, cancellation,
+configuration or setup makes the answer false, as does reported background
+work. A closed or unknown session is an error. The query reads adapter-owned
+state without consulting the native backend or its history, including for a
+fresh session with no conversation file and a backend without checkpoints.
+It returns no permission grant or checkpoint token.
+
+The answer is a snapshot, not a reservation or permission. A client that
+uses it to serialize prompts must invalidate it across newer input. A false
+answer need not be followed by a foreground state update: clients can query
+again when their work is still waiting.
 
 ## `_meta` on `session/prompt`
 

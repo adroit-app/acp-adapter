@@ -1302,6 +1302,46 @@ fn checkpoint_restoration_keeps_v2_accepted_message_ids() {
 }
 
 #[test]
+fn an_idle_query_covers_unrun_and_accepted_prompts_without_requiring_history() {
+    let mut live = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            protocol: Protocol::V2,
+            ..ClientView::default()
+        },
+    );
+    assert!(live.is_idle(), "a fresh session has no transcript yet");
+    let first = sent(&live.prompt(RequestId(1), keyed("first", "one")))[0]
+        .0
+        .clone();
+    assert!(!live.is_idle());
+    live.agent(AgentEvent::Taken { id: first.clone() });
+    assert!(!live.is_idle(), "insertion is not completion");
+    live.prompt(RequestId(2), keyed("second", "two"));
+    assert!(!live.is_idle(), "an accepted prompt can still be held");
+    let second = sent(&live.agent(ended()))[0].0.clone();
+    assert!(!live.is_idle(), "the next turn is already waiting");
+    live.agent(AgentEvent::Taken { id: second });
+    live.agent(ended());
+    assert!(live.is_idle());
+    let retry = live.prompt(RequestId(3), keyed("first", "one"));
+    assert_eq!(responses(&retry), [(3, Outcome::Inserted(first))]);
+    assert!(live.is_idle(), "an idempotent retry starts no turn");
+    live.agent(AgentEvent::Asked {
+        ask: AskId("later".into()),
+        question: permission(None),
+    });
+    assert!(!live.is_idle(), "a question can outlive the turn");
+    live.answered(
+        AskId("later".into()),
+        Answer::Selected {
+            option: "once".into(),
+        },
+    );
+    assert!(live.is_idle());
+}
+
+#[test]
 fn unsupported_checkpoints_and_open_questions_leave_existing_state_unchanged() {
     let mut restored = session();
     let before = restored.checkpoint().unwrap();

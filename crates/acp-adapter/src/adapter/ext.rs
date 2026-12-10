@@ -142,6 +142,20 @@ impl std::fmt::Debug for TuiResponse {
     }
 }
 
+/// Reports adapter-owned idleness without consulting native history (ACP v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/idle", response = IdleResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleRequest {
+    pub session_id: SessionId,
+}
+
+/// A snapshot of the prompt boundary, never permission to perform an action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+pub struct IdleResponse {
+    pub idle: bool,
+}
+
 /// Captures the adapter-owned state of an idle session (ACP v2 only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_acp-adapter/session/checkpoint", response = CheckpointResponse)]
