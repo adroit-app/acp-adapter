@@ -179,7 +179,7 @@ async fn claude_read_only_permissions_are_applied_before_setup_and_reported() {
         settings["sandbox"]["filesystem"]["denyWrite"]
             .as_array()
             .unwrap()
-            .contains(&json!(dir.path()))
+            .contains(&json!(dir.path().canonicalize().unwrap()))
     );
     for tool in ["Edit", "Write", "NotebookEdit"] {
         assert!(
