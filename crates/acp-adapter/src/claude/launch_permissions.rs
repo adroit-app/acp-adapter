@@ -192,7 +192,9 @@ fn bounded(path: &Path) -> Result<String, crate::acp::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    #[cfg(unix)]
+    use serde_json::Value;
+    use serde_json::json;
 
     #[cfg(unix)]
     #[test]
