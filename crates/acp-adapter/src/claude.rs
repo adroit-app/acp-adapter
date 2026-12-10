@@ -77,6 +77,13 @@ pub struct ClaudeConfig {
 }
 
 impl ClaudeConfig {
+    /// The login command with this configuration's global arguments retained.
+    pub fn configured_login_command(
+        &self,
+        console: bool,
+    ) -> Result<LoginCommand, crate::acp::Error> {
+        crate::command::configured_login(self.login_command(console), &self.args)
+    }
     /// Whether the configured native account has credentials, without a conversation.
     pub async fn auth_status(&self) -> crate::auth::SignIn {
         process::sign_in_with_args(&self.program, &self.args, &self.process_env()).await

@@ -30,6 +30,13 @@ acp-adapter sets it on every process it starts for that configuration:
 Where acp-adapter reads an agent's files itself — Claude Code's transcripts,
 Pi's sessions — it looks where that environment says the agent keeps them.
 
+Claude Code and Codex also offer `configured_login_command`, which preserves
+their configuration's global arguments before the native login command.
+Use it when those arguments select settings, an authentication helper or a
+credential store. It returns an error if the arguments cannot be represented
+by `LoginCommand`, rather than losing them or changing their text. The basic
+`login_command` retains its existing behavior without these extra arguments.
+
 ## Which value wins
 
 A setting the configuration has a field of its own for wins over the same

@@ -76,6 +76,13 @@ impl Default for CodexConfig {
 }
 
 impl CodexConfig {
+    /// The login command with this configuration's global arguments retained.
+    pub fn configured_login_command(
+        &self,
+        device: bool,
+    ) -> Result<LoginCommand, crate::acp::Error> {
+        crate::command::configured_login(self.login_command(device), &self.args)
+    }
     /// Whether the configured native account has credentials, without a thread.
     pub async fn auth_status(&self) -> crate::auth::SignIn {
         let launch = process::Launch {

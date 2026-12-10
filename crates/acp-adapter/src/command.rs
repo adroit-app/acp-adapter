@@ -119,6 +119,27 @@ pub struct LoginCommand {
     pub env: Env,
 }
 
+pub(crate) fn configured_login(
+    mut command: LoginCommand,
+    args: &[OsString],
+) -> Result<LoginCommand, crate::acp::Error> {
+    let mut configured = args
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .filter(|arg| !arg.contains('\0'))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    crate::acp::Error::invalid_params()
+                        .data("native login arguments must be UTF-8 without NUL")
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    configured.extend(command.args);
+    command.args = configured;
+    Ok(command)
+}
+
 impl LoginCommand {
     /// The command to run, its environment set.
     pub fn command(&self) -> std::process::Command {
@@ -170,6 +191,62 @@ pub(crate) async fn options_directory(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn configured_login_commands_keep_global_settings_and_the_basic_api_stays_compatible() {
+        use crate::{ClaudeConfig, CodexConfig};
+        let mut claude = ClaudeConfig::new(vec![]);
+        claude.program = "/native/claude".into();
+        claude.args = vec!["--settings".into(), "/accounts/Work/settings.json".into()];
+        for (console, kind) in [(false, "--claudeai"), (true, "--console")] {
+            let configured = claude.configured_login_command(console).unwrap();
+            assert_eq!(configured.program, claude.program);
+            assert_eq!(
+                configured.args,
+                [
+                    "--settings",
+                    "/accounts/Work/settings.json",
+                    "auth",
+                    "login",
+                    kind
+                ]
+            );
+            assert_eq!(claude.login_command(console).args, ["auth", "login", kind]);
+        }
+        let mut codex = CodexConfig::new();
+        codex.program = "/native/codex".into();
+        codex.args = vec!["-c".into(), "cli_auth_credentials_store=\"file\"".into()];
+        assert_eq!(
+            codex.configured_login_command(true).unwrap().args,
+            [
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "login",
+                "--device-auth"
+            ]
+        );
+        assert_eq!(
+            codex.configured_login_command(false).unwrap().args,
+            ["-c", "cli_auth_credentials_store=\"file\"", "login"]
+        );
+        assert_eq!(codex.login_command(false).args, ["login"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_login_commands_refuse_arguments_that_cannot_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        for arg in [
+            OsString::from_vec(vec![0xff]),
+            OsString::from("bad\0argument"),
+        ] {
+            let mut claude = crate::ClaudeConfig::new(vec![]);
+            claude.args = vec![arg.clone()];
+            assert!(claude.configured_login_command(false).is_err());
+            let mut codex = crate::CodexConfig::new();
+            codex.args = vec![arg];
+            assert!(codex.configured_login_command(false).is_err());
+        }
+    }
     use super::*;
     use pretty_assertions::assert_eq;
 
