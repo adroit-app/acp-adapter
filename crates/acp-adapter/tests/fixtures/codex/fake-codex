@@ -71,6 +71,11 @@ sub reply_turn {
 
 while (my $line = <STDIN>) {
     my $message = eval { $json->decode($line) } or next;
+    if (my $record = $ENV{FAKE_REQUEST_LOG}) {
+        open my $out, '>>', $record or die "$record: $!";
+        print {$out} $json->encode($message), "\n";
+        close $out;
+    }
     my $method = $message->{method};
     my $id = $message->{id};
     if (!defined $method) {

@@ -8,7 +8,7 @@ pub(super) struct Checked {
     generation: u64,
     scope: String,
     before: Checkpoint,
-    result: crate::acp::Result<()>,
+    result: crate::acp::Result<v1::CreateTerminalRequest>,
     responder: Responder<TuiResponse>,
 }
 
@@ -60,11 +60,20 @@ impl<B: Backend> State<B> {
             .sessions
             .get_mut(&request.session_id)
             .expect("just found");
+        let options = live.session.config_options();
+        let profile = live.permissions.clone();
         live.checking = Some(checkpoint::Checking(tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                backend.checkpoint_ready(request.session_id.clone(), cwd),
-            )
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                backend
+                    .checkpoint_ready(request.session_id.clone(), cwd.clone())
+                    .await?;
+                let id = request.session_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    backend.tui_command_with_permissions(&id, &cwd, &options, profile.as_ref())
+                })
+                .await
+                .map_err(|_| invalid("the native continuation could not be described"))?
+            })
             .await
             .unwrap_or_else(|_| Err(invalid("native continuation history check timed out")));
             let _ = inbox.send(Inbox::TuiChecked(Box::new(Checked {
@@ -97,7 +106,7 @@ impl<B: Backend> State<B> {
         };
         live.checking.take();
         let command = (|| {
-            result?;
+            let terminal = result?;
             if !self.backend.supports_tui()
                 || self.backend.checkpoint_scope().as_ref() != Some(&scope)
             {
@@ -110,8 +119,7 @@ impl<B: Backend> State<B> {
                     "the session changed during the native history check",
                 ));
             }
-            self.backend
-                .tui_command(&id, &live.cwd, &live.session.config_options())
+            Ok(terminal)
         })();
         match command {
             Ok(terminal) => responder.respond(TuiResponse { terminal }),
