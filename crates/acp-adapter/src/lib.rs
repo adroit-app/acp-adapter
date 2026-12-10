@@ -40,6 +40,7 @@
 
 pub mod adapter;
 pub mod antigravity;
+pub mod auth;
 pub mod claude;
 pub mod codex;
 pub mod command;

@@ -518,9 +518,18 @@ const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// program that cannot be run, or that does not answer in time, leaves it
 /// unknown.
 pub async fn sign_in(program: &Path, env: &[(OsString, OsString)]) -> crate::claude::auth::SignIn {
+    sign_in_with_args(program, &[], env).await
+}
+
+pub(super) async fn sign_in_with_args(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> crate::claude::auth::SignIn {
     let mut command = Command::new(program);
     crate::command::set(&mut command, env);
     let output = command
+        .args(args)
         .args(["auth", "status", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

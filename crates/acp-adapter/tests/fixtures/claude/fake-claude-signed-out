@@ -7,8 +7,9 @@ use strict;
 use warnings;
 
 $| = 1;
-if (@ARGV && $ARGV[0] eq 'auth') {
-    if ($ARGV[1] eq 'status') {
+my ($auth) = grep { $ARGV[$_] eq 'auth' && defined $ARGV[$_+1] && $ARGV[$_+1] =~ /^(status|login|logout)$/ } 0..$#ARGV;
+if (defined $auth) {
+    if ($ARGV[$auth+1] eq 'status') {
         print qq({"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n);
         exit 1;
     }

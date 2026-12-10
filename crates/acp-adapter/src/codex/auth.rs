@@ -9,6 +9,27 @@ use std::path::{Path, PathBuf};
 use crate::acp::v1::schema::AuthMethodTerminal;
 use serde_json::Value;
 
+/// Reads a native account response without treating an unreadable check as signed out.
+pub fn sign_in(result: &Value) -> crate::auth::SignIn {
+    use crate::auth::SignIn;
+    match result.get("account") {
+        Some(Value::Object(account))
+            if account
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| !kind.is_empty()) =>
+        {
+            SignIn::SignedIn
+        }
+        Some(Value::Null) => match result.get("requiresOpenaiAuth").and_then(Value::as_bool) {
+            Some(true) => SignIn::SignedOut,
+            Some(false) => SignIn::SignedIn,
+            None => SignIn::Unknown,
+        },
+        _ => SignIn::Unknown,
+    }
+}
+
 /// Whether an `account/read` result says Codex has no account to work with:
 /// none is signed in and Codex needs one, as it does with OpenAI as its
 /// provider. A provider that needs no OpenAI account counts as signed in.
@@ -60,6 +81,38 @@ pub fn login_command(program: &Path, device: bool) -> (PathBuf, Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_account_status_distinguishes_configured_missing_and_unreadable_accounts() {
+        use crate::auth::SignIn;
+        for account in [
+            json!({"type":"apiKey"}),
+            json!({"type":"chatgpt","email":"private@example.invalid"}),
+        ] {
+            assert_eq!(
+                sign_in(&json!({"account":account,"requiresOpenaiAuth":true})),
+                SignIn::SignedIn
+            );
+        }
+        assert_eq!(
+            sign_in(&json!({"account":null,"requiresOpenaiAuth":true})),
+            SignIn::SignedOut
+        );
+        assert_eq!(
+            sign_in(&json!({"account":null,"requiresOpenaiAuth":false})),
+            SignIn::SignedIn
+        );
+        for result in [
+            json!({}),
+            json!(null),
+            json!({"account":null}),
+            json!({"account":false,"requiresOpenaiAuth":true}),
+            json!({"account":{}}),
+            json!({"account":null,"requiresOpenaiAuth":"false"}),
+        ] {
+            assert_eq!(sign_in(&result), SignIn::Unknown, "{result}");
+        }
+    }
 
     #[test]
     fn no_account_where_codex_needs_one_is_signed_out() {

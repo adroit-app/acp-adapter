@@ -15,18 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::acp::v1::schema::AuthMethodTerminal;
 use serde_json::Value;
 
-/// What `claude auth status --json` says about the sign-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignIn {
-    /// Credentials are configured: a login, an API key, or a cloud provider
-    /// whose credentials live outside Claude Code. Whether they still work
-    /// shows only when a turn runs.
-    SignedIn,
-    /// No credentials: the user has to sign in.
-    SignedOut,
-    /// The status could not be read.
-    Unknown,
-}
+pub use crate::auth::SignIn;
 
 /// Reads `claude auth status --json`'s output. A signed-out Claude Code exits
 /// non-zero and still prints the status, so the exit status is not used.
