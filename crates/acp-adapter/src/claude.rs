@@ -10,6 +10,7 @@ pub mod auth;
 #[cfg(feature = "v2")]
 mod background;
 pub mod commands;
+mod launch_permissions;
 mod options;
 pub mod permission;
 pub mod process;
@@ -162,6 +163,17 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn supports_permissions(&self) -> bool {
+        true
+    }
+
+    fn validate_permissions(
+        &self,
+        profile: &crate::adapter::permissions::Profile,
+        _cwd: &std::path::Path,
+    ) -> Result<(), crate::acp::Error> {
+        launch_permissions::validate(self.config.clone(), profile)
+    }
     #[cfg(feature = "session-options")]
     fn supports_options(&self) -> bool {
         true
@@ -175,8 +187,19 @@ impl Backend for ClaudeBackend {
         'static,
         Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
     > {
+        self.session_options_with_permissions(request, None)
+    }
+
+    #[cfg(feature = "session-options")]
+    fn session_options_with_permissions(
+        &self,
+        request: crate::acp::v1::schema::SessionOptionsRequest,
+        profile: Option<crate::adapter::permissions::Profile>,
+    ) -> BoxFuture<
+        'static,
+        Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
+    > {
         let config = self.config.clone();
-        let env = config.process_env();
         let home = self.config_dir();
         let resume = request.session_id.or_else(|| {
             self.resume
@@ -186,6 +209,15 @@ impl Backend for ClaudeBackend {
                 .map(SessionId::new)
         });
         Box::pin(async move {
+            let config = match profile {
+                Some(profile) => {
+                    let cwd = request.cwd.clone();
+                    off_the_runtime(move || launch_permissions::configure(config, &profile, &cwd))
+                        .await??
+                }
+                None => config,
+            };
+            let env = config.process_env();
             if config.check_sign_in
                 && process::sign_in(&config.program, &env).await == auth::SignIn::SignedOut
             {
@@ -215,10 +247,29 @@ impl Backend for ClaudeBackend {
         cwd: &std::path::Path,
         options: &[crate::acp::v1::schema::SessionConfigOption],
     ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        self.tui_command_with_permissions(session, cwd, options, None)
+    }
+
+    fn tui_command_with_permissions(
+        &self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        options: &[crate::acp::v1::schema::SessionConfigOption],
+        profile: Option<&crate::adapter::permissions::Profile>,
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
         if !self.supports_tui() {
             return Err(crate::acp::Error::method_not_found());
         }
-        let mut args = self.config.args.clone();
+        let config = match profile {
+            Some(profile) => launch_permissions::configure(self.config.clone(), profile, cwd)?,
+            None => self.config.clone(),
+        };
+        let mut args = config.args.clone();
+        if profile.is_some()
+            && let Some(mode) = &config.permission_mode
+        {
+            args.extend(["--permission-mode".into(), mode.into()]);
+        }
         args.extend(["--resume".into(), session.0.as_ref().into()]);
         for (id, flag) in [
             (options::MODEL, "--model"),
@@ -351,7 +402,23 @@ impl Backend for ClaudeBackend {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
-        let config = self.config.clone();
+        self.open_with_permissions(open, None)
+    }
+
+    fn open_with_permissions(
+        &self,
+        open: Open,
+        profile: Option<crate::adapter::permissions::Profile>,
+    ) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
+        let config = match profile {
+            Some(profile) => {
+                match launch_permissions::configure(self.config.clone(), &profile, &open.cwd) {
+                    Ok(config) => config,
+                    Err(error) => return Box::pin(async move { Err(error) }),
+                }
+            }
+            None => self.config.clone(),
+        };
         let config_dir = self.config_dir();
         let env = self.config.process_env();
         let pending_titles = self.pending_titles.clone();

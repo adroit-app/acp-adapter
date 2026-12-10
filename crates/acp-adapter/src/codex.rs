@@ -9,6 +9,7 @@ pub mod asks;
 pub mod auth;
 pub mod commands;
 pub mod items;
+mod launch_permissions;
 pub mod list;
 mod options;
 pub mod process;
@@ -206,6 +207,17 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    fn supports_permissions(&self) -> bool {
+        true
+    }
+
+    fn validate_permissions(
+        &self,
+        profile: &crate::adapter::permissions::Profile,
+        _cwd: &std::path::Path,
+    ) -> Result<(), crate::acp::Error> {
+        launch_permissions::configure(self.config.clone(), profile).map(|_| ())
+    }
     #[cfg(feature = "session-options")]
     fn supports_options(&self) -> bool {
         true
@@ -219,7 +231,25 @@ impl Backend for CodexBackend {
         'static,
         Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
     > {
-        let config = self.config.clone();
+        self.session_options_with_permissions(request, None)
+    }
+
+    #[cfg(feature = "session-options")]
+    fn session_options_with_permissions(
+        &self,
+        request: crate::acp::v1::schema::SessionOptionsRequest,
+        profile: Option<crate::adapter::permissions::Profile>,
+    ) -> BoxFuture<
+        'static,
+        Result<Vec<crate::acp::v1::schema::SessionConfigOption>, crate::acp::Error>,
+    > {
+        let config = match profile {
+            Some(profile) => match launch_permissions::configure(self.config.clone(), &profile) {
+                Ok((config, _)) => config,
+                Err(error) => return Box::pin(async move { Err(error) }),
+            },
+            None => self.config.clone(),
+        };
         let checked = self.checked.clone();
         let resume = request
             .session_id
@@ -252,10 +282,29 @@ impl Backend for CodexBackend {
         cwd: &std::path::Path,
         options: &[crate::acp::v1::schema::SessionConfigOption],
     ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        self.tui_command_with_permissions(session, cwd, options, None)
+    }
+
+    fn tui_command_with_permissions(
+        &self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        options: &[crate::acp::v1::schema::SessionConfigOption],
+        profile: Option<&crate::adapter::permissions::Profile>,
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
         if !self.supports_tui() {
             return Err(crate::acp::Error::method_not_found());
         }
-        let mut args = self.config.args.clone();
+        let config = match profile {
+            Some(profile) => launch_permissions::configure(self.config.clone(), profile)?.0,
+            None => self.config.clone(),
+        };
+        let mut args = config.args.clone();
+        if profile.is_some_and(|profile| {
+            !matches!(profile, crate::adapter::permissions::Profile::Default)
+        }) {
+            args.push("--no-daemon".into());
+        }
         args.push("resume".into());
         if let Some(model) = crate::command::selected(options, options::MODEL) {
             args.extend(["--model".into(), model.into()]);
@@ -384,9 +433,23 @@ impl Backend for CodexBackend {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
-        let config = self.config.clone();
-        let launch = self.config.launch(open.cwd.clone());
-        let home = self.config.home_dir();
+        self.open_with_permissions(open, None)
+    }
+
+    fn open_with_permissions(
+        &self,
+        open: Open,
+        profile: Option<crate::adapter::permissions::Profile>,
+    ) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
+        let (config, policy) = match profile {
+            Some(profile) => match launch_permissions::configure(self.config.clone(), &profile) {
+                Ok(config) => config,
+                Err(error) => return Box::pin(async move { Err(error) }),
+            },
+            None => (self.config.clone(), launch_permissions::Policy::default()),
+        };
+        let launch = config.launch(open.cwd.clone());
+        let home = config.home_dir();
         let checked = self.checked.clone();
         let thread = self.thread(&open);
         Box::pin(async move {
@@ -403,6 +466,7 @@ impl Backend for CodexBackend {
                 check_sign_in: config.check_sign_in,
             };
             let mut codex = translate::Codex::new(start);
+            codex.set_launch_policy(policy);
             codex.set_account(usage::account(home.as_deref()));
             let opened = process::open(&launch, codex).await?;
             let (commands, commanded) = mpsc::unbounded_channel();

@@ -22,11 +22,24 @@ impl<B: Backend> State<B> {
         if !self.backend.supports_options() {
             return responder.respond_with_error(crate::acp::Error::method_not_found());
         }
+        let permissions = match self.launch_permissions(request.meta.as_ref(), &request.cwd.0) {
+            Ok(permissions) => permissions,
+            Err(error) => return responder.respond_with_error(error),
+        };
         if let Some(id) = &request.session_id
             && let Some(live) = self.sessions.get(&session_id(id))
             && live.cwd == request.cwd.0
             && request.additional_directories.is_empty()
         {
+            if permissions
+                .as_ref()
+                .is_some_and(|profile| live.permissions.as_ref() != Some(profile))
+            {
+                return responder.respond_with_error(
+                    crate::acp::Error::invalid_params()
+                        .data("the live session has a different launch permission profile"),
+                );
+            }
             if live.applying_initial() || live.restoring.is_some() {
                 return responder.respond_with_error(
                     crate::acp::Error::invalid_params()
@@ -57,12 +70,15 @@ impl<B: Backend> State<B> {
         let task = tokio::spawn(async move {
             let result = cancellation
                 .run_until_cancelled(async {
-                    tokio::time::timeout(QUERY_TIMEOUT, backend.session_options(request))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(crate::acp::Error::internal_error()
-                                .data("the agent did not report its options in time"))
-                        })
+                    tokio::time::timeout(
+                        QUERY_TIMEOUT,
+                        backend.session_options_with_permissions(request, permissions),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::acp::Error::internal_error()
+                            .data("the agent did not report its options in time"))
+                    })
                 })
                 .await;
             let _ = inbox.send(Inbox::OptionsRead(key, result, responder));

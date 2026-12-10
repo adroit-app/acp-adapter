@@ -131,6 +131,7 @@ enum Phase {
 /// One session's translation.
 #[derive(Debug)]
 pub struct Codex {
+    launch_policy: super::launch_permissions::Policy,
     start: Start,
     phase: Phase,
     /// The session, named after its thread once the thread is open.
@@ -234,6 +235,9 @@ fn error_text(error: &Value) -> String {
 }
 
 impl Codex {
+    pub(super) fn set_launch_policy(&mut self, policy: super::launch_permissions::Policy) {
+        self.launch_policy = policy;
+    }
     pub fn new(start: Start) -> Self {
         Self::with_clock(start, now)
     }
@@ -242,6 +246,7 @@ impl Codex {
     /// time of its own.
     pub fn with_clock(start: Start, clock: fn() -> u64) -> Self {
         Self {
+            launch_policy: super::launch_permissions::Policy::default(),
             session: SessionId::new(start.thread.clone().unwrap_or_default()),
             start,
             phase: Phase::Opening,
@@ -610,6 +615,7 @@ impl Codex {
 
     fn thread_request(&mut self) -> Value {
         let mut params = json!({ "cwd": self.start.cwd });
+        self.launch_policy.apply(&mut params);
         if let Some(model) = &self.start.model {
             params["model"] = json!(model);
         }

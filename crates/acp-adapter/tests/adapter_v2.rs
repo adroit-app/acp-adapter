@@ -21,6 +21,39 @@ use tokio::sync::mpsc;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn unsupported_or_malformed_launch_permissions_never_allocate_or_open_a_session() {
+    let (backend, _) = scripted();
+    let allocated = backend.allocated.clone();
+    let opened = backend.given_up.clone();
+    run(backend, async |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert!(
+            serde_json::to_value(initialized).unwrap()["_meta"]["acpAdapter"]["permissions"]
+                .is_null()
+        );
+        for profile in [
+            serde_json::json!("read_only"),
+            serde_json::json!("default"),
+            serde_json::json!(true),
+        ] {
+            let meta: v2::Meta =
+                serde_json::from_value(serde_json::json!({"acpAdapter":{"permissions":profile}}))
+                    .unwrap();
+            let error = cx
+                .send_request(v2::NewSessionRequest::new("/work").meta(meta))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(i32::from(error.code), -32602);
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(allocated.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(opened.lock().unwrap().is_none());
+}
+
 /// An agent that takes each prompt at once and answers with its text. A
 /// prompt saying "wait" ends its turn only when `finish` is told; one saying
 /// "ask" asks permission and ends its turn when answered.

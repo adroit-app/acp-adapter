@@ -17,9 +17,70 @@ use.
 | `_acp-adapter/session/idle` | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
+| `_meta.acpAdapter.permissions` on setup | not served | optional |
 
 These are a format acp-adapter defines for others, so they are described in
 full.
+
+## Native launch permissions
+
+An agent that accepts native launch profiles advertises
+`_meta.acpAdapter.permissions: 1` in `initialize`. The client must check this
+capability before relying on a requested profile. Currently Claude Code and
+Codex support it.
+
+`session/new`, `session/resume` and `session/options` accept the profile in
+`_meta.acpAdapter.permissions`:
+
+```json
+{ "_meta": { "acpAdapter": { "permissions": "read_only" } } }
+```
+
+The value is `"default"`, `"read_only"` or an object with one `custom` member.
+An absent or null value preserves the backend's configured defaults.
+`"default"` explicitly requests those same defaults. Unsupported or malformed
+profiles are errors, not a fallback to defaults. Profile validation happens
+before a new session identity or native conversation is allocated.
+
+The custom value belongs to the native provider:
+
+```json
+{ "custom": { "agent": "claude", "permission_mode": "plan", "disallowed_tools": ["Write"] } }
+```
+
+```json
+{ "custom": { "agent": "codex", "approval_policy": "on-request", "sandbox_mode": "read-only" } }
+```
+
+All shown custom members are required and extra members are rejected.
+Claude permission modes are `default`, `acceptEdits`, `plan`, `dontAsk`,
+`auto` and `bypassPermissions`; its denied tools use native permission-rule
+syntax. Codex approval policies are `untrusted`, `on-failure`, `on-request`
+and `never`; its sandbox modes are `read-only`, `workspace-write` and
+`danger-full-access`. An empty string leaves that native choice unchanged.
+Custom values for another provider are rejected.
+
+Read-only uses each provider's native protections. Claude denies its editing
+tools and shell writes in the working directory and any external shared git
+directory, requires the native sandbox and disables its unsandboxed retry.
+It requires a platform where the native sandbox is available. Codex requests
+the native read-only sandbox, including when resuming an existing thread.
+These are native launch policies: they do not isolate MCP servers, hooks,
+plugins or the entire adapter process, and do not grant pending approvals.
+Native policy, account and platform restrictions still apply. Conflicting
+opaque permission arguments are rejected when a non-default profile is used.
+
+New and resumed setup responses echo the accepted profile under the same
+metadata key. An omitted profile on a live resume retains the live profile;
+an explicit different profile is rejected. Across connections, clients retain
+and resend the profile with the native session identity. The adapter does not
+rewrite the native session's saved policy or account. Native terminal
+continuations carry the same launch restrictions; non-default Codex profiles
+use a standalone native UI rather than attaching to a shared daemon. Forking with a profile, or
+forking a live session that has one, is refused.
+
+An options query uses the requested launch context without creating a
+conversation, adding history, connecting MCP servers or changing defaults.
 
 ## Prompts during a turn
 

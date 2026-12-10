@@ -10,6 +10,7 @@
 mod checkpoint;
 #[cfg(feature = "session-options")]
 mod options;
+mod permissions;
 mod tui;
 
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ use crate::adapter::ext::{
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
-    revision_meta, sign_in, spawn_open,
+    revision_meta, sign_in, spawn_open_with_permissions,
 };
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
@@ -129,6 +130,7 @@ struct Opening {
     then: Then,
     /// The task opening it, which ends with the connection or a close.
     task: Aborting,
+    permissions: Option<super::permissions::Profile>,
 }
 
 /// The request an opening session answers once open.
@@ -363,6 +365,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
 }
 
 struct Live {
+    permissions: Option<super::permissions::Profile>,
     generation: u64,
     restoring: Option<checkpoint::Restoring>,
     configuration_ready: bool,
@@ -801,6 +804,12 @@ impl<B: Backend> State<B> {
             })
             .collect();
         let mut meta = revision_meta();
+        if self.backend.supports_permissions() {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert(super::permissions::KEY.into(), json!(1));
+        }
         meta["acpAdapter"]
             .as_object_mut()
             .expect("revision metadata")
@@ -837,6 +846,10 @@ impl<B: Backend> State<B> {
         request: v2::NewSessionRequest,
         responder: Responder<v2::NewSessionResponse>,
     ) -> crate::acp::Result<()> {
+        let permissions = match self.launch_permissions(request.meta.as_ref(), &request.cwd.0) {
+            Ok(profile) => profile,
+            Err(error) => return responder.respond_with_error(error),
+        };
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -855,7 +868,7 @@ impl<B: Backend> State<B> {
         let then = Then::New(responder);
         #[cfg(feature = "session-options")]
         let then = then.with_initial(request.config_options);
-        self.open(open, then)
+        self.open(open, then, permissions)
     }
 
     fn resume(
@@ -863,6 +876,10 @@ impl<B: Backend> State<B> {
         request: v2::ResumeSessionRequest,
         responder: Responder<v2::ResumeSessionResponse>,
     ) -> crate::acp::Result<()> {
+        let permissions = match self.launch_permissions(request.meta.as_ref(), &request.cwd.0) {
+            Ok(profile) => profile,
+            Err(error) => return responder.respond_with_error(error),
+        };
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -882,6 +899,15 @@ impl<B: Backend> State<B> {
         #[cfg(feature = "session-options")]
         let then = then.with_initial(request.config_options);
         if let Some(live) = self.sessions.get(&id) {
+            if permissions
+                .as_ref()
+                .is_some_and(|profile| live.permissions.as_ref() != Some(profile))
+            {
+                return then.fail(
+                    crate::acp::Error::invalid_params()
+                        .data("an open session's launch permission profile cannot be replaced"),
+                );
+            }
             if live.restoring.is_some() {
                 return then.fail(
                     crate::acp::Error::invalid_params()
@@ -908,7 +934,7 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
         };
-        self.open(open, then)
+        self.open(open, then, permissions)
     }
 
     /// `session/fork`: a new session with a copy of the session's history,
@@ -919,6 +945,18 @@ impl<B: Backend> State<B> {
         request: v2::ForkSessionRequest,
         responder: Responder<v2::ForkSessionResponse>,
     ) -> crate::acp::Result<()> {
+        let permissions = match super::permissions::read(request.meta.as_ref()) {
+            Ok(permissions) => permissions,
+            Err(error) => return responder.respond_with_error(error),
+        };
+        if permissions.is_some()
+            || self
+                .sessions
+                .get(&session_id(&request.session_id))
+                .is_some_and(|live| live.permissions.is_some())
+        {
+            return responder.respond_with_error(crate::acp::Error::invalid_params().data("launch permission profiles are not supported when forking; start a new session instead"));
+        }
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -940,7 +978,7 @@ impl<B: Backend> State<B> {
         let then = Then::Fork(responder);
         #[cfg(feature = "session-options")]
         let then = then.with_initial(request.config_options);
-        self.open(open, then)
+        self.open(open, then, None)
     }
 
     /// `session/list`: the agent's own sessions when it lists them, with the
@@ -1012,7 +1050,12 @@ impl<B: Backend> State<B> {
     /// Asks the backend to open a session. Starting an agent can take long,
     /// so it runs off the receive loop and comes back as [`Inbox::Opened`];
     /// the other sessions are served meanwhile.
-    fn open(&mut self, open: Open, then: Then) -> crate::acp::Result<()> {
+    fn open(
+        &mut self,
+        open: Open,
+        then: Then,
+        permissions: Option<super::permissions::Profile>,
+    ) -> crate::acp::Result<()> {
         #[cfg(feature = "session-options")]
         if matches!(&then, Then::Initial { .. }) && !self.backend.supports_options() {
             return then.fail(
@@ -1027,14 +1070,21 @@ impl<B: Backend> State<B> {
         self.generation += 1;
         let cwd = open.cwd.clone();
         let inbox = self.inbox.clone();
-        let task = spawn_open(&self.backend, open, self.generation, move |done| {
-            let _ = inbox.send(Inbox::Opened(Box::new(done)));
-        });
+        let task = spawn_open_with_permissions(
+            &self.backend,
+            open,
+            permissions.clone(),
+            self.generation,
+            move |done| {
+                let _ = inbox.send(Inbox::Opened(Box::new(done)));
+            },
+        );
         let opening = Opening {
             generation: self.generation,
             cwd,
             then,
             task,
+            permissions,
         };
         self.opening.insert(proposed, opening);
         Ok(())
@@ -1060,7 +1110,11 @@ impl<B: Backend> State<B> {
             return Ok(());
         }
         let Opening {
-            cwd, then, task, ..
+            cwd,
+            then,
+            task,
+            permissions,
+            ..
         } = self.opening.remove(&proposed).expect("just found");
         task.finished();
         let opened = match opened {
@@ -1099,6 +1153,7 @@ impl<B: Backend> State<B> {
         self.sessions.insert(
             id.clone(),
             Live {
+                permissions,
                 generation,
                 restoring: None,
                 configuration_ready: !self.backend.waits_for_configuration(),
@@ -1142,6 +1197,10 @@ impl<B: Backend> State<B> {
             return then.fail(not_found(id));
         };
         let config_options = convert::config_options(&live.session.config_options());
+        let meta = live
+            .permissions
+            .as_ref()
+            .map(super::permissions::Profile::meta);
         let activity = live.activity.clone();
         match then {
             #[cfg(feature = "session-options")]
@@ -1149,7 +1208,9 @@ impl<B: Backend> State<B> {
                 .fail(crate::acp::Error::internal_error().data("initial options were not applied")),
             Then::New(responder) => {
                 responder.respond(
-                    v2::NewSessionResponse::new(v2_session(id)).config_options(config_options),
+                    v2::NewSessionResponse::new(v2_session(id))
+                        .config_options(config_options)
+                        .meta(meta),
                 )?;
                 self.tell(id, activity)
             }
@@ -1158,7 +1219,11 @@ impl<B: Backend> State<B> {
                     self.replay(id)?;
                 }
                 self.tell(id, activity)?;
-                responder.respond(v2::ResumeSessionResponse::new().config_options(config_options))
+                responder.respond(
+                    v2::ResumeSessionResponse::new()
+                        .config_options(config_options)
+                        .meta(meta),
+                )
             }
             #[cfg(feature = "session-fork")]
             Then::Fork(responder) => {

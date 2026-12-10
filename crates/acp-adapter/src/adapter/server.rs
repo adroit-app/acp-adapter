@@ -152,6 +152,36 @@ pub struct Opened {
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;
 
+    /// Whether native launch profiles can be applied before opening a session.
+    fn supports_permissions(&self) -> bool {
+        false
+    }
+
+    /// Refuse unsupported policy before allocating an opening identity.
+    fn validate_permissions(
+        &self,
+        _profile: &super::permissions::Profile,
+        _cwd: &std::path::Path,
+    ) -> Result<(), crate::acp::Error> {
+        Err(crate::acp::Error::invalid_params()
+            .data("this agent does not support launch permission profiles"))
+    }
+
+    /// Open with a launch profile without changing the backend's defaults.
+    fn open_with_permissions(
+        &self,
+        open: Open,
+        profile: Option<super::permissions::Profile>,
+    ) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
+        if profile.is_some() {
+            return Box::pin(async {
+                Err(crate::acp::Error::invalid_params()
+                    .data("this agent does not support launch permission profiles"))
+            });
+        }
+        self.open(open)
+    }
+
     /// Whether the backend resolves setup options without opening a session.
     #[cfg(feature = "session-options")]
     fn supports_options(&self) -> bool {
@@ -166,6 +196,22 @@ pub trait Backend: Send + Sync + 'static {
         _request: crate::acp::v1::schema::SessionOptionsRequest,
     ) -> BoxFuture<'static, Result<Vec<SessionConfigOption>, agent_client_protocol::Error>> {
         Box::pin(async { Err(agent_client_protocol::Error::method_not_found()) })
+    }
+
+    /// Resolve setup choices under the same native launch configuration.
+    #[cfg(feature = "session-options")]
+    fn session_options_with_permissions(
+        &self,
+        request: crate::acp::v1::schema::SessionOptionsRequest,
+        profile: Option<super::permissions::Profile>,
+    ) -> BoxFuture<'static, Result<Vec<SessionConfigOption>, crate::acp::Error>> {
+        if profile.is_some() {
+            return Box::pin(async {
+                Err(crate::acp::Error::invalid_params()
+                    .data("this agent does not support launch permission profiles"))
+            });
+        }
+        self.session_options(request)
     }
 
     /// Whether the backend can describe a native terminal continuation.
@@ -183,6 +229,21 @@ pub trait Backend: Send + Sync + 'static {
         _options: &[SessionConfigOption],
     ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
         Err(crate::acp::Error::method_not_found())
+    }
+
+    /// Keep the same launch restrictions when handing a conversation to its native UI.
+    fn tui_command_with_permissions(
+        &self,
+        session: &SessionId,
+        cwd: &std::path::Path,
+        options: &[SessionConfigOption],
+        profile: Option<&super::permissions::Profile>,
+    ) -> Result<crate::acp::v1::schema::CreateTerminalRequest, crate::acp::Error> {
+        if profile.is_some() {
+            return Err(crate::acp::Error::invalid_params()
+                .data("native continuation cannot retain this permission profile"));
+        }
+        self.tui_command(session, cwd, options)
     }
 
     /// Whether v2 restoration waits for an ordered ConfigurationReady event.
@@ -1267,16 +1328,29 @@ pub(crate) fn spawn_open<B: Backend>(
     generation: u64,
     done: impl FnOnce(Done) + Send + 'static,
 ) -> Aborting {
+    spawn_open_with_permissions(backend, open, None, generation, done)
+}
+
+pub(crate) fn spawn_open_with_permissions<B: Backend>(
+    backend: &Arc<B>,
+    open: Open,
+    profile: Option<super::permissions::Profile>,
+    generation: u64,
+    done: impl FnOnce(Done) + Send + 'static,
+) -> Aborting {
     let backend = backend.clone();
     let proposed = open.session_id.clone();
     let given_up = open.given_up.clone();
     let task = tokio::spawn(async move {
-        let opened = match tokio::task::spawn_blocking(move || backend.open(open)).await {
-            Ok(opening) => opening.await,
-            Err(error) => {
-                Err(agent_client_protocol::Error::internal_error().data(error.to_string()))
-            }
-        };
+        let opened =
+            match tokio::task::spawn_blocking(move || backend.open_with_permissions(open, profile))
+                .await
+            {
+                Ok(opening) => opening.await,
+                Err(error) => {
+                    Err(agent_client_protocol::Error::internal_error().data(error.to_string()))
+                }
+            };
         done(Done {
             proposed,
             generation,
