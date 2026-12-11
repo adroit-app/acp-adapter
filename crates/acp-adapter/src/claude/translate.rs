@@ -89,6 +89,9 @@ pub struct Claude {
     /// message each was written as.
     pending: VecDeque<(PromptId, Value)>,
     tools: HashMap<String, Tool>,
+    /// The turn's own tool uses still running: while there is one, Claude
+    /// Code takes a message written to it into the turn with their results.
+    running: HashSet<String>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
     asks: HashMap<AskId, PermissionCall>,
@@ -199,6 +202,7 @@ impl Claude {
             cwd,
             pending: VecDeque::new(),
             tools: HashMap::new(),
+            running: HashSet::new(),
             subagents: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
@@ -450,6 +454,12 @@ impl Claude {
                 vec![ToClaude::Write(message)]
             }
             AgentCommand::Interrupt => vec![ToClaude::Interrupt],
+            // Claude Code drops what it holds when the interrupt ends it; the
+            // prompts are only not to be written to the next one.
+            AgentCommand::Withdraw { ids } => {
+                self.pending.retain(|(id, _)| !ids.contains(id));
+                Vec::new()
+            }
             AgentCommand::SetConfigOption {
                 change,
                 config,
@@ -553,9 +563,11 @@ impl Claude {
         vec![AgentEvent::Asked { ask, question }]
     }
 
-    /// Whether a prompt was written that Claude Code has not taken.
-    pub fn untaken(&self) -> bool {
-        !self.pending.is_empty()
+    /// Whether a prompt was written between turns that Claude Code has not
+    /// taken. One written into a turn is not: the session sends it again
+    /// once the turn has ended with the process.
+    pub fn between_turns_untaken(&self) -> bool {
+        !self.in_turn && !self.pending.is_empty()
     }
 
     /// Claude Code's process ended.
@@ -598,6 +610,7 @@ impl Claude {
     }
 
     fn forget_process(&mut self) {
+        self.running.clear();
         #[cfg(feature = "v2")]
         {
             self.background.lost_process(self.in_turn);
@@ -761,6 +774,20 @@ impl Claude {
             self.taken(id, events);
             return;
         }
+        if !self.running.is_empty() {
+            for block in message["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(id) = block["tool_use_id"].as_str() {
+                    self.running.remove(id);
+                }
+            }
+            if self.running.is_empty() {
+                events.push(AgentEvent::Receptive(false));
+            }
+        }
         let ended = self.at(message);
         for block in message["message"]["content"]
             .as_array()
@@ -911,6 +938,23 @@ impl Claude {
                 }
                 Some("tool_use") => self.tool_use(block, &session, at, events),
                 _ => {}
+            }
+        }
+        // A message written after the turn's own tools returned waits for its
+        // next tool or its end, so only their run counts; a subagent's tools
+        // return to the subagent.
+        if message["parent_tool_use_id"].is_null() {
+            let was = !self.running.is_empty();
+            self.running.extend(
+                message["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "tool_use")
+                    .filter_map(|block| block["id"].as_str().map(str::to_string)),
+            );
+            if !was && !self.running.is_empty() {
+                events.push(AgentEvent::Receptive(true));
             }
         }
     }
@@ -1101,6 +1145,8 @@ impl Claude {
 
     fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
         self.in_turn = false;
+        // A tool the turn was stopped in never returns.
+        self.running.clear();
         self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
             models

@@ -33,6 +33,7 @@ fn transcript(name: &str) -> Vec<Value> {
 fn record(event: &AgentEvent) -> Value {
     match event {
         AgentEvent::Taken { id } => json!({ "taken": id.0 }),
+        AgentEvent::Receptive(open) => json!({ "receptive": open }),
         AgentEvent::Update { session, update } => {
             json!({ "session": session.0, "update": update })
         }

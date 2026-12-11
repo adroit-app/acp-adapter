@@ -20,6 +20,7 @@ fn fixture(name: &str) -> PathBuf {
 fn record(event: &AgentEvent) -> Value {
     match event {
         AgentEvent::Taken { id } => json!({ "taken": id.0 }),
+        AgentEvent::Receptive(open) => json!({ "receptive": open }),
         AgentEvent::Update { session, update } => {
             json!({ "session": session.0, "update": update })
         }
@@ -119,6 +120,52 @@ fn every_turn_started_in_a_transcript_is_taken_once_and_ends_once() {
             .count();
         assert_eq!(taken, 1, "{name}");
     }
+}
+
+#[test]
+fn a_prompt_handed_while_the_turn_runs_is_steered_into_it() {
+    let mut codex = prompted();
+    let transcript = std::fs::read_to_string(fixture("steered.jsonl")).unwrap();
+    let mut records = Vec::new();
+    let mut handed = false;
+    for line in transcript.lines() {
+        let message: Value = serde_json::from_str(line).unwrap();
+        let step = codex.message(&message);
+        let receptive = step
+            .events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Receptive(true)));
+        records.extend(step.events.iter().map(record));
+        if receptive && !handed {
+            handed = true;
+            let step = codex.command(AgentCommand::Prompt {
+                id: PromptId("p2".into()),
+                prompt: vec![ContentBlock::from(
+                    "Reply with the single word BANANA.".to_string(),
+                )],
+            });
+            assert_eq!(step.send[0]["method"], "turn/steer");
+            assert_eq!(
+                step.send[0]["id"], 6,
+                "the transcript answers the steer as 6"
+            );
+            assert_eq!(step.send[0]["params"]["expectedTurnId"], "turn-1");
+        }
+    }
+    assert!(handed, "the turn never took prompts in");
+    let at = |wanted: &Value| records.iter().position(|record| record == wanted);
+    let p1 = at(&json!({ "taken": "p1" })).expect("p1 taken");
+    let p2 = at(&json!({ "taken": "p2" })).expect("p2 taken");
+    let ended = records
+        .iter()
+        .position(|record| record.get("turnEnded").is_some())
+        .expect("the turn ended");
+    assert!(p1 < p2 && p2 < ended, "{records:#?}");
+    let ends = records
+        .iter()
+        .filter(|record| record.get("turnEnded").is_some())
+        .count();
+    assert_eq!(ends, 1);
 }
 
 #[test]

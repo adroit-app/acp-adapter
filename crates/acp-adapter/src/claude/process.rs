@@ -320,7 +320,7 @@ pub async fn drive(
                     resume |= prompted && launch.fork.is_none();
                     waiting.clear();
                     let mut told = claude.ended();
-                    if took && claude.untaken() {
+                    if took && claude.between_turns_untaken() {
                         // It ended between turns, as after an interrupt, with
                         // a prompt it never read: a new one reads it. One
                         // that never took a prompt is not started again, so

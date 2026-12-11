@@ -47,9 +47,16 @@ linked file that is not there, is not such an image or cannot be read
 within a few seconds reaches Codex as an `@path` mention, as any linked
 file does.
 
+Codex takes prompts in during a turn: once Codex has taken a turn's own
+prompt, the prompts held while the turn runs are sent to it with
+`turn/steer`, under their prompt ids, and it reads them at its next step.
+A turn that runs a built-in operation, such as compacting or a review, takes
+none in, and neither does a turn once Codex refused to be steered: those
+prompts, and a prompt that names a built-in operation, run as the next
+turns, in the order they came.
+
 Steering stops the turn in flight and runs the steering prompt next, as for
-every agent behind acp-adapter; Codex's own injection into a running turn
-is not used.
+every agent behind acp-adapter.
 
 ## What the client sees
 

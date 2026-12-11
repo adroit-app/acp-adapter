@@ -311,6 +311,8 @@ impl Pi {
                     step.send.push(abort);
                 }
             }
+            // Never taking prompts into a turn, it is handed none to withdraw.
+            AgentCommand::Withdraw { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A dialog of an ended Pi has no one waiting on its answer.
                 if let Some(dialog) = self.dialogs.remove(&ask) {

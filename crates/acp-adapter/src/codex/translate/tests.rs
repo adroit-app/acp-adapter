@@ -164,7 +164,7 @@ fn the_prompt_is_taken_when_its_turn_starts_and_once_only() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
     let response = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
-    assert_eq!(response.events, [taken("p1")]);
+    assert_eq!(response.events, [taken("p1"), AgentEvent::Receptive(true)]);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
     assert!(started.events.is_empty());
 }
@@ -174,7 +174,7 @@ fn a_turn_said_started_before_its_response_takes_the_prompt() {
     let (mut codex, _) = opened(start());
     prompt(&mut codex, "p1", "hi");
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
-    assert_eq!(started.events, [taken("p1")]);
+    assert_eq!(started.events, [taken("p1"), AgentEvent::Receptive(true)]);
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn a_late_response_to_an_ended_turn_does_not_take_the_next_prompt() {
     let late = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
     assert!(late.events.is_empty(), "{:?}", late.events);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t2" } } }));
-    assert_eq!(started.events, [taken("p2")]);
+    assert_eq!(started.events, [taken("p2"), AgentEvent::Receptive(true)]);
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn an_interrupt_before_the_turn_is_named_waits_for_its_name() {
     let early = codex.command(AgentCommand::Interrupt);
     assert!(early.send.is_empty());
     let response = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
-    assert_eq!(response.events, [taken("p1")]);
+    assert_eq!(response.events, [taken("p1"), AgentEvent::Receptive(true)]);
     assert_eq!(response.send[0]["method"], "turn/interrupt");
     assert_eq!(response.send[0]["params"]["turnId"], "t1");
 }
@@ -1157,4 +1157,280 @@ fn deferred_history_output_is_read_before_later_items_are_replayed() {
         &thread.history[2].1,
         SessionUpdate::AgentMessageChunk(_)
     ));
+}
+
+/// A translation whose turn `t1`, of `p1`, Codex took.
+fn running() -> Codex {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
+    codex
+}
+
+fn completed(codex: &mut Codex, turn: &str) -> Step {
+    codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": turn, "status": "completed", "items": [] } } }))
+}
+
+fn user_message(id: &str) -> Value {
+    json!({ "method": "item/started", "params": { "threadId": "thr-1", "turnId": "t1", "item": { "type": "userMessage", "id": format!("item-{id}"), "clientId": id, "content": [] } } })
+}
+
+#[test]
+fn a_turn_codex_took_takes_prompts_in() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let response = codex.message(&json!({ "id": 5, "result": { "turn": { "id": "t1" } } }));
+    assert_eq!(response.events, [taken("p1"), AgentEvent::Receptive(true)]);
+}
+
+#[test]
+fn a_turn_named_only_once_started_takes_prompts_in_from_then() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "hi");
+    let response = codex.message(&json!({ "id": 5, "result": {} }));
+    assert_eq!(response.events, [taken("p1")]);
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    assert_eq!(started.events, [AgentEvent::Receptive(true)]);
+}
+
+#[test]
+fn a_built_in_command_s_turn_takes_no_prompt_in() {
+    let (mut codex, _) = opened(start());
+    prompt(&mut codex, "p1", "/compact");
+    codex.message(&json!({ "id": 5, "result": {} }));
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    assert!(started.events.is_empty(), "{:?}", started.events);
+}
+
+#[test]
+fn a_prompt_handed_during_the_turn_steers_it() {
+    let mut codex = running();
+    let step = prompt(&mut codex, "p2", "also this");
+    assert_eq!(
+        step.send,
+        [json!({
+            "id": 6,
+            "method": "turn/steer",
+            "params": {
+                "threadId": "thr-1",
+                "expectedTurnId": "t1",
+                "input": [{ "type": "text", "text": "also this", "text_elements": [] }],
+                "clientUserMessageId": "p2",
+            },
+        })]
+    );
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn a_steer_codex_accepts_takes_the_prompt_once() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "also this");
+    let accepted = codex.message(&json!({ "id": 6, "result": { "turnId": "t1" } }));
+    assert_eq!(accepted.events, [taken("p2")]);
+    let item = codex.message(&user_message("p2"));
+    assert!(item.events.is_empty(), "{:?}", item.events);
+    let ended = completed(&mut codex, "t1");
+    assert!(ended.send.is_empty(), "{:?}", ended.send);
+}
+
+#[test]
+fn a_steered_prompt_codex_tells_as_its_user_message_is_taken() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "also this");
+    let item = codex.message(&user_message("p2"));
+    assert_eq!(item.events, [taken("p2")]);
+    let accepted = codex.message(&json!({ "id": 6, "result": { "turnId": "t1" } }));
+    assert!(accepted.events.is_empty(), "{:?}", accepted.events);
+}
+
+#[test]
+fn a_steer_codex_refuses_runs_the_prompt_as_the_next_turn() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "also this");
+    let refused = codex.message(
+        &json!({ "id": 6, "error": { "code": -32600, "message": "active turn not steerable" } }),
+    );
+    assert_eq!(refused.events, [AgentEvent::Receptive(false)]);
+    assert!(refused.send.is_empty(), "{:?}", refused.send);
+    let ended = completed(&mut codex, "t1");
+    assert_eq!(
+        ended.events,
+        [AgentEvent::TurnEnded {
+            stop: StopReason::EndTurn
+        }]
+    );
+    assert_eq!(ended.send[0]["method"], "turn/start");
+    assert_eq!(ended.send[0]["params"]["clientUserMessageId"], "p2");
+    let response =
+        codex.message(&json!({ "id": ended.send[0]["id"], "result": { "turn": { "id": "t2" } } }));
+    assert_eq!(response.events, [taken("p2"), AgentEvent::Receptive(true)]);
+}
+
+#[test]
+fn a_steer_refused_once_the_turn_ended_starts_the_prompt_s_turn_at_once() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "also this");
+    let ended = completed(&mut codex, "t1");
+    assert!(ended.send.is_empty(), "{:?}", ended.send);
+    let refused = codex
+        .message(&json!({ "id": 6, "error": { "code": -32600, "message": "no active turn" } }));
+    assert_eq!(refused.send[0]["method"], "turn/start");
+    assert_eq!(refused.send[0]["params"]["clientUserMessageId"], "p2");
+}
+
+#[test]
+fn prompts_left_for_the_next_turn_run_in_order_and_steer_it() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    prompt(&mut codex, "p3", "third");
+    codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    codex.message(&json!({ "id": 7, "error": { "code": -32600, "message": "no" } }));
+    let ended = completed(&mut codex, "t1");
+    assert_eq!(ended.send.len(), 1);
+    assert_eq!(ended.send[0]["params"]["clientUserMessageId"], "p2");
+    let response =
+        codex.message(&json!({ "id": ended.send[0]["id"], "result": { "turn": { "id": "t2" } } }));
+    assert_eq!(response.events, [taken("p2"), AgentEvent::Receptive(true)]);
+    assert_eq!(response.send[0]["method"], "turn/steer");
+    assert_eq!(response.send[0]["params"]["expectedTurnId"], "t2");
+    assert_eq!(response.send[0]["params"]["clientUserMessageId"], "p3");
+}
+
+#[test]
+fn a_prompt_handed_behind_one_left_for_the_next_turn_waits_with_it() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    let step = prompt(&mut codex, "p3", "third");
+    assert!(step.send.is_empty(), "{:?}", step.send);
+}
+
+#[test]
+fn a_built_in_command_handed_during_a_turn_runs_once_the_turn_ends() {
+    let mut codex = running();
+    let step = prompt(&mut codex, "p2", "/compact");
+    assert!(step.send.is_empty(), "{:?}", step.send);
+    let ended = completed(&mut codex, "t1");
+    assert_eq!(ended.send[0]["method"], "thread/compact/start");
+}
+
+#[test]
+fn a_withdrawn_prompt_is_not_run() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    let step = codex.command(AgentCommand::Withdraw {
+        ids: vec![PromptId("p2".into())],
+    });
+    assert!(step.send.is_empty() && step.events.is_empty());
+    let ended = completed(&mut codex, "t1");
+    assert!(ended.send.is_empty(), "{:?}", ended.send);
+}
+
+#[test]
+fn a_prompt_withdrawn_while_steering_is_not_run_when_the_steer_is_refused() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    codex.command(AgentCommand::Withdraw {
+        ids: vec![PromptId("p2".into())],
+    });
+    completed(&mut codex, "t1");
+    let refused = codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    assert!(refused.send.is_empty() && refused.events.is_empty());
+}
+
+#[test]
+fn an_app_server_that_ends_forgets_the_prompts_handed_to_it() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    assert_eq!(codex.exited().events, [AgentEvent::Exited]);
+    let refused = codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    assert!(refused.send.is_empty() && refused.events.is_empty());
+}
+
+#[test]
+fn a_next_turn_codex_refuses_to_start_runs_the_one_left_after_it() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "/compact");
+    prompt(&mut codex, "p3", "third");
+    let ended = completed(&mut codex, "t1");
+    assert_eq!(ended.send[0]["method"], "thread/compact/start");
+    let refused = codex.message(
+        &json!({ "id": ended.send[0]["id"], "error": { "code": -32600, "message": "busy" } }),
+    );
+    assert_eq!(
+        refused.events,
+        [AgentEvent::TurnFailed {
+            error: "busy".into()
+        }]
+    );
+    assert_eq!(refused.send[0]["method"], "turn/start");
+    assert_eq!(refused.send[0]["params"]["clientUserMessageId"], "p3");
+}
+
+#[test]
+fn a_turn_that_needs_a_sign_in_starts_none_of_those_left_for_the_next() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
+    let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "failed",
+        "error": { "message": "401 Unauthorized", "codexErrorInfo": "unauthorized" } } } }));
+    assert!(step.send.is_empty(), "{:?}", step.send);
+}
+
+#[test]
+fn a_prompt_still_being_steered_when_its_turn_is_stopped_ends_cancelled_unrun() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    // The turn ends before Codex answers the steer: the session runs p2 next.
+    completed(&mut codex, "t1");
+    let interrupt = codex.command(AgentCommand::Interrupt);
+    assert!(interrupt.send.is_empty(), "{:?}", interrupt.send);
+    let refused = codex
+        .message(&json!({ "id": 6, "error": { "code": -32600, "message": "no active turn" } }));
+    assert!(refused.send.is_empty(), "{:?}", refused.send);
+    assert_eq!(
+        refused.events,
+        [AgentEvent::TurnEnded {
+            stop: StopReason::Cancelled
+        }]
+    );
+}
+
+#[test]
+fn a_steer_refused_after_a_turn_that_needs_a_sign_in_starts_nothing() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "second");
+    codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "failed",
+        "error": { "message": "401 Unauthorized", "codexErrorInfo": "unauthorized" } } } }));
+    // Read before the session's withdrawal of p2 reaches the translation.
+    let refused = codex
+        .message(&json!({ "id": 6, "error": { "code": -32600, "message": "no active turn" } }));
+    assert!(refused.send.is_empty(), "{:?}", refused.send);
+    let next = prompt(&mut codex, "p3", "signed in again");
+    assert_eq!(next.send[0]["method"], "turn/start");
+}
+
+#[test]
+fn a_turn_started_for_a_prompt_the_session_then_withdrew_is_stopped_unreported() {
+    let mut codex = running();
+    prompt(&mut codex, "p2", "/compact");
+    // The turn ends before the session's cancel reaches the translation.
+    let ended = completed(&mut codex, "t1");
+    assert_eq!(ended.send[0]["method"], "thread/compact/start");
+    let withdrawn = codex.command(AgentCommand::Withdraw {
+        ids: vec![PromptId("p2".into())],
+    });
+    assert!(withdrawn.events.is_empty() && withdrawn.send.is_empty());
+    let answered = codex.message(&json!({ "id": ended.send[0]["id"], "result": {} }));
+    assert!(answered.events.is_empty(), "{:?}", answered.events);
+    let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t2" } } }));
+    assert!(started.events.is_empty(), "{:?}", started.events);
+    assert_eq!(started.send[0]["method"], "turn/interrupt");
+    assert_eq!(started.send[0]["params"]["turnId"], "t2");
+    let stopped = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t2", "status": "interrupted" } } }));
+    assert!(stopped.events.is_empty(), "{:?}", stopped.events);
+    let next = prompt(&mut codex, "p3", "next");
+    assert_eq!(next.send[0]["method"], "turn/start");
 }

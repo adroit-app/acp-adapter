@@ -21,6 +21,7 @@ fn fixture(name: &str) -> PathBuf {
 fn record(event: &AgentEvent) -> Value {
     match event {
         AgentEvent::Taken { id } => json!({ "taken": id.0 }),
+        AgentEvent::Receptive(open) => json!({ "receptive": open }),
         AgentEvent::Update { session, update } => {
             json!({ "session": session.0, "update": update })
         }
@@ -75,6 +76,53 @@ fn replay(name: &str) -> Vec<Value> {
         .flat_map(|line| claude.message(&serde_json::from_str(line).unwrap()))
         .map(|event| record(&event))
         .collect()
+}
+
+#[test]
+fn a_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
+    let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
+    claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("Run three commands".to_string())],
+    });
+    let output = std::fs::read_to_string(fixture("taken-mid-turn.jsonl")).unwrap();
+    let mut events = Vec::new();
+    let mut written = false;
+    for line in output.lines() {
+        for event in claude.message(&serde_json::from_str(line).unwrap()) {
+            // Written at the first moment the turn takes it in, as the
+            // recording wrote it.
+            if event == AgentEvent::Receptive(true) && !written {
+                written = true;
+                claude.command(AgentCommand::Prompt {
+                    id: PromptId("p2".into()),
+                    prompt: vec![ContentBlock::from("Also say BANANA".to_string())],
+                });
+            }
+            events.push(event);
+        }
+    }
+    let taken = |id: &str| {
+        events
+            .iter()
+            .position(|event| {
+                *event
+                    == AgentEvent::Taken {
+                        id: PromptId(id.into()),
+                    }
+            })
+            .unwrap_or_else(|| panic!("{id} is taken"))
+    };
+    let ends: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event, AgentEvent::TurnEnded { .. }))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(ends.len(), 1, "one turn holds both prompts");
+    assert!(taken("p1") < taken("p2"));
+    assert!(taken("p2") < ends[0], "taken before the turn ends");
+    assert!(!claude.between_turns_untaken());
 }
 
 #[test]

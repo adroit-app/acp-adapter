@@ -1,9 +1,11 @@
 {"taken":"p1"}
 {"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_task","title":"Find where the bug is","name":"Task","kind":"think","status":"in_progress","rawInput":{"description":"Find where the bug is","prompt":"Search the code for the off-by-one","subagent_type":"Explore"},"_meta":{"acpAdapter":{"startedAt":1796489641007}}}}
 {"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_task","title":"Find where the bug is","description":"Explore","state":{"state":"running"},"cwd":"/work"}}
+{"receptive":true}
 {"session":"s1/toolu_task","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Searching."},"messageId":"msg_2"}}
 {"session":"s1/toolu_task","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_grep","title":"Search for <= n","name":"Grep","kind":"search","status":"in_progress","rawInput":{"pattern":"<= n","path":"src"},"_meta":{"acpAdapter":{"startedAt":1796489644028}}}}
 {"session":"s1/toolu_task","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_grep","status":"completed","content":[{"type":"content","content":{"type":"text","text":"```\nsrc/lib.rs:12:    while i <= n {\n```"}}],"rawOutput":"src/lib.rs:12:    while i <= n {","_meta":{"acpAdapter":{"startedAt":1796489644028,"endedAt":1796489645035}}}}
+{"receptive":false}
 {"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_task","status":"completed","content":[{"type":"content","content":{"type":"text","text":"The bug is at src/lib.rs:12."}}],"rawOutput":[{"type":"text","text":"The bug is at src/lib.rs:12."}],"_meta":{"acpAdapter":{"startedAt":1796489641007,"endedAt":1796489646042}}}}
 {"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_task","state":{"state":"idle","stopReason":"end_turn"}}}
 {"turnFailed":"API Error: overloaded"}

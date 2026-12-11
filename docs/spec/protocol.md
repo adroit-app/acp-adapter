@@ -27,8 +27,10 @@ The library states the same through `acp_adapter::acp_revision()`.
 - `session/prompt` is answered when the agent takes the prompt into the
   conversation, with the message id it was taken as; the same id names the
   `user_message` update that tells the prompt's content. A prompt sent while
-  a turn runs is held and taken when the turn ends, in the order prompts
-  came.
+  a turn runs is held and taken in the order prompts came: into the turn in
+  flight by an agent that takes prompts in during a turn, as Claude Code
+  does, and otherwise when the turn ends. A prompt taken into a turn is
+  answered and told as it is taken, while the turn goes on.
 - The session tells `state_update` as its foreground work changes:
   `running` when a turn starts, `requires_action` while the agent waits on
   the user's answer, and `idle` with the stop reason when the turn ends. A

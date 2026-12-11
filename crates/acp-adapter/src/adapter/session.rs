@@ -143,7 +143,7 @@ pub enum Effect {
     UsageLimits(AccountUsage),
 }
 
-/// A prompt held until the turn in flight ends.
+/// A prompt held while a turn runs, until the agent takes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
     pub id: PromptId,
@@ -164,6 +164,12 @@ struct Turn {
     prompt: Prompt,
     /// Whether the agent said it took the prompt.
     taken: bool,
+    /// Prompts the agent took into this turn after its own, answered with it
+    /// on ACP v1.
+    joined: Vec<Prompt>,
+    /// Whether the agent says it would take a prompt written now into this
+    /// turn.
+    receptive: bool,
 }
 
 #[derive(Debug)]
@@ -184,6 +190,9 @@ pub struct Session {
     id: SessionId,
     view: ClientView,
     held: VecDeque<Prompt>,
+    /// Held prompts handed to the agent during the turn in flight, which it
+    /// has not taken yet; they run before those still held.
+    handed: VecDeque<Prompt>,
     turn: Option<Turn>,
     cancelling: bool,
     keys: HashMap<String, Key>,
@@ -216,6 +225,7 @@ impl Session {
             id,
             view,
             held: VecDeque::new(),
+            handed: VecDeque::new(),
             turn: None,
             cancelling: false,
             keys: HashMap::new(),
@@ -322,10 +332,12 @@ impl Session {
         self.turn.is_some()
     }
 
-    /// The prompts held, in the order they will be sent.
+    /// The prompts held, in the order they will run: those handed to the
+    /// agent first, as it has not taken them yet.
     pub fn held(&self) -> Vec<Held> {
-        self.held
+        self.handed
             .iter()
+            .chain(&self.held)
             .map(|prompt| Held {
                 id: prompt.id.clone(),
                 prompt: prompt.prompt.clone(),
@@ -413,12 +425,19 @@ impl Session {
         if self.turn.is_none() && self.held.is_empty() {
             self.send(prompt, &mut effects);
         } else if submit.steer && self.turn.is_some() {
+            // What was handed to the agent goes back behind the steering
+            // prompt, and the interrupt ends the agent's turn without it.
+            let handed = self.take_back(&mut effects);
+            for prompt in handed.into_iter().rev() {
+                self.held.push_front(prompt);
+            }
             self.held.push_front(prompt);
             effects.push(Effect::QueueChanged);
             self.interrupt(&mut effects);
         } else {
             self.held.push_back(prompt);
             effects.push(Effect::QueueChanged);
+            self.hand_over(&mut effects);
         }
         if self.turn.is_none() && self.paused {
             // The user is presumably signed in again: what waited goes
@@ -432,10 +451,46 @@ impl Session {
     }
 
     fn prompt_mut(&mut self, id: &PromptId) -> Option<&mut Prompt> {
-        if let Some(turn) = self.turn.as_mut().filter(|turn| &turn.prompt.id == id) {
-            return Some(&mut turn.prompt);
+        let turn = self
+            .turn
+            .iter_mut()
+            .flat_map(|turn| std::iter::once(&mut turn.prompt).chain(turn.joined.iter_mut()));
+        turn.chain(self.handed.iter_mut())
+            .chain(self.held.iter_mut())
+            .find(|prompt| &prompt.id == id)
+    }
+
+    /// Takes back from the agent the prompts handed to it that it has not
+    /// taken, and gives them in order.
+    fn take_back(&mut self, effects: &mut Vec<Effect>) -> Vec<Prompt> {
+        let handed: Vec<Prompt> = self.handed.drain(..).collect();
+        if !handed.is_empty() {
+            effects.push(Effect::Agent(AgentCommand::Withdraw {
+                ids: handed.iter().map(|prompt| prompt.id.clone()).collect(),
+            }));
         }
-        self.held.iter_mut().find(|prompt| &prompt.id == id)
+        handed
+    }
+
+    /// Hands every held prompt to the agent while it would take them into the
+    /// turn in flight, once it took the turn's own and unless the turn is
+    /// being stopped.
+    fn hand_over(&mut self, effects: &mut Vec<Effect>) {
+        if self.cancelling
+            || !self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.taken && turn.receptive)
+        {
+            return;
+        }
+        while let Some(prompt) = self.held.pop_front() {
+            effects.push(Effect::Agent(AgentCommand::Prompt {
+                id: prompt.id.clone(),
+                prompt: prompt.prompt.clone(),
+            }));
+            self.handed.push_back(prompt);
+        }
     }
 
     fn send(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
@@ -444,9 +499,16 @@ impl Session {
             id: prompt.id.clone(),
             prompt: prompt.prompt.clone(),
         }));
+        self.run(prompt, effects);
+    }
+
+    /// The turn of `prompt`, which the agent has been given, runs.
+    fn run(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
         self.turn = Some(Turn {
             prompt,
             taken: false,
+            joined: Vec::new(),
+            receptive: false,
         });
         if self.v2() {
             effects.push(Effect::State(Activity::Running));
@@ -541,9 +603,10 @@ impl Session {
     /// and the turn in flight stops.
     pub fn cancel(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if !self.held.is_empty() {
-            let held: Vec<Prompt> = self.held.drain(..).collect();
-            for prompt in held {
+        let mut dropped = self.take_back(&mut effects);
+        dropped.extend(self.held.drain(..));
+        if !dropped.is_empty() {
+            for prompt in dropped {
                 self.drop_prompt(prompt, &mut effects);
             }
             effects.push(Effect::QueueChanged);
@@ -690,6 +753,14 @@ impl Session {
                             prompt: turn.prompt.prompt.clone(),
                         });
                     }
+                } else {
+                    self.joined(id, &mut effects);
+                }
+            }
+            AgentEvent::Receptive(open) => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.receptive = open;
+                    self.hand_over(&mut effects);
                 }
             }
             AgentEvent::Update { session, update } => {
@@ -758,8 +829,12 @@ impl Session {
             }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::Exited => {
-                // The questions went with the process.
+                // The questions went with the process, and so did the prompts
+                // handed to it: they are held again, to be sent first.
                 self.withdraw_asks(&mut effects);
+                while let Some(prompt) = self.handed.pop_back() {
+                    self.held.push_front(prompt);
+                }
                 let outcome = if self.cancelling {
                     Outcome::Stopped(StopReason::Cancelled)
                 } else {
@@ -769,6 +844,38 @@ impl Session {
             }
         }
         effects
+    }
+
+    /// The agent took `id`, handed to it, into the turn in flight.
+    fn joined(&mut self, id: PromptId, effects: &mut Vec<Effect>) {
+        let Some(index) = self.handed.iter().position(|prompt| prompt.id == id) else {
+            return;
+        };
+        let Some(mut prompt) = self.handed.remove(index) else {
+            return;
+        };
+        let v2 = self.v2();
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        if v2 {
+            for request in prompt.waiting.drain(..) {
+                effects.push(Effect::Respond {
+                    request,
+                    outcome: Outcome::Inserted(id.clone()),
+                });
+            }
+            if let Some(key) = &prompt.key {
+                self.keys
+                    .insert(key.clone(), Key::Done(Outcome::Inserted(id.clone())));
+            }
+            effects.push(Effect::Inserted {
+                id,
+                prompt: prompt.prompt.clone(),
+            });
+        }
+        turn.joined.push(prompt);
+        effects.push(Effect::QueueChanged);
     }
 
     fn asked(&mut self, ask: AskId, question: Question, effects: &mut Vec<Effect>) {
@@ -970,11 +1077,40 @@ impl Session {
                 outcome: outcome.clone(),
             });
         }
+        // Prompts taken into the turn ran, and end as it ended. On ACP v2
+        // they were answered when taken.
+        for prompt in turn.joined {
+            if let Some(key) = &prompt.key
+                && !self.v2()
+            {
+                if signed_out {
+                    self.keys.remove(key);
+                    *self.retries.entry(key.clone()).or_default() += 1;
+                } else {
+                    self.keys.insert(key.clone(), Key::Done(outcome.clone()));
+                }
+            }
+            for request in prompt.waiting {
+                effects.push(Effect::Respond {
+                    request,
+                    outcome: outcome.clone(),
+                });
+            }
+        }
         if self.v2() {
             effects.push(Effect::State(Activity::Idle(ending)));
         }
         if signed_out {
+            // Nothing runs before the sign-in, what the agent was handed
+            // included.
+            for prompt in self.take_back(effects).into_iter().rev() {
+                self.held.push_front(prompt);
+            }
             self.paused = true;
+        } else if let Some(next) = self.handed.pop_front() {
+            // The agent has it and runs it next by itself.
+            self.run(next, effects);
+            effects.push(Effect::QueueChanged);
         } else if let Some(next) = self.held.pop_front() {
             self.send(next, effects);
             effects.push(Effect::QueueChanged);

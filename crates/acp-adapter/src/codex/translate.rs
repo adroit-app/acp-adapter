@@ -8,7 +8,7 @@
 //! answers `turn/start`, or says the turn started, whichever comes first;
 //! `turn/completed` ends it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::acp::v1::schema::{
@@ -102,6 +102,8 @@ enum Call {
     Thread,
     /// A turn for this prompt.
     Turn(PromptId),
+    /// This prompt, steered into the turn in flight.
+    Steer(PromptId),
     Interrupt,
     Skills,
     /// A page of the thread's items, for its history.
@@ -145,6 +147,27 @@ pub struct Codex {
     turn: Option<String>,
     /// Whether a prompt's turn runs.
     in_turn: bool,
+    /// Whether the prompt being sent starts a turn of the model's, which
+    /// Codex can be steered in, rather than a built-in operation.
+    sending_steerable: bool,
+    /// Whether the turn in flight can be steered.
+    steerable: bool,
+    /// Whether the session was told the turn in flight takes prompts in.
+    receptive: bool,
+    /// The prompts handed to the turn in flight that Codex has not taken,
+    /// in the order they were handed.
+    handed: VecDeque<Handed>,
+    /// The prompt still being steered that the session runs next, stopped
+    /// before Codex answered the steer.
+    stopping: Option<PromptId>,
+    /// Whether the last turn ended needing a sign-in: the session holds what
+    /// was handed until it sends a prompt again, so nothing handed starts.
+    signed_out: bool,
+    /// The prompt whose turn the translation started on its own, from those
+    /// handed to the turn before, while that turn runs.
+    by_itself: Option<PromptId>,
+    /// Whether that turn is no longer the session's, its prompt withdrawn.
+    unreported: bool,
     /// An interrupt waits for the id of the turn it stops.
     interrupting: bool,
     /// Agent messages whose text came as deltas, so the whole item does not
@@ -194,6 +217,16 @@ struct Tool {
     title: String,
     item: Value,
     output: String,
+}
+
+/// A prompt handed to the turn in flight.
+#[derive(Debug)]
+struct Handed {
+    id: PromptId,
+    prompt: Vec<ContentBlock>,
+    /// Whether it is being steered into the turn; otherwise it waits for the
+    /// turn to end, and runs as the next.
+    steering: bool,
 }
 
 /// A server request waiting on the user's answer.
@@ -256,6 +289,14 @@ impl Codex {
             sending: None,
             turn: None,
             in_turn: false,
+            sending_steerable: false,
+            steerable: false,
+            receptive: false,
+            handed: VecDeque::new(),
+            stopping: None,
+            signed_out: false,
+            by_itself: None,
+            unreported: false,
             interrupting: false,
             streamed: HashSet::new(),
             thoughts: HashMap::new(),
@@ -470,49 +511,40 @@ impl Codex {
                     });
                     return step;
                 }
-                let (method, params) = match commands::run(&prompt, &self.skills) {
-                    Run::Turn => (
-                        "turn/start",
-                        self.chosen(json!({
-                            "threadId": self.thread,
-                            "input": input(&prompt),
-                            "clientUserMessageId": id.0,
-                        })),
-                    ),
-                    Run::Skill { skill, rest } => {
-                        // Codex's composer names a skill as `$name` in the
-                        // text beside the skill itself.
-                        let mut given =
-                            vec![text_input(format!("${} {rest}", skill.name).trim_end())];
-                        given.push(
-                            json!({ "type": "skill", "name": skill.name, "path": skill.path }),
-                        );
-                        given.extend(input(&prompt[1..]));
-                        (
-                            "turn/start",
-                            self.chosen(json!({
-                                "threadId": self.thread,
-                                "input": given,
-                                "clientUserMessageId": id.0,
-                            })),
-                        )
-                    }
-                    Run::Compact => ("thread/compact/start", json!({ "threadId": self.thread })),
-                    Run::Review(target) => (
-                        "review/start",
-                        json!({ "threadId": self.thread, "target": target, "delivery": "inline" }),
-                    ),
-                };
-                self.sending = Some(id.clone());
-                let request = self.request(Call::Turn(id), method, params);
-                step.send.push(request);
+                if self.in_turn || self.sending.is_some() {
+                    self.hand(id, prompt, &mut step);
+                } else {
+                    self.signed_out = false;
+                    self.by_itself = None;
+                    self.start_turn(id, prompt, &mut step);
+                }
             }
             AgentCommand::Interrupt => {
                 if self.sending.is_none() && !self.in_turn {
+                    // The session runs the first prompt handed to the turn
+                    // that ended; still being steered, it is not started.
+                    self.stopping = self
+                        .handed
+                        .front()
+                        .filter(|handed| handed.steering)
+                        .map(|handed| handed.id.clone());
                     return step;
                 }
                 self.interrupting = true;
                 self.interrupt(&mut step);
+            }
+            // A prompt already steered stays with Codex, which takes no steer
+            // back; its turn being stopped, Codex runs it no further.
+            AgentCommand::Withdraw { ids } => {
+                self.handed.retain(|handed| !ids.contains(&handed.id));
+                // Started as the next turn before the withdrawal came: the
+                // session no longer waits on it, so it is stopped and nothing
+                // of its end is told.
+                if self.by_itself.as_ref().is_some_and(|id| ids.contains(id)) {
+                    self.unreported = true;
+                    self.interrupting = true;
+                    self.interrupt(&mut step);
+                }
             }
             AgentCommand::SetConfigOption {
                 change,
@@ -592,11 +624,141 @@ impl Codex {
         self.sending = None;
         self.turn = None;
         self.in_turn = false;
+        self.steerable = false;
+        self.receptive = false;
+        // The session holds them again, to send to the next app server.
+        self.handed.clear();
+        self.stopping = None;
+        self.by_itself = None;
+        self.unreported = false;
         self.interrupting = false;
         if ended_something {
             step.events.push(AgentEvent::Exited);
         }
         step
+    }
+
+    /// The input `prompt` gives a turn of the model's, or the method and
+    /// parameters of the built-in operation it runs instead.
+    fn turn_input(&self, prompt: &[ContentBlock]) -> Result<Vec<Value>, (&'static str, Value)> {
+        match commands::run(prompt, &self.skills) {
+            Run::Turn => Ok(input(prompt)),
+            Run::Skill { skill, rest } => {
+                // Codex's composer names a skill as `$name` in the text
+                // beside the skill itself.
+                let mut given = vec![text_input(format!("${} {rest}", skill.name).trim_end())];
+                given.push(json!({ "type": "skill", "name": skill.name, "path": skill.path }));
+                given.extend(input(&prompt[1..]));
+                Ok(given)
+            }
+            Run::Compact => Err(("thread/compact/start", json!({ "threadId": self.thread }))),
+            Run::Review(target) => Err((
+                "review/start",
+                json!({ "threadId": self.thread, "target": target, "delivery": "inline" }),
+            )),
+        }
+    }
+
+    /// Runs `prompt` as a turn of its own.
+    fn start_turn(&mut self, id: PromptId, prompt: Vec<ContentBlock>, step: &mut Step) {
+        let (method, params, steerable) = match self.turn_input(&prompt) {
+            Ok(input) => (
+                "turn/start",
+                self.chosen(json!({
+                    "threadId": self.thread,
+                    "input": input,
+                    "clientUserMessageId": id.0,
+                })),
+                true,
+            ),
+            Err((method, params)) => (method, params, false),
+        };
+        self.sending = Some(id.clone());
+        self.sending_steerable = steerable;
+        let request = self.request(Call::Turn(id), method, params);
+        step.send.push(request);
+    }
+
+    /// Takes `prompt`, handed while a turn runs, into that turn when Codex
+    /// can be steered with it; otherwise it runs once the turn ends.
+    fn hand(&mut self, id: PromptId, prompt: Vec<ContentBlock>, step: &mut Step) {
+        self.handed.push_back(Handed {
+            id,
+            prompt,
+            steering: false,
+        });
+        self.steer(step);
+    }
+
+    /// Steers the turn in flight with the prompts handed to it, from the
+    /// first not yet steered, until one Codex cannot be steered with: that
+    /// one, and every one after it, wait for the turn to end, in order.
+    fn steer(&mut self, step: &mut Step) {
+        let Some(turn) = self.turn.clone().filter(|_| self.in_turn && self.steerable) else {
+            return;
+        };
+        for index in 0..self.handed.len() {
+            if self.handed[index].steering {
+                continue;
+            }
+            let Ok(input) = self.turn_input(&self.handed[index].prompt) else {
+                break;
+            };
+            let id = self.handed[index].id.clone();
+            self.handed[index].steering = true;
+            let params = json!({
+                "threadId": self.thread,
+                "expectedTurnId": turn,
+                "input": input,
+                "clientUserMessageId": id.0,
+            });
+            let request = self.request(Call::Steer(id), "turn/steer", params);
+            step.send.push(request);
+        }
+    }
+
+    /// Codex took `id`, steered into the turn in flight.
+    fn steered(&mut self, id: &str, step: &mut Step) {
+        let Some(index) = self
+            .handed
+            .iter()
+            .position(|handed| handed.steering && handed.id.0 == id)
+        else {
+            return;
+        };
+        if let Some(handed) = self.handed.remove(index) {
+            step.events.push(AgentEvent::Taken { id: handed.id });
+        }
+    }
+
+    /// Tells the session the turn in flight takes prompts in, once Codex took
+    /// it and named it, and steers it with those already handed.
+    fn open(&mut self, step: &mut Step) {
+        if self.receptive
+            || self.unreported
+            || !self.in_turn
+            || !self.steerable
+            || self.turn.is_none()
+        {
+            return;
+        }
+        self.receptive = true;
+        step.events.push(AgentEvent::Receptive(true));
+        self.steer(step);
+    }
+
+    /// Runs the first prompt left for the next turn, once no turn runs and
+    /// none handed before it is still being steered.
+    fn next_turn(&mut self, step: &mut Step) {
+        if self.in_turn || self.sending.is_some() || self.signed_out || self.phase == Phase::Gone {
+            return;
+        }
+        if self.handed.front().is_some_and(|handed| !handed.steering)
+            && let Some(handed) = self.handed.pop_front()
+        {
+            self.by_itself = Some(handed.id.clone());
+            self.start_turn(handed.id, handed.prompt, step);
+        }
     }
 
     /// Sends `turn/interrupt` once the turn's id is known.
@@ -713,7 +875,11 @@ impl Codex {
                     if self.sending.as_ref() == Some(&id) {
                         self.sending = None;
                         self.interrupting = false;
-                        step.events.push(AgentEvent::TurnFailed { error });
+                        self.by_itself = None;
+                        if !std::mem::take(&mut self.unreported) {
+                            step.events.push(AgentEvent::TurnFailed { error });
+                        }
+                        self.next_turn(step);
                     }
                 }
                 // A response for a prompt no longer being sent, as when its
@@ -723,9 +889,35 @@ impl Codex {
                         self.turn = Some(turn.to_string());
                     }
                     self.taken(step);
+                    self.open(step);
                     self.interrupt(step);
                 }
                 None => {}
+            },
+            Call::Steer(id) => match error {
+                None => self.steered(id.0.as_ref(), step),
+                Some(error) => {
+                    tracing::debug!(%error, "Codex refused a steer; the prompt runs once the turn ends");
+                    if self.stopping.as_ref() == Some(&id) {
+                        self.stopping = None;
+                        self.handed.retain(|handed| handed.id != id);
+                        step.events.push(AgentEvent::TurnEnded {
+                            stop: StopReason::Cancelled,
+                        });
+                        return;
+                    }
+                    let Some(handed) = self.handed.iter_mut().find(|handed| handed.id == id) else {
+                        return;
+                    };
+                    handed.steering = false;
+                    // What else is handed waits with it, in order.
+                    self.steerable = false;
+                    if self.receptive {
+                        self.receptive = false;
+                        step.events.push(AgentEvent::Receptive(false));
+                    }
+                    self.next_turn(step);
+                }
             },
             Call::Items => match error {
                 None => {
@@ -871,8 +1063,11 @@ impl Codex {
     fn taken(&mut self, step: &mut Step) {
         if let Some(id) = self.sending.take() {
             self.in_turn = true;
+            self.steerable = self.sending_steerable;
             self.reasoning = 0;
-            step.events.push(AgentEvent::Taken { id });
+            if !self.unreported {
+                step.events.push(AgentEvent::Taken { id });
+            }
         }
     }
 
@@ -915,7 +1110,13 @@ impl Codex {
                     self.turn = Some(turn.to_string());
                 }
                 self.taken(step);
+                self.open(step);
                 self.interrupt(step);
+            }
+            "item/started" if own && params["item"]["type"] == "userMessage" => {
+                if let Some(id) = params["item"]["clientId"].as_str() {
+                    self.steered(id, step);
+                }
             }
             "turn/completed" if own => self.turn_completed(&params["turn"], step),
             "turn/started" => self.subagent(session.0.as_ref(), SubagentState::Running, step),
@@ -1284,9 +1485,17 @@ impl Codex {
         }
         self.turn = None;
         self.in_turn = false;
+        self.steerable = false;
+        self.receptive = false;
         self.interrupting = false;
         self.streamed.clear();
         self.thoughts.clear();
+        if std::mem::take(&mut self.unreported) {
+            self.by_itself = None;
+            self.next_turn(step);
+            return;
+        }
+        self.by_itself = None;
         step.events.extend(self.usage());
         let event = match turn["status"].as_str() {
             Some("interrupted") => AgentEvent::TurnEnded {
@@ -1310,7 +1519,11 @@ impl Codex {
                 stop: StopReason::EndTurn,
             },
         };
+        // The session runs the first prompt handed to the turn that the turn
+        // did not take as the next turn, but none before a sign-in.
+        self.signed_out = matches!(event, AgentEvent::SignInRequired { .. });
         step.events.push(event);
+        self.next_turn(step);
     }
 
     fn server_request(&mut self, method: &str, id: Value, message: &Value, step: &mut Step) {

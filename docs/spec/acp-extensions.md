@@ -85,12 +85,22 @@ conversation, adding history, connecting MCP servers or changing defaults.
 ## Prompts during a turn
 
 A client may send `session/prompt` while a turn runs. acp-adapter holds the
-prompt and gives it to the agent when the turn ends, in the order prompts
-came. A held prompt's request is answered when its own turn ends, with that
-turn's stop reason; a prompt dropped before it ran is answered with
-`stopReason: "cancelled"`.
+prompt and gives it to the agent in the order prompts came: into the turn in
+flight, at the agent's next step, for an agent that takes prompts in during
+a turn, and otherwise when the turn ends. A held prompt's request is
+answered when the turn it ran in ends, with that turn's stop reason; a
+prompt dropped before it ran is answered with `stopReason: "cancelled"`.
 
-`session/cancel` stops the turn in flight and drops every held prompt.
+A prompt handed to an agent during a turn stays listed as held until the
+agent takes it, and can no longer be withdrawn. One the turn did not take
+runs as the agent's next turn, ahead of the prompts still held.
+
+`session/cancel` stops the turn in flight and drops every held prompt, those
+handed to the agent included. A steering prompt runs ahead of the prompts
+handed to the agent, which are held again behind it. A turn that ends
+because the agent needs a sign-in takes the prompts handed to it back too:
+they are held again, and with every held prompt wait for the next prompt
+the client sends.
 
 ## `_acp-adapter/session/idle`
 
@@ -166,7 +176,7 @@ Withdraws a held prompt. Its `session/prompt` request is answered with
 ```
 
 `removed` is `false` when no held prompt has that id, as when the agent
-already took it.
+already took it, or when the prompt was handed to the agent during a turn.
 
 ## `_acp-adapter/queue/changed`
 

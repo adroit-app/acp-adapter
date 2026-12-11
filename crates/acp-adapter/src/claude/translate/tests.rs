@@ -476,12 +476,115 @@ fn notices_and_status_messages_are_not_shown() {
 fn a_prompt_claude_code_never_took_is_written_again_to_the_next_claude_code() {
     let mut claude = claude();
     let written = prompt(&mut claude, "p1", "hi");
-    assert!(claude.untaken());
+    assert!(claude.between_turns_untaken());
     assert_eq!(claude.restarted(), written);
     claude
         .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
-    assert!(!claude.untaken());
+    assert!(!claude.between_turns_untaken());
     assert!(claude.restarted().is_empty());
+}
+
+#[test]
+fn a_withdrawn_prompt_is_not_written_to_the_next_claude_code() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    prompt(&mut claude, "p2", "also");
+    let written = prompt(&mut claude, "p3", "and");
+    assert!(
+        claude
+            .command(AgentCommand::Withdraw {
+                ids: vec![PromptId("p2".into())]
+            })
+            .is_empty()
+    );
+    assert_eq!(claude.restarted(), written);
+}
+
+fn tool_use(parent: Option<&str>, ids: &[&str]) -> Value {
+    let content: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": "ls" } }))
+        .collect();
+    json!({
+        "type": "assistant",
+        "parent_tool_use_id": parent,
+        "message": { "id": "m1", "content": content },
+    })
+}
+
+fn tool_result(id: &str) -> Value {
+    json!({
+        "type": "user",
+        "parent_tool_use_id": null,
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": "ok" },
+        ] },
+    })
+}
+
+fn receptive(events: &[AgentEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Receptive(open) => Some(*open),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_turn_takes_prompts_in_while_its_own_tools_run() {
+    let mut claude = claude();
+    assert_eq!(
+        receptive(&claude.message(&tool_use(None, &["t1", "t2"]))),
+        [true]
+    );
+    assert!(
+        receptive(&claude.message(&tool_result("t1"))).is_empty(),
+        "t2 still runs"
+    );
+    assert_eq!(receptive(&claude.message(&tool_result("t2"))), [false]);
+}
+
+#[test]
+fn a_subagent_s_tool_does_not_let_the_turn_take_a_prompt_in() {
+    let mut claude = claude();
+    let events = claude.message(&tool_use(Some("task"), &["t1"]));
+    assert!(receptive(&events).is_empty());
+}
+
+#[test]
+fn a_message_without_a_tool_does_not_let_the_turn_take_a_prompt_in() {
+    let mut claude = claude();
+    let events = claude.message(&json!({
+        "type": "assistant",
+        "message": { "id": "m1", "content": [{ "type": "text", "text": "done" }] },
+    }));
+    assert!(receptive(&events).is_empty());
+}
+
+#[test]
+fn a_new_process_starts_with_no_tool_running() {
+    let mut claude = claude();
+    claude.message(&tool_use(None, &["t1"]));
+    claude.exited();
+    assert_eq!(receptive(&claude.message(&tool_use(None, &["t2"]))), [true]);
+}
+
+#[test]
+fn a_process_that_ends_during_a_turn_with_a_prompt_written_into_it_ends_the_turn() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    prompt(&mut claude, "p2", "also");
+    assert!(
+        !claude.between_turns_untaken(),
+        "not written again: the session sends it anew"
+    );
+    assert_eq!(claude.exited(), [AgentEvent::Exited]);
 }
 
 #[test]

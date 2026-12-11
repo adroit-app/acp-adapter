@@ -1,4 +1,5 @@
 {"taken":"p1"}
+{"receptive":true}
 {"session":"thr-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Looking at the test**"},"messageId":"rs-1"}}
 {"session":"thr-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\n\nIt is probably off by one."},"messageId":"rs-1"}}
 {"session":"thr-1","update":{"sessionUpdate":"plan","entries":[{"content":"Find the failing test","priority":"medium","status":"in_progress"},{"content":"Fix the off-by-one","priority":"medium","status":"pending"}]}}
