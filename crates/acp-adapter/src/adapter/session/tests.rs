@@ -1629,3 +1629,287 @@ fn an_async_question_has_a_titled_transcript_call_before_and_after_answering() {
     );
     assert!(answered.iter().any(|e| matches!(e, Effect::Update { update: SessionUpdate::ToolCallUpdate(call), .. } if call.fields.raw_output.is_some())));
 }
+
+// Prompts a running turn takes in: an agent that says it would take a prompt
+// into the turn in flight is handed the held prompts there and then.
+
+/// A session whose turn for "first" the agent took, with `held` held behind
+/// it.
+fn running(mut session: Session, held: &[&str]) -> (Session, PromptId) {
+    let first = session.prompt(RequestId(1), submit("first"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id: id.clone() });
+    for (n, prompt) in held.iter().enumerate() {
+        session.prompt(RequestId(2 + n as u64), submit(prompt));
+    }
+    (session, id)
+}
+
+fn steering(prompt: &str) -> Submit {
+    Submit {
+        steer: true,
+        ..submit(prompt)
+    }
+}
+
+fn withdrawn_prompts(effects: &[Effect]) -> Vec<PromptId> {
+    commands(effects)
+        .into_iter()
+        .flat_map(|command| match command {
+            AgentCommand::Withdraw { ids } => ids,
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_turn_that_takes_prompts_in_is_handed_every_held_prompt_in_order() {
+    let (mut session, _) = running(session(), &["second", "third"]);
+    let effects = session.agent(AgentEvent::Receptive(true));
+    let handed: Vec<String> = sent(&effects).into_iter().map(|(_, text)| text).collect();
+    assert_eq!(handed, ["second", "third"]);
+    assert_eq!(
+        session.held().iter().map(held_text).collect::<Vec<_>>(),
+        ["second", "third"],
+        "listed until the agent takes them"
+    );
+    assert!(
+        sent(&session.agent(AgentEvent::Receptive(true))).is_empty(),
+        "each is handed over once"
+    );
+}
+
+#[test]
+fn a_turn_whose_prompt_the_agent_has_not_taken_is_handed_nothing() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    session.prompt(RequestId(2), submit("second"));
+    assert!(sent(&session.agent(AgentEvent::Receptive(true))).is_empty());
+}
+
+#[test]
+fn a_prompt_sent_while_the_turn_takes_prompts_in_is_handed_over_at_once() {
+    let (mut session, _) = running(session(), &[]);
+    session.agent(AgentEvent::Receptive(true));
+    let effects = session.prompt(RequestId(2), submit("second"));
+    assert_eq!(sent(&effects)[0].1, "second");
+    assert_eq!(held_text(&session.held()[0]), "second");
+}
+
+#[test]
+fn a_prompt_sent_once_the_turn_stopped_taking_prompts_in_is_held() {
+    let (mut session, _) = running(session(), &[]);
+    session.agent(AgentEvent::Receptive(true));
+    session.agent(AgentEvent::Receptive(false));
+    let effects = session.prompt(RequestId(2), submit("second"));
+    assert!(sent(&effects).is_empty());
+    assert!(session.withdraw(&session.held()[0].id.clone()).is_some());
+}
+
+#[test]
+fn the_next_turn_starts_without_taking_prompts_in() {
+    let (mut session, _) = running(session(), &[]);
+    session.agent(AgentEvent::Receptive(true));
+    session.agent(ended());
+    let next = session.prompt(RequestId(2), submit("second"));
+    let (id, _) = sent(&next)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    let effects = session.prompt(RequestId(3), submit("third"));
+    assert!(sent(&effects).is_empty());
+}
+
+#[test]
+fn a_cancelled_turn_is_handed_nothing() {
+    let (mut session, _) = running(session(), &[]);
+    session.prompt(RequestId(2), steering("steer"));
+    assert!(sent(&session.agent(AgentEvent::Receptive(true))).is_empty());
+}
+
+#[test]
+fn a_handed_prompt_cannot_be_withdrawn() {
+    let (mut session, _) = running(session(), &["second"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (id, _) = sent(&handed)[0].clone();
+    assert!(session.withdraw(&id).is_none());
+}
+
+#[test]
+fn a_handed_prompt_the_agent_takes_leaves_the_queue_and_is_answered_with_the_turn() {
+    let (mut session, _) = running(session(), &["second"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (id, _) = sent(&handed)[0].clone();
+    let taken = session.agent(AgentEvent::Taken { id });
+    assert!(taken.contains(&Effect::QueueChanged));
+    assert!(session.held().is_empty());
+    assert!(
+        responses(&taken).is_empty(),
+        "v1 answers when the turn ends"
+    );
+
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [
+            (1, Outcome::Stopped(StopReason::EndTurn)),
+            (2, Outcome::Stopped(StopReason::EndTurn)),
+        ]
+    );
+    assert!(sent(&effects).is_empty());
+    assert!(!session.busy());
+}
+
+#[test]
+fn a_handed_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent_again() {
+    let (mut session, _) = running(session(), &["second", "third"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (second, _) = sent(&handed)[0].clone();
+
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(1, Outcome::Stopped(StopReason::EndTurn))]
+    );
+    assert!(sent(&effects).is_empty(), "the agent runs it by itself");
+    assert!(session.busy());
+
+    session.agent(AgentEvent::Taken { id: second });
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))]
+    );
+    assert!(session.busy(), "third is the agent's to run next");
+}
+
+#[test]
+fn a_keyed_prompt_taken_into_a_turn_is_not_run_again() {
+    let mut session = session();
+    let first = session.prompt(RequestId(1), submit("first"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.prompt(RequestId(2), keyed("second", "k"));
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (second, _) = sent(&handed)[0].clone();
+    session.agent(AgentEvent::Taken { id: second });
+    session.agent(ended());
+
+    let resent = session.prompt(RequestId(3), keyed("second", "k"));
+    assert!(sent(&resent).is_empty());
+    assert_eq!(
+        responses(&resent),
+        [(3, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[test]
+fn a_keyed_prompt_resent_after_the_turn_took_it_in_is_answered_with_that_turn() {
+    let mut session = session();
+    let first = session.prompt(RequestId(1), submit("first"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.prompt(RequestId(2), keyed("second", "k"));
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (second, _) = sent(&handed)[0].clone();
+    session.agent(AgentEvent::Taken { id: second });
+
+    let resent = session.prompt(RequestId(3), keyed("second", "k"));
+    assert!(sent(&resent).is_empty());
+    assert!(responses(&resent).is_empty(), "answered when the turn ends");
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [
+            (1, Outcome::Stopped(StopReason::EndTurn)),
+            (2, Outcome::Stopped(StopReason::EndTurn)),
+            (3, Outcome::Stopped(StopReason::EndTurn)),
+        ]
+    );
+}
+
+#[test]
+fn cancel_withdraws_the_handed_prompts_from_the_agent_and_drops_them() {
+    let (mut session, _) = running(session(), &["second"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (second, _) = sent(&handed)[0].clone();
+
+    let effects = session.cancel();
+    assert_eq!(withdrawn_prompts(&effects), [second]);
+    let commands = commands(&effects);
+    assert!(
+        commands
+            .iter()
+            .position(|c| matches!(c, AgentCommand::Withdraw { .. }))
+            < commands.iter().position(|c| *c == AgentCommand::Interrupt),
+        "withdrawn before the interrupt ends the agent's turn"
+    );
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::Cancelled))]
+    );
+    assert!(session.held().is_empty());
+
+    let ended = session.agent(ended());
+    assert!(sent(&ended).is_empty());
+    assert!(!session.busy());
+}
+
+#[test]
+fn a_steering_prompt_goes_ahead_of_the_handed_prompts() {
+    let (mut session, _) = running(session(), &["second"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (second, _) = sent(&handed)[0].clone();
+
+    let effects = session.prompt(RequestId(3), steering("steer"));
+    assert_eq!(withdrawn_prompts(&effects), [second]);
+    assert_eq!(
+        session.held().iter().map(held_text).collect::<Vec<_>>(),
+        ["steer", "second"]
+    );
+
+    let ended = session.agent(ended());
+    assert_eq!(sent(&ended)[0].1, "steer");
+}
+
+#[test]
+fn handed_prompts_are_sent_again_after_an_agent_that_exits_mid_turn() {
+    let (mut session, _) = running(session(), &["second"]);
+    session.agent(AgentEvent::Receptive(true));
+
+    let effects = session.agent(AgentEvent::Exited);
+    assert_eq!(sent(&effects)[0].1, "second");
+}
+
+#[test]
+fn v2_a_handed_prompt_is_answered_and_told_as_inserted_when_the_agent_takes_it() {
+    let (mut session, _) = running(v2(), &["second"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let (id, _) = sent(&handed)[0].clone();
+
+    let taken = session.agent(AgentEvent::Taken { id: id.clone() });
+    assert_eq!(responses(&taken), [(2, Outcome::Inserted(id.clone()))]);
+    assert!(taken.contains(&Effect::Inserted {
+        id,
+        prompt: text("second"),
+    }));
+    assert!(states(&taken).is_empty(), "the turn goes on");
+
+    let effects = session.agent(ended());
+    assert_eq!(
+        states(&effects),
+        [Activity::Idle(Ending::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[test]
+fn v2_a_handed_prompt_the_turn_did_not_take_keeps_the_session_running() {
+    let (mut session, _) = running(v2(), &["second"]);
+    session.agent(AgentEvent::Receptive(true));
+    let effects = session.agent(ended());
+    assert_eq!(
+        states(&effects),
+        [
+            Activity::Idle(Ending::Stopped(StopReason::EndTurn)),
+            Activity::Running
+        ]
+    );
+}

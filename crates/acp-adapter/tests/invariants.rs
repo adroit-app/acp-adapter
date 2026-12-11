@@ -2,7 +2,7 @@
 //! asks and what an agent does, driven by a seeded generator so that a
 //! failure reproduces.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use acp_adapter::acp::v1::schema::{
     ContentBlock, PermissionOption, PermissionOptionKind, SessionId, StopReason, ToolCallUpdate,
@@ -42,6 +42,11 @@ struct Ledger {
     /// client nor withdrawn.
     on_client: HashSet<AskId>,
     in_flight: Option<PromptId>,
+    /// Prompts handed to the agent during the turn in flight that it has not
+    /// taken; it runs them, in order, after that turn.
+    handed: VecDeque<PromptId>,
+    /// Whether the agent last said it would take prompts into its turn.
+    receptive: bool,
     turns_started: u32,
     turns_ended: u32,
     /// v2: whether the session said its foreground work runs.
@@ -58,15 +63,29 @@ impl Ledger {
                 }
                 Effect::Agent(AgentCommand::Prompt { id, .. }) => {
                     assert!(
-                        self.in_flight.is_none(),
-                        "a prompt was sent while another turn ran"
-                    );
-                    assert!(
                         !self.taken.contains(&id),
                         "prompt {id} ran again after the agent took it"
                     );
-                    self.in_flight = Some(id);
-                    self.turns_started += 1;
+                    match &self.in_flight {
+                        Some(running) => {
+                            assert!(
+                                self.receptive && self.taken.contains(running),
+                                "a prompt was sent while another turn ran"
+                            );
+                            self.handed.push_back(id);
+                        }
+                        None => {
+                            self.in_flight = Some(id);
+                            self.turns_started += 1;
+                        }
+                    }
+                }
+                Effect::Agent(AgentCommand::Withdraw { ids }) => {
+                    for id in ids {
+                        let at = self.handed.iter().position(|handed| *handed == id);
+                        assert!(at.is_some(), "{id} was withdrawn but never handed over");
+                        self.handed.remove(at.unwrap());
+                    }
                 }
                 Effect::Agent(AgentCommand::Answer { ask, .. }) => {
                     self.open_asks.remove(&ask);
@@ -100,12 +119,20 @@ impl Ledger {
         }
     }
 
-    /// The turn in flight is over, and with it what it asked.
-    fn ended(&mut self) {
+    /// The turn in flight is over, and with it what it asked. The agent runs
+    /// what it was handed next, unless it exited and lost it.
+    fn ended(&mut self, exited: bool) {
         if self.in_flight.take().is_some() {
             self.turns_ended += 1;
         }
         self.open_asks.clear();
+        self.receptive = false;
+        if exited {
+            self.handed.clear();
+        } else if let Some(next) = self.handed.pop_front() {
+            self.in_flight = Some(next);
+            self.turns_started += 1;
+        }
     }
 }
 
@@ -134,7 +161,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
     let mut ledger = Ledger::default();
     let mut asks = 0u64;
     for _ in 0..steps {
-        let effects = match rng.next(10) {
+        let effects = match rng.next(11) {
             0..=2 => {
                 let request = ledger.requests;
                 ledger.requests += 1;
@@ -187,6 +214,11 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 None => Vec::new(),
             },
             7 => match ledger.in_flight.clone() {
+                Some(running) if ledger.taken.contains(&running) && !ledger.handed.is_empty() => {
+                    let id = ledger.handed.pop_front().unwrap();
+                    ledger.taken.insert(id.clone());
+                    session.agent(AgentEvent::Taken { id })
+                }
                 Some(id) => {
                     ledger.taken.insert(id.clone());
                     session.agent(AgentEvent::Taken { id })
@@ -194,14 +226,21 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 None => Vec::new(),
             },
             8 => {
-                ledger.ended();
+                ledger.ended(false);
                 session.agent(AgentEvent::TurnEnded {
                     stop: StopReason::EndTurn,
                 })
             }
-            _ => {
-                ledger.ended();
+            9 => {
+                ledger.ended(true);
                 session.agent(AgentEvent::Exited)
+            }
+            _ => {
+                let open = rng.next(2) == 0;
+                if ledger.in_flight.is_some() {
+                    ledger.receptive = open;
+                }
+                session.agent(AgentEvent::Receptive(open))
             }
         };
         ledger.take(effects);
@@ -210,7 +249,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
     let effects = session.cancel();
     ledger.take(effects);
     while session.busy() {
-        ledger.ended();
+        ledger.ended(false);
         let effects = session.agent(AgentEvent::TurnEnded {
             stop: StopReason::EndTurn,
         });

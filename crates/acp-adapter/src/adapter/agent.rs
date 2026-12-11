@@ -50,6 +50,11 @@ pub enum AgentCommand {
     },
     /// Stop the turn in flight.
     Interrupt,
+    /// Forget these prompts, written during the turn in flight and not yet
+    /// taken: they are not to run. Sent just before [`AgentCommand::Interrupt`],
+    /// so an agent that drops what it holds when interrupted, as Claude Code
+    /// does, does not write them again.
+    Withdraw { ids: Vec<PromptId> },
     /// The answer to a question the agent asked.
     Answer { ask: AskId, answer: Answer },
     /// Set one of the config options the agent offers; answered with
@@ -76,6 +81,11 @@ pub enum AgentEvent {
     /// The agent took the prompt: it is now part of the conversation and its
     /// turn runs.
     Taken { id: PromptId },
+    /// Whether a prompt written from now on would be taken into the turn in
+    /// flight at the agent's next step, as Claude Code takes a message
+    /// written while one of its tools runs. Told only by agents that do so;
+    /// a turn starts without it.
+    Receptive(bool),
     /// Something for the client to see, on the session or on one of its
     /// subagents' sessions.
     Update {

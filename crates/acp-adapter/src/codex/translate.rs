@@ -514,6 +514,8 @@ impl Codex {
                 self.interrupting = true;
                 self.interrupt(&mut step);
             }
+            // Never taking prompts into a turn, it is handed none to withdraw.
+            AgentCommand::Withdraw { .. } => {}
             AgentCommand::SetConfigOption {
                 change,
                 config,

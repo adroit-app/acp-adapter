@@ -42,6 +42,13 @@ re-encoded. A linked file that is not such an image, cannot be read within a
 few seconds or is larger reaches Claude Code as an `@path` mention, as any
 linked file does.
 
+Claude Code takes prompts in during a turn: the prompts held while it runs
+one of the turn's own tools are written to it then, and it takes them in
+with the tool's results, as it takes a message typed in its own terminal
+while it works. A turn that runs no further tool takes them when it ends.
+A subagent's tools do not count: what the turn takes in goes to the turn
+itself.
+
 ## What the client sees
 
 - The agent's text and the thinking it writes out, as they stream. Thinking

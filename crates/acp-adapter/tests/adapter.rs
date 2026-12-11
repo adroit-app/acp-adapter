@@ -238,7 +238,7 @@ impl Backend for Scripted {
                             stop: StopReason::EndTurn,
                         });
                     }
-                    AgentCommand::Interrupt => {}
+                    AgentCommand::Interrupt | AgentCommand::Withdraw { .. } => {}
                     AgentCommand::SetConfigOption { change, value, .. } => {
                         let level = value.as_value_id().map(|id| id.0.to_string());
                         let _ = events.send(AgentEvent::ConfigOptions {

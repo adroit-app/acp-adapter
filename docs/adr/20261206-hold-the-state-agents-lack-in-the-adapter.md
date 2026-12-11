@@ -1,6 +1,8 @@
 # Hold the state agents lack in the adapter
 
-Status: Accepted
+Status: Accepted. Its consequence that prompts are written to an agent one at a
+time, when the previous turn has ended, is superseded by
+20261211-hand-held-prompts-to-a-running-turn-that-takes-them-in.md.
 
 ## Context
 

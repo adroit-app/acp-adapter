@@ -219,7 +219,9 @@ impl Translation {
                         error: "the session is not open".into(),
                     });
                 }
-                AgentCommand::Interrupt | AgentCommand::Answer { .. } => {}
+                AgentCommand::Interrupt
+                | AgentCommand::Answer { .. }
+                | AgentCommand::Withdraw { .. } => {}
             }
             return step;
         };
@@ -235,6 +237,8 @@ impl Translation {
                 "jsonrpc": "2.0", "method": "session/cancel",
                 "params": { "sessionId": session.0 },
             })),
+            // Never taking prompts into a turn, it is handed none to withdraw.
+            AgentCommand::Withdraw { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 if let Some((id, form)) = self.asks.remove(&ask) {
                     if form {
