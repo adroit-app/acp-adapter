@@ -1100,11 +1100,17 @@ impl Session {
         if self.v2() {
             effects.push(Effect::State(Activity::Idle(ending)));
         }
-        if let Some(next) = self.handed.pop_front() {
+        if signed_out {
+            // Nothing runs before the sign-in, what the agent was handed
+            // included.
+            for prompt in self.take_back(effects).into_iter().rev() {
+                self.held.push_front(prompt);
+            }
+            self.paused = true;
+        } else if let Some(next) = self.handed.pop_front() {
             // The agent has it and runs it next by itself.
             self.run(next, effects);
-        } else if signed_out {
-            self.paused = true;
+            effects.push(Effect::QueueChanged);
         } else if let Some(next) = self.held.pop_front() {
             self.send(next, effects);
             effects.push(Effect::QueueChanged);

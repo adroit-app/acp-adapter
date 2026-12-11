@@ -97,7 +97,10 @@ runs as the agent's next turn, ahead of the prompts still held.
 
 `session/cancel` stops the turn in flight and drops every held prompt, those
 handed to the agent included. A steering prompt runs ahead of the prompts
-handed to the agent, which are held again behind it.
+handed to the agent, which are held again behind it. A turn that ends
+because the agent needs a sign-in takes the prompts handed to it back too:
+they are held again, and with every held prompt wait for the next prompt
+the client sends.
 
 ## `_acp-adapter/session/idle`
 

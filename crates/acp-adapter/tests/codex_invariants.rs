@@ -94,6 +94,26 @@ impl Server {
                     json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": turn } } }),
                 ]
             }
+            Some("turn/steer") => {
+                let running = self.turn.clone();
+                // Every third turn refuses to be steered, as one Codex cannot
+                // steer does.
+                match running {
+                    Some(turn)
+                        if request["params"]["expectedTurnId"] == turn.as_str()
+                            && !self.turns.is_multiple_of(3) =>
+                    {
+                        vec![
+                            json!({ "id": id, "result": { "turnId": turn } }),
+                            json!({ "method": "item/started", "params": { "threadId": "thr-1", "turnId": turn,
+                                "item": { "type": "userMessage", "id": format!("u-{id}"), "clientId": request["params"]["clientUserMessageId"], "content": [] } } }),
+                        ]
+                    }
+                    _ => vec![
+                        json!({ "id": id, "error": { "code": -32600, "message": "not steerable" } }),
+                    ],
+                }
+            }
             Some("turn/interrupt") => {
                 let mut told = vec![json!({ "id": id, "result": {} })];
                 if self.turn.as_deref() == request["params"]["turnId"].as_str() {
@@ -112,6 +132,13 @@ struct Ledger {
     answered: HashMap<u64, u32>,
     taken: HashSet<PromptId>,
     in_flight: Option<PromptId>,
+    /// Prompts handed to the turn in flight that Codex has not taken, which
+    /// run as the next turns.
+    handed: VecDeque<PromptId>,
+    /// Prompts Codex took into a running turn, and those handed that ran
+    /// as the next turn instead.
+    steered: u32,
+    ran_next: u32,
     turns_started: u32,
     turns_ended: u32,
     asks: Vec<AskId>,
@@ -134,14 +161,27 @@ impl Rig {
                     *self.ledger.answered.entry(request.0).or_default() += 1;
                 }
                 Effect::Agent(command) => {
-                    if let AgentCommand::Prompt { id, .. } = &command {
-                        assert!(
-                            !self.ledger.taken.contains(id),
-                            "prompt {id} ran again after it was taken"
-                        );
-                        assert!(self.ledger.in_flight.is_none(), "two turns at once");
-                        self.ledger.in_flight = Some(id.clone());
-                        self.ledger.turns_started += 1;
+                    match &command {
+                        AgentCommand::Prompt { id, .. } => {
+                            assert!(
+                                !self.ledger.taken.contains(id),
+                                "prompt {id} ran again after it was taken"
+                            );
+                            if let Some(running) = &self.ledger.in_flight {
+                                assert!(
+                                    self.ledger.taken.contains(running),
+                                    "{id} handed to a turn Codex had not taken"
+                                );
+                                self.ledger.handed.push_back(id.clone());
+                            } else {
+                                self.ledger.in_flight = Some(id.clone());
+                                self.ledger.turns_started += 1;
+                            }
+                        }
+                        AgentCommand::Withdraw { ids } => {
+                            self.ledger.handed.retain(|handed| !ids.contains(handed));
+                        }
+                        _ => {}
                     }
                     let step = self.codex.command(command);
                     self.server.receive(step.send);
@@ -158,7 +198,11 @@ impl Rig {
     fn event(&mut self, event: AgentEvent) -> Vec<Effect> {
         match &event {
             AgentEvent::Taken { id } => {
-                self.ledger.taken.insert(id.clone());
+                assert!(self.ledger.taken.insert(id.clone()), "{id} taken twice");
+                if let Some(at) = self.ledger.handed.iter().position(|handed| handed == id) {
+                    self.ledger.handed.remove(at);
+                    self.ledger.steered += 1;
+                }
             }
             AgentEvent::TurnEnded { .. }
             | AgentEvent::TurnFailed { .. }
@@ -168,6 +212,12 @@ impl Rig {
                     self.ledger.turns_ended += 1;
                 }
                 self.ledger.asks.clear();
+                // A prompt handed to the turn and not taken runs next.
+                if let Some(next) = self.ledger.handed.pop_front() {
+                    self.ledger.in_flight = Some(next);
+                    self.ledger.turns_started += 1;
+                    self.ledger.ran_next += 1;
+                }
             }
             _ => {}
         }
@@ -210,7 +260,7 @@ fn rig() -> Rig {
     }
 }
 
-fn run(seed: u64, steps: usize) -> (u32, usize) {
+fn run(seed: u64, steps: usize) -> (u32, usize, u32, u32) {
     let mut rng = Lcg(seed);
     let mut rig = rig();
     for _ in 0..steps {
@@ -309,18 +359,30 @@ fn run(seed: u64, steps: usize) -> (u32, usize) {
         rig.server.approvals.is_empty(),
         "seed {seed}: every approval is answered or settled"
     );
-    (rig.ledger.turns_started, rig.server.answered.len())
+    (
+        rig.ledger.turns_started,
+        rig.server.answered.len(),
+        rig.ledger.steered,
+        rig.ledger.ran_next,
+    )
 }
 
 #[test]
 fn every_request_is_answered_once_every_turn_ends_and_every_approval_closes_with_codex() {
-    let (mut turns, mut approvals) = (0, 0);
+    let (mut turns, mut approvals, mut steered, mut ran_next) = (0, 0, 0, 0);
     for seed in 0..300 {
-        let (ran, answered) = run(seed, 200);
+        let (ran, answered, joined, next) = run(seed, 200);
         turns += ran;
         approvals += answered;
+        steered += joined;
+        ran_next += next;
     }
     // The runs exercised what they claim to.
     assert!(turns > 1000, "{turns} turns");
     assert!(approvals > 100, "{approvals} approvals answered");
+    assert!(steered > 100, "{steered} prompts steered into a turn");
+    assert!(
+        ran_next > 100,
+        "{ran_next} handed prompts ran as the next turn"
+    );
 }

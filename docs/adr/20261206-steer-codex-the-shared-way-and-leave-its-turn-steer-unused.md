@@ -1,6 +1,8 @@
 # Steer Codex the shared way, and leave its turn/steer unused
 
-Status: Accepted
+Status: Accepted. Its decision that `turn/steer` is not used is superseded by
+20261211-take-held-prompts-into-a-codex-turn-with-its-turn-steer.md; a
+steering prompt still goes the shared way.
 
 ## Context
 

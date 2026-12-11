@@ -1,4 +1,5 @@
 {"taken":"p1"}
+{"receptive":true}
 {"session":"thr-1","update":{"sessionUpdate":"tool_call","toolCallId":"collab-1","title":"Find why the build is slow","name":"collabAgentToolCall","kind":"think","status":"in_progress","rawInput":{"tool":"spawnAgent","prompt":"Find why the build is slow\nLook at build.rs first.","model":"gpt-5.5-mini","receiverThreadIds":[]},"_meta":{"acpAdapter":{"startedAt":1796489640000}}}}
 {"session":"thr-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"collab-1","kind":"think","status":"completed","title":"Find why the build is slow","locations":[],"rawInput":{"tool":"spawnAgent","prompt":"Find why the build is slow\nLook at build.rs first.","model":"gpt-5.5-mini","receiverThreadIds":["thr-child"]},"rawOutput":{"agentsStates":{"thr-child":{"status":"running","message":null}}},"_meta":{"acpAdapter":{"startedAt":1796489640000,"endedAt":1796489640200}}}}
 {"session":"thr-1","update":{"sessionUpdate":"subagent_update","sessionId":"thr-child","title":"Find why the build is slow","description":"gpt-5.5-mini","cwd":"/work"}}

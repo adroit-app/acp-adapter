@@ -1782,6 +1782,35 @@ fn a_handed_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent
 }
 
 #[test]
+fn a_handed_prompt_that_becomes_the_next_turn_leaves_the_queue() {
+    let (mut session, _) = running(session(), &["second"]);
+    session.agent(AgentEvent::Receptive(true));
+    let effects = session.agent(ended());
+    assert!(effects.contains(&Effect::QueueChanged));
+    assert!(session.held().is_empty());
+}
+
+#[test]
+fn a_turn_that_needs_a_sign_in_takes_back_the_handed_prompts_and_holds_them() {
+    let (mut session, _) = running(session(), &["second", "third"]);
+    let handed = session.agent(AgentEvent::Receptive(true));
+    let ids: Vec<PromptId> = sent(&handed).into_iter().map(|(id, _)| id).collect();
+    let effects = session.agent(AgentEvent::SignInRequired {
+        error: "signed out".into(),
+    });
+    assert_eq!(withdrawn_prompts(&effects), ids);
+    assert!(sent(&effects).is_empty(), "nothing runs before a sign-in");
+    assert_eq!(
+        session.held().iter().map(held_text).collect::<Vec<_>>(),
+        ["second", "third"]
+    );
+    assert!(
+        session.withdraw(&ids[0]).is_some(),
+        "held again, and withdrawable"
+    );
+}
+
+#[test]
 fn a_keyed_prompt_taken_into_a_turn_is_not_run_again() {
     let mut session = session();
     let first = session.prompt(RequestId(1), submit("first"));
