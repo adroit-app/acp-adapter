@@ -115,6 +115,12 @@ pub enum Effect {
         session: SessionId,
         update: SessionUpdate,
     },
+    /// v2: tell the client of an update only ACP v2 carries.
+    #[cfg(feature = "v2")]
+    V2Update {
+        session: SessionId,
+        update: agent_client_protocol::v2::schema::SessionUpdate,
+    },
     /// Ask the client a question the agent waits on.
     Ask { ask: AskId, question: Question },
     /// Withdraw a question asked of the client that nothing waits on any
@@ -1039,6 +1045,12 @@ impl Session {
             AgentEvent::Update { session, update } => {
                 if let Some((session, update)) = self.route(session, update) {
                     effects.push(Effect::Update { session, update });
+                }
+            }
+            #[cfg(feature = "v2")]
+            AgentEvent::V2Update { session, update } => {
+                if self.v2() {
+                    effects.push(Effect::V2Update { session, update });
                 }
             }
             AgentEvent::TurnEnded { stop } => {

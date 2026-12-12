@@ -152,6 +152,13 @@ pub enum AgentEvent {
         session: SessionId,
         update: SessionUpdate,
     },
+    /// v2: something for the client to see that only ACP v2 carries, on the
+    /// session or on one of its subagents' sessions. A v1 client is not told.
+    #[cfg(feature = "v2")]
+    V2Update {
+        session: SessionId,
+        update: agent_client_protocol::v2::schema::SessionUpdate,
+    },
     /// The turn in flight ended.
     TurnEnded { stop: StopReason },
     /// The turn in flight failed.

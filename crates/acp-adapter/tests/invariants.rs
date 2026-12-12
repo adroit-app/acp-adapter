@@ -158,7 +158,7 @@ impl Ledger {
                 }
                 Effect::State(_) => self.foreground = true,
                 #[cfg(feature = "v2")]
-                Effect::Background => {}
+                Effect::Background | Effect::V2Update { .. } => {}
             }
         }
     }

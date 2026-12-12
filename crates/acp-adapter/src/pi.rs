@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::SessionId;
 use crate::adapter::{
-    Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
+    Adapter, AgentInfo, AgentLink, Backend, HistoryEntry, ListQuery, Open, Opened, SessionPage,
 };
 use crate::links::{self, Images};
 use tokio::sync::mpsc;
@@ -240,7 +240,15 @@ impl Backend for PiBackend {
                     commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
-                history: history.map(|history| history.updates).unwrap_or_default(),
+                history: history
+                    .map(|history| {
+                        history
+                            .updates
+                            .into_iter()
+                            .map(HistoryEntry::from)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 // Pi does not record the ids prompts were sent under.
                 prompts: Vec::new(),
                 session_id: Some(SessionId::new(opened.ready.id)),

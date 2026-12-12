@@ -29,7 +29,8 @@ use crate::acp::v1::schema::{
     AuthMethod, AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
 };
 use crate::adapter::{
-    Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
+    Adapter, AgentEvent, AgentInfo, AgentLink, Backend, HistoryEntry, ListQuery, Open, Opened,
+    SessionPage,
 };
 use crate::command::{Env, LoginCommand};
 use crate::links::{self, Images};
@@ -538,7 +539,11 @@ impl Backend for ClaudeBackend {
                     commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
-                history: history.updates,
+                history: history
+                    .updates
+                    .into_iter()
+                    .map(HistoryEntry::from)
+                    .collect(),
                 prompts: history.prompts,
                 // Claude Code takes the id the adapter proposes.
                 session_id: None,

@@ -404,6 +404,17 @@ impl Backend for Scripted {
                             ),
                         });
                     }
+                    if text == "timed" {
+                        let _ = events.send(AgentEvent::V2Update {
+                            session: session.clone(),
+                            update: serde_json::from_value(serde_json::json!({
+                                "sessionUpdate": "agent_message",
+                                "messageId": format!("reply-{id}"),
+                                "_meta": { "acpAdapter": { "at": 1 } },
+                            }))
+                            .unwrap(),
+                        });
+                    }
                     if text == "ask" {
                         let _ = events.send(AgentEvent::Asked {
                             ask: AskId("a1".into()),
@@ -2530,4 +2541,38 @@ async fn many_stale_initial_values_do_not_recurse_on_the_actors_stack() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_update_only_v2_carries_is_told_and_replayed() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "timed"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let timed: Vec<&Value> = seen
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_message")
+        .collect();
+    assert_eq!(timed.len(), 2, "told, then replayed: {seen:#?}");
+    assert!(
+        timed
+            .iter()
+            .all(|update| update["_meta"]["acpAdapter"]["at"] == 1),
+        "{seen:#?}"
+    );
 }

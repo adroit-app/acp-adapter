@@ -137,7 +137,7 @@ pub struct Opened {
     pub link: AgentLink,
     /// The session's history, replayed to the client on `session/load` and
     /// `session/fork`.
-    pub history: Vec<(SessionId, SessionUpdate)>,
+    pub history: Vec<HistoryEntry>,
     /// The ids of the prompts the history holds.
     pub prompts: Vec<PromptId>,
     /// The id the agent gave a new session, for an agent that names its
@@ -147,6 +147,28 @@ pub struct Opened {
     /// The config options the agent offers the session, which the client
     /// sets with `session/set_config_option`.
     pub config_options: Vec<SessionConfigOption>,
+}
+
+/// One entry of an opened session's history, in the order it happened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryEntry {
+    /// An update on the session or on one of its subagents' sessions.
+    Update {
+        session: SessionId,
+        update: SessionUpdate,
+    },
+    /// v2: an update only ACP v2 carries; a v1 client is not told.
+    #[cfg(feature = "v2")]
+    V2Update {
+        session: SessionId,
+        update: agent_client_protocol::v2::schema::SessionUpdate,
+    },
+}
+
+impl From<(SessionId, SessionUpdate)> for HistoryEntry {
+    fn from((session, update): (SessionId, SessionUpdate)) -> Self {
+        Self::Update { session, update }
+    }
 }
 
 /// An agent behind the adapter.
@@ -1048,12 +1070,14 @@ impl<B: Backend> State<B> {
         session.offer(config_options.clone());
         session.remember(opened.prompts);
         let mut history = Vec::new();
-        for (session_of, update) in opened.history {
+        for entry in opened.history {
+            let event = match entry {
+                HistoryEntry::Update { session, update } => AgentEvent::Update { session, update },
+                #[cfg(feature = "v2")]
+                HistoryEntry::V2Update { .. } => continue,
+            };
             // History goes through the same routing as live updates.
-            for effect in session.agent(AgentEvent::Update {
-                session: session_of,
-                update,
-            }) {
+            for effect in session.agent(event) {
                 if let Effect::Update { session, update } = effect {
                     history.push((session, update));
                 }
@@ -1231,7 +1255,7 @@ impl<B: Backend> State<B> {
             // v2 only.
             Effect::Inserted { .. } | Effect::State(_) => Ok(()),
             #[cfg(feature = "v2")]
-            Effect::Background => Ok(()),
+            Effect::Background | Effect::V2Update { .. } => Ok(()),
             Effect::Update { session, update } => self
                 .cx
                 .send_notification(SessionNotification::new(session, update)),

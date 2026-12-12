@@ -34,8 +34,8 @@ use crate::adapter::ext::{
     TuiRequest, TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
-    Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
-    revision_meta, sign_in, spawn_open_with_permissions,
+    Aborting, AgentLink, Backend, Done, GivenUp, HistoryEntry, Open, choice_elicitation,
+    offered_auth_methods, revision_meta, sign_in, spawn_open_with_permissions,
 };
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
@@ -1168,9 +1168,14 @@ impl<B: Backend> State<B> {
             }
         });
         let mut history = Vec::new();
-        for (session, update) in &opened.history {
-            if let Some(update) = convert::update(update) {
-                retain(&mut history, session.clone(), update);
+        for entry in opened.history {
+            match entry {
+                HistoryEntry::Update { session, update } => {
+                    if let Some(update) = convert::update(&update) {
+                        retain(&mut history, session, update);
+                    }
+                }
+                HistoryEntry::V2Update { session, update } => retain(&mut history, session, update),
             }
         }
         self.sessions.insert(
@@ -1503,6 +1508,7 @@ impl<B: Backend> State<B> {
                 Some(update) => self.said(id, session, update),
                 None => Ok(()),
             },
+            Effect::V2Update { session, update } => self.said(id, session, update),
             Effect::Agent(command) => {
                 if let Some(live) = self.sessions.get(id) {
                     let _ = live.commands.send(command);

@@ -12,7 +12,7 @@ use acp_adapter::acp::v1::schema::{
 };
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, HistoryEntry, Open, Opened,
 };
 use tokio::sync::mpsc;
 
@@ -56,18 +56,27 @@ impl Backend for Forking {
         let session = open.session_id.clone();
         let history = match open.fork {
             Some(_) => vec![
-                (
-                    session.clone(),
-                    SessionUpdate::UserMessageChunk(
+                HistoryEntry::Update {
+                    session: session.clone(),
+                    update: SessionUpdate::UserMessageChunk(
                         ContentChunk::new("earlier".into()).message_id(MessageId::new("m1")),
                     ),
-                ),
-                (
-                    session.clone(),
-                    SessionUpdate::AgentMessageChunk(
+                },
+                #[cfg(feature = "v2")]
+                HistoryEntry::V2Update {
+                    session: session.clone(),
+                    update: serde_json::from_value(serde_json::json!({
+                        "sessionUpdate": "user_message", "messageId": "m1",
+                        "_meta": { "acpAdapter": { "at": 1 } },
+                    }))
+                    .unwrap(),
+                },
+                HistoryEntry::Update {
+                    session: session.clone(),
+                    update: SessionUpdate::AgentMessageChunk(
                         ContentChunk::new("copied answer".into()).message_id(MessageId::new("m2")),
                     ),
-                ),
+                },
             ],
             None => Vec::new(),
         };
@@ -349,13 +358,15 @@ mod v2 {
             kinds,
             [
                 (forked.as_str(), "user_message_chunk"),
+                (forked.as_str(), "user_message"),
                 (forked.as_str(), "agent_message_chunk"),
                 (forked.as_str(), "replay_complete"),
                 (forked.as_str(), "state_update"),
             ],
             "{seen:#?}"
         );
-        assert_eq!(seen[3].1["state"], "idle");
+        assert_eq!(seen[1].1["_meta"]["acpAdapter"]["at"], 1);
+        assert_eq!(seen[4].1["state"], "idle");
     }
 
     #[tokio::test]

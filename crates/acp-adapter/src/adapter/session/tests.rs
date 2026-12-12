@@ -2331,3 +2331,45 @@ fn a_kept_prompt_the_agent_takes_ahead_of_the_one_after_it_is_its_turn() {
         [(2, Outcome::Stopped(StopReason::EndTurn))]
     );
 }
+
+#[cfg(feature = "v2")]
+fn message_time() -> agent_client_protocol::v2::schema::SessionUpdate {
+    serde_json::from_value(serde_json::json!({
+        "sessionUpdate": "user_message", "messageId": "m1",
+        "_meta": { "acpAdapter": { "at": 1 } },
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_update_only_v2_carries_is_told_a_v2_client() {
+    let mut live = Session::new(
+        SessionId::new("s"),
+        ClientView {
+            protocol: Protocol::V2,
+            ..ClientView::default()
+        },
+    );
+    let effects = live.agent(AgentEvent::V2Update {
+        session: SessionId::new("s"),
+        update: message_time(),
+    });
+    assert_eq!(
+        effects,
+        [Effect::V2Update {
+            session: SessionId::new("s"),
+            update: message_time(),
+        }]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_update_only_v2_carries_is_not_told_a_v1_client() {
+    let effects = session().agent(AgentEvent::V2Update {
+        session: SessionId::new("s"),
+        update: message_time(),
+    });
+    assert_eq!(effects, []);
+}
