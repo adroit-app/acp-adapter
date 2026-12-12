@@ -1,3 +1,4 @@
+{"turn":"began","at":1796489641007}
 {"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix the failing test"},"messageId":"p1"}}
 {"session":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Off-by-one, probably."},"messageId":"msg_1/thinking"}}
 {"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Running the tests."},"messageId":"msg_1"}}
@@ -7,4 +8,5 @@
 {"session":"s1","update":{"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed","summary":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context. The tests were fixed."}]}}
 {"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Thanks"},"messageId":"p2"}}
 {"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You're welcome."},"messageId":"msg_2"}}
+{"turn":"ended","ending":null,"at":1796489649063}
 {"prompts":["p1","p2"]}

@@ -3,13 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::acp::v1::schema::StopReason;
 use crate::acp::v1::schema::{
     ContentBlock, ContentChunk, ImageContent, MessageId, SessionId, SessionInfo, SessionUpdate,
 };
-use crate::adapter::{AgentEvent, ListQuery, PromptId, SessionPage};
+use crate::adapter::{AgentEvent, Ending, HistoryEntry, ListQuery, PromptId, SessionPage};
 use serde_json::Value;
 
-use crate::claude::translate::Claude;
+use crate::claude::translate::{Claude, millis};
 
 /// The environment variable that names Claude Code's configuration
 /// directory.
@@ -78,23 +79,91 @@ pub fn find(config: &Path, cwd: &Path, session: &str) -> Option<PathBuf> {
 /// A transcript read back.
 #[derive(Debug, Default, PartialEq)]
 pub struct History {
-    pub updates: Vec<(SessionId, SessionUpdate)>,
+    pub entries: Vec<HistoryEntry>,
     /// The ids of the user's prompts, which are the ids they were sent under.
     pub prompts: Vec<PromptId>,
 }
 
+impl History {
+    /// The updates told, without the turns they fall in.
+    pub fn updates(&self) -> impl Iterator<Item = (&SessionId, &SessionUpdate)> {
+        self.entries.iter().filter_map(|entry| match entry {
+            HistoryEntry::Update { session, update } => Some((session, update.as_ref())),
+            _ => None,
+        })
+    }
+}
+
+/// The turn a transcript is in as it is read.
+#[derive(Default)]
+struct Turn {
+    open: bool,
+    /// How the turn ends if nothing follows: the model's last stop, and when.
+    ending: Option<(Ending, Option<u64>)>,
+    /// When the latest entry was written.
+    last: Option<u64>,
+}
+
+impl Turn {
+    /// A prompt: it begins a turn, unless the model is still at work on
+    /// the open one and takes it there.
+    fn begin(&mut self, history: &mut History, at: Option<u64>) {
+        if !self.open || self.ending.is_some() {
+            self.end(history);
+            self.open = true;
+            history.entries.push(HistoryEntry::TurnBegan { at });
+        }
+    }
+
+    /// The model stopped: the turn ends here, unless it goes on.
+    fn stopped(&mut self, stop: StopReason, at: Option<u64>) {
+        if self.open {
+            self.ending = Some((Ending::Stopped(stop), at));
+        }
+    }
+
+    /// Ends the open turn as it stands, at `at` when given.
+    fn end_at(&mut self, history: &mut History, at: Option<u64>) {
+        if let Some((_, end)) = &mut self.ending
+            && at.is_some()
+        {
+            *end = at;
+        }
+        self.end(history);
+    }
+
+    fn end(&mut self, history: &mut History) {
+        if !std::mem::take(&mut self.open) {
+            return;
+        }
+        let (ending, at) = match self.ending.take() {
+            Some((ending, at)) => (Some(ending), at),
+            None => (None, self.last),
+        };
+        history.entries.push(HistoryEntry::TurnEnded { ending, at });
+    }
+}
+
+/// The text Claude Code records where the user interrupted a turn.
+fn interruption(text: &str) -> bool {
+    text.trim_start()
+        .starts_with("[Request interrupted by user")
+}
+
 /// Text Claude Code records as a user message that the user did not write:
-/// the wrappers of slash commands and their output.
+/// the wrappers of slash commands and their output, and interruptions.
 fn generated(text: &str) -> bool {
-    ["<command-", "<local-command-", "<system-reminder>"]
-        .iter()
-        .any(|prefix| text.trim_start().starts_with(prefix))
+    interruption(text)
+        || ["<command-", "<local-command-", "<system-reminder>"]
+            .iter()
+            .any(|prefix| text.trim_start().starts_with(prefix))
 }
 
 /// Reads `jsonl`, the transcript of `session` in `cwd`.
 pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
     let mut claude = Claude::new(session.clone(), cwd.to_path_buf());
     let mut history = History::default();
+    let mut turn = Turn::default();
     for line in jsonl.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -104,7 +173,12 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
             continue;
         }
+        let at = entry["timestamp"].as_str().and_then(millis);
+        if at.is_some() {
+            turn.last = at;
+        }
         match entry["type"].as_str() {
+            Some("system") if entry["subtype"] == "turn_duration" => turn.end_at(&mut history, at),
             Some("system") if entry["subtype"] == "compact_boundary" => {
                 collect(&mut history, claude.message(&entry));
             }
@@ -147,26 +221,37 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
                     }
                     _ => {}
                 }
+                if interrupted(content) {
+                    turn.stopped(StopReason::Cancelled, at);
+                    turn.end(&mut history);
+                }
                 let id = entry["uuid"].as_str().map(str::to_string);
-                if !chunks.is_empty()
-                    && let Some(id) = &id
-                {
-                    history.prompts.push(PromptId(id.clone()));
+                if !chunks.is_empty() {
+                    turn.begin(&mut history, at);
+                    if let Some(id) = &id {
+                        history.prompts.push(PromptId(id.clone()));
+                    }
                 }
                 for chunk in chunks {
-                    history.updates.push((
+                    history.entries.push(HistoryEntry::from((
                         session.clone(),
                         SessionUpdate::UserMessageChunk(
                             ContentChunk::new(chunk).message_id(id.clone().map(MessageId::new)),
                         ),
-                    ));
+                    )));
                 }
                 collect(&mut history, claude.message(&entry));
             }
-            Some("assistant") => collect(&mut history, claude.message(&entry)),
+            Some("assistant") => {
+                if let Some(stop) = model_stop(&entry["message"]["stop_reason"]) {
+                    turn.stopped(stop, at);
+                }
+                collect(&mut history, claude.message(&entry));
+            }
             _ => {}
         }
     }
+    turn.end(&mut history);
     // A subagent the transcript never recorded the end of is not running in
     // the history.
     collect(&mut history, claude.ended());
@@ -206,10 +291,32 @@ fn task_notification(entry: &Value) -> Option<Value> {
     }))
 }
 
+/// Whether `content`, a user message, says the user interrupted the turn.
+fn interrupted(content: &Value) -> bool {
+    match content {
+        Value::String(text) => interruption(text),
+        Value::Array(blocks) => blocks
+            .iter()
+            .any(|block| block["text"].as_str().is_some_and(interruption)),
+        _ => false,
+    }
+}
+
+/// How the turn stands when the model stops with `reason`: `None` when the
+/// model stopped to use a tool and the turn goes on.
+fn model_stop(reason: &Value) -> Option<StopReason> {
+    match reason.as_str()? {
+        "end_turn" | "stop_sequence" => Some(StopReason::EndTurn),
+        "max_tokens" => Some(StopReason::MaxTokens),
+        "refusal" => Some(StopReason::Refusal),
+        _ => None,
+    }
+}
+
 fn collect(history: &mut History, events: Vec<AgentEvent>) {
     for event in events {
         if let AgentEvent::Update { session, update } = event {
-            history.updates.push((session, update));
+            history.entries.push(HistoryEntry::from((session, update)));
         }
     }
 }
@@ -372,6 +479,147 @@ mod tests {
     use crate::acp::schema::MaybeUndefined;
     use crate::acp::v1::schema::CompactionStatus;
     use pretty_assertions::assert_eq;
+
+    /// Each turn bound the history holds: `"began"` or how the turn ended,
+    /// and when.
+    fn turns(history: &History) -> Vec<(String, Option<u64>)> {
+        history
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                HistoryEntry::TurnBegan { at } => Some(("began".into(), *at)),
+                HistoryEntry::TurnEnded { ending, at } => Some((format!("{ending:?}"), *at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at(time: &str) -> Option<u64> {
+        crate::claude::translate::millis(time)
+    }
+
+    #[test]
+    fn a_turn_begins_at_a_prompt_and_ends_where_the_model_last_stopped() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-12T14:09:30.526Z","message":{"role":"user","content":"run it"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-12-12T14:09:32.169Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo TWO"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","timestamp":"2026-12-12T14:09:32.376Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"TWO"}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-12T14:09:33.111Z","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"TWO"}]}}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            turns(&history),
+            [
+                ("began".into(), at("2026-12-12T14:09:30.526Z")),
+                (
+                    "Some(Stopped(EndTurn))".into(),
+                    at("2026-12-12T14:09:33.111Z")
+                ),
+            ]
+        );
+        assert!(matches!(
+            history.entries.first(),
+            Some(HistoryEntry::TurnBegan { .. })
+        ));
+        assert!(matches!(
+            history.entries.last(),
+            Some(HistoryEntry::TurnEnded { .. })
+        ));
+    }
+
+    #[test]
+    fn a_turn_ends_where_claude_code_recorded_its_duration() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-11-22T12:30:20.000Z","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-11-22T12:45:10.000Z","message":{"id":"m1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#,
+            r#"{"type":"system","subtype":"turn_duration","durationMs":899093,"uuid":"d1","timestamp":"2026-11-22T12:45:20.033Z"}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            turns(&history),
+            [
+                ("began".into(), at("2026-11-22T12:30:20.000Z")),
+                (
+                    "Some(Stopped(EndTurn))".into(),
+                    at("2026-11-22T12:45:20.033Z")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_the_model_went_on_with_after_stopping_ends_once() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T00:00:02.000Z","message":{"id":"m1","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"first"}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-01T00:00:03.000Z","message":{"id":"m2","role":"assistant","stop_reason":"max_tokens","content":[{"type":"text","text":"then"}]}}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            turns(&history),
+            [
+                ("began".into(), at("2026-12-01T00:00:01.000Z")),
+                (
+                    "Some(Stopped(MaxTokens))".into(),
+                    at("2026-12-01T00:00:03.000Z")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupted_turn_ends_cancelled_and_the_interruption_is_no_prompt() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-12T02:55:20.000Z","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-12-12T02:55:24.854Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 9"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","timestamp":"2026-12-12T02:55:26.432Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-12T02:55:48.350Z","message":{"id":"m2","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}}"#,
+            r#"{"type":"user","uuid":"u3","timestamp":"2026-12-12T02:56:10.984Z","message":{"role":"user","content":"again"}}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            turns(&history),
+            [
+                ("began".into(), at("2026-12-12T02:55:20.000Z")),
+                (
+                    "Some(Stopped(Cancelled))".into(),
+                    at("2026-12-12T02:55:26.432Z")
+                ),
+                ("began".into(), at("2026-12-12T02:56:10.984Z")),
+                ("None".into(), at("2026-12-12T02:56:10.984Z")),
+            ]
+        );
+        assert_eq!(
+            history.prompts,
+            [PromptId("u1".into()), PromptId("u3".into())]
+        );
+    }
+
+    #[test]
+    fn a_prompt_taken_during_a_turn_begins_no_turn_of_its_own() {
+        let jsonl = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T00:00:02.000Z","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","timestamp":"2026-12-01T00:00:03.000Z","message":{"role":"user","content":"and also this"}}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-01T00:00:04.000Z","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}}"#,
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            turns(&history),
+            [
+                ("began".into(), at("2026-12-01T00:00:01.000Z")),
+                (
+                    "Some(Stopped(EndTurn))".into(),
+                    at("2026-12-01T00:00:04.000Z")
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn without_a_configuration_directory_it_is_under_the_home_the_environment_gives() {
@@ -606,15 +854,14 @@ mod tests {
         .join("\n");
         let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
         assert_eq!(history.prompts, [PromptId("u3".into())]);
-        assert_eq!(history.updates.len(), 1);
+        assert_eq!(history.updates().count(), 1);
     }
 
     fn compactions(
         history: &History,
     ) -> Vec<(String, CompactionStatus, Option<Vec<ContentBlock>>)> {
         history
-            .updates
-            .iter()
+            .updates()
             .filter_map(|(_, update)| match update {
                 SessionUpdate::CompactionUpdate(update) => Some((
                     update.compaction_id.0.to_string(),
@@ -657,7 +904,7 @@ mod tests {
             ]
         );
         assert!(
-            !history.updates.iter().any(|(_, update)| matches!(
+            !history.updates().any(|(_, update)| matches!(
                 update,
                 SessionUpdate::UserMessageChunk(chunk)
                     if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "u2")
@@ -725,8 +972,7 @@ mod tests {
     /// The state each subagent update tells, in order.
     fn subagent_states(history: &History) -> Vec<Value> {
         history
-            .updates
-            .iter()
+            .updates()
             .filter_map(|(_, update)| match update {
                 SessionUpdate::SubagentUpdate(update) => {
                     Some(serde_json::to_value(update).unwrap()["state"].clone())
@@ -754,7 +1000,7 @@ mod tests {
         );
         assert!(
             matches!(
-                history.updates.last(),
+                history.updates().last(),
                 Some((_, SessionUpdate::SubagentUpdate(_)))
             ),
             "it ends after the turn that launched it went on"
@@ -808,6 +1054,6 @@ mod tests {
                 Some(vec![ContentBlock::from("Summary".to_string())])
             )]
         );
-        assert_eq!(history.updates.len(), 1);
+        assert_eq!(history.updates().count(), 1);
     }
 }

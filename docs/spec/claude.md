@@ -72,6 +72,13 @@ or delivered otherwise; one it already took in stays.
   launched it, until it ends; one still running when Claude Code ends, or
   when a loaded conversation's record stops, ends with it, cancelled.
 - Context usage and cost after each turn.
+- On v2, a loaded or forked conversation's
+  [turns](acp-extensions.md#turns-on-replay-v2), as Claude Code recorded
+  them: each begins at the prompt that started it, and ends where the
+  model last stopped or the user interrupted it, cancelled. A prompt taken
+  in during a turn starts none, and an interruption never shows as the
+  user's message. A turn whose end Claude Code did not record ends without
+  a stop reason.
 - Each compaction of the conversation, automatic or by `/compact`: in
   progress while Claude Code compacts, then completed, failed or cancelled,
   with the summary the conversation goes on from. A loaded or forked

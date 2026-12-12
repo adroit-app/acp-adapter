@@ -29,8 +29,7 @@ use crate::acp::v1::schema::{
     AuthMethod, AuthMethodTerminal, AvailableCommandsUpdate, SessionId, SessionUpdate,
 };
 use crate::adapter::{
-    Adapter, AgentEvent, AgentInfo, AgentLink, Backend, HistoryEntry, ListQuery, Open, Opened,
-    SessionPage,
+    Adapter, AgentEvent, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
 use crate::command::{Env, LoginCommand};
 use crate::links::{self, Images};
@@ -327,7 +326,7 @@ impl Backend for ClaudeBackend {
                 Some(path) => {
                     off_the_runtime(move || {
                         std::fs::read_to_string(path).ok().is_some_and(|jsonl| {
-                            !transcript::read(&session, &cwd, &jsonl).updates.is_empty()
+                            !transcript::read(&session, &cwd, &jsonl).entries.is_empty()
                         })
                     })
                     .await?
@@ -539,11 +538,7 @@ impl Backend for ClaudeBackend {
                     commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
-                history: history
-                    .updates
-                    .into_iter()
-                    .map(HistoryEntry::from)
-                    .collect(),
+                history: history.entries,
                 prompts: history.prompts,
                 // Claude Code takes the id the adapter proposes.
                 session_id: None,

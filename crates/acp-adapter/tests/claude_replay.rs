@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use acp_adapter::acp::v1::schema::{ContentBlock, SessionId, SessionUpdate};
-use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, PromptId};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, HistoryEntry, PromptId};
 use acp_adapter::claude::transcript;
 use acp_adapter::claude::translate::Claude;
 use serde_json::{Value, json};
@@ -200,15 +200,41 @@ fn a_background_subagent_runs_past_its_turn_until_its_task_ends() {
 fn a_transcript_replays_the_conversation_the_user_had_and_its_compactions() {
     let jsonl = std::fs::read_to_string(fixture("transcript.jsonl")).unwrap();
     let history = transcript::read(&SessionId::new("s1"), Path::new("/work"), &jsonl);
+    compare("transcript", transcript_records(&history));
+}
+
+#[test]
+fn a_transcript_replays_each_turn_where_it_began_and_ended() {
+    let jsonl = std::fs::read_to_string(fixture("transcript-turns.jsonl")).unwrap();
+    let history = transcript::read(&SessionId::new("s1"), Path::new("/tmp"), &jsonl);
+    compare("transcript-turns", transcript_records(&history));
+}
+
+/// A transcript's history as records: its entries, then the prompts' ids.
+fn transcript_records(history: &transcript::History) -> Vec<Value> {
     let mut records: Vec<Value> = history
-        .updates
+        .entries
         .iter()
-        .map(|(session, update)| json!({ "session": session.0, "update": update }))
+        .map(|entry| match entry {
+            HistoryEntry::Update { session, update } => {
+                json!({ "session": session.0, "update": update })
+            }
+            #[cfg(feature = "v2")]
+            HistoryEntry::V2Update { session, update } => {
+                json!({ "session": session.0, "v2": update })
+            }
+            HistoryEntry::TurnBegan { at } => json!({ "turn": "began", "at": at }),
+            HistoryEntry::TurnEnded { ending, at } => json!({
+                "turn": "ended",
+                "ending": ending.as_ref().map(|ending| format!("{ending:?}")),
+                "at": at,
+            }),
+        })
         .collect();
     records.push(
         json!({ "prompts": history.prompts.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),
     );
-    compare("transcript", records);
+    records
 }
 
 #[test]

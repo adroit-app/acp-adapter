@@ -1,0 +1,11 @@
+{"turn":"began","at":1797084569146}
+{"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Reply with just the word ONE."},"messageId":"1b99a642-7fba-4ffb-bc01-44421d97668a"}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ONE"},"messageId":"msg_011ChwxuEwm94LBHYr6RoK1d"}}
+{"turn":"ended","ending":"Stopped(EndTurn)","at":1797084570504}
+{"turn":"began","at":1797084570526}
+{"session":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the shell command 'echo TWO' and reply with its output only."},"messageId":"2d13843c-c93c-4264-b72e-f260c0fcd719"}}
+{"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_01VFACYYDJGwaG3ypk8bymhw","title":"Print TWO via echo","name":"Bash","kind":"execute","status":"in_progress","rawInput":{"command":"echo TWO","description":"Print TWO via echo"},"_meta":{"acpAdapter":{"startedAt":1797084572169}}}}
+{"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01VFACYYDJGwaG3ypk8bymhw","status":"completed","content":[{"type":"content","content":{"type":"text","text":"```console\nTWO\n```"}}],"rawOutput":"TWO","_meta":{"acpAdapter":{"startedAt":1797084572169,"endedAt":1797084572376}}}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TWO"},"messageId":"msg_011ChwxuTULLLGkfBbnR2nha"}}
+{"turn":"ended","ending":"Stopped(EndTurn)","at":1797084573111}
+{"prompts":["1b99a642-7fba-4ffb-bc01-44421d97668a","2d13843c-c93c-4264-b72e-f260c0fcd719"]}

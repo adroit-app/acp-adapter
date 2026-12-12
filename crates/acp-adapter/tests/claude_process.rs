@@ -696,7 +696,7 @@ async fn a_fork_whose_copy_claude_code_wrote_is_resumed_when_restarted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation_again() {
     use acp_adapter::acp::v1::schema::SessionId;
-    use acp_adapter::adapter::{AgentCommand, Backend, Open, PromptId};
+    use acp_adapter::adapter::{AgentCommand, Backend, HistoryEntry, Open, PromptId};
     use acp_adapter::claude::ClaudeBackend;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("args.log");
@@ -728,7 +728,12 @@ async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation
         .expect("timed out")
         .expect("the fork opens again");
 
-    assert_eq!(again.history.len(), 2, "the conversation is replayed");
+    let said = again
+        .history
+        .iter()
+        .filter(|entry| matches!(entry, HistoryEntry::Update { .. }))
+        .count();
+    assert_eq!(said, 2, "the conversation is replayed");
     again
         .link
         .commands
