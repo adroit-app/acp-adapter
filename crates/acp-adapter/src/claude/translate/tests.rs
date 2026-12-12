@@ -273,6 +273,308 @@ fn a_subagent_gets_a_child_session_its_messages_go_to() {
         && matches!(update, SessionUpdate::SubagentUpdate(update) if update.session_id.0.as_ref() == "s/task1")));
 }
 
+/// The Agent tool use `id`, which runs its subagent in the background when
+/// `background` is set.
+fn agent_use(id: &str, background: bool) -> Value {
+    let mut input = json!({ "description": "Wait and say hello", "prompt": "sleep 10; echo HELLO",
+        "subagent_type": "general-purpose" });
+    if background {
+        input["run_in_background"] = json!(true);
+    }
+    json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "content": [
+            { "type": "tool_use", "id": id, "name": "Agent", "input": input },
+        ] } })
+}
+
+/// The result Claude Code gives the moment it launched the background
+/// subagent of `id` as task `task`.
+fn launched(id: &str, task: &str) -> Value {
+    json!({ "type": "user", "parent_tool_use_id": null,
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id,
+              "content": [{ "type": "text", "text": "Async agent launched successfully." }] },
+        ] },
+        "tool_use_result": { "isAsync": true, "status": "async_launched", "agentId": task } })
+}
+
+fn task_started(task: &str, id: &str, backgrounded: bool) -> Value {
+    json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id,
+        "is_backgrounded": backgrounded, "task_type": "local_agent" })
+}
+
+fn task_notification(task: &str, id: Option<&str>, status: &str) -> Value {
+    let mut notification = json!({ "type": "system", "subtype": "task_notification", "task_id": task, "status": status });
+    if let Some(id) = id {
+        notification["tool_use_id"] = json!(id);
+    }
+    notification
+}
+
+/// The task frame `frame`, told of the task's run `run`.
+fn of_run(mut frame: Value, run: &str) -> Value {
+    frame["run_id"] = json!(run);
+    frame
+}
+
+/// The `task_updated` that tells the task `task` ended with `status`.
+fn task_ended(task: &str, status: &str) -> Value {
+    json!({ "type": "system", "subtype": "task_updated", "task_id": task,
+        "patch": { "status": status, "end_time": 1 } })
+}
+
+/// The state each subagent update tells, with the session it is told in and
+/// the subagent's own session.
+fn subagent_states(events: &[AgentEvent]) -> Vec<(String, String, Value)> {
+    updates(events)
+        .into_iter()
+        .filter_map(|(session, update)| match update {
+            SessionUpdate::SubagentUpdate(update) => Some((
+                session,
+                update.session_id.0.to_string(),
+                serde_json::to_value(&update).unwrap()["state"].clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_subagent_launched_in_the_background_stays_running_after_its_launch_result() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    let result = claude.message(&launched("a1", "t1"));
+    assert!(
+        matches!(&updates(&result)[..], [(_, SessionUpdate::ToolCallUpdate(update))]
+            if update.fields.status == Some(ToolCallStatus::Completed)),
+        "the tool call completes: {result:?}"
+    );
+    assert_eq!(subagent_states(&result), []);
+}
+
+#[test]
+fn a_subagent_whose_launch_result_alone_says_it_went_to_the_background_stays_running() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    assert_eq!(subagent_states(&claude.message(&launched("a1", "t1"))), []);
+    assert_eq!(
+        subagent_states(&claude.message(&task_notification("t1", None, "completed"))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )],
+        "its task id names it when the notification has no tool use"
+    );
+}
+
+#[test]
+fn a_background_subagent_ends_when_its_task_notification_comes() {
+    for (status, state) in [
+        (
+            "completed",
+            json!({ "state": "idle", "stopReason": "end_turn" }),
+        ),
+        (
+            "stopped",
+            json!({ "state": "idle", "stopReason": "cancelled" }),
+        ),
+        (
+            "killed",
+            json!({ "state": "idle", "stopReason": "cancelled" }),
+        ),
+        ("failed", json!({ "state": "idle" })),
+    ] {
+        let mut claude = claude();
+        claude.message(&agent_use("a1", true));
+        claude.message(&task_started("t1", "a1", true));
+        claude.message(&launched("a1", "t1"));
+        let ended = claude.message(&task_notification("t1", Some("a1"), status));
+        assert_eq!(
+            subagent_states(&ended),
+            [("s".into(), "s/a1".into(), state)],
+            "{status}"
+        );
+        assert_eq!(
+            subagent_states(&claude.message(&task_notification("t1", Some("a1"), status))),
+            [],
+            "{status}: an ended subagent ends once"
+        );
+    }
+}
+
+#[test]
+fn a_background_subagent_that_starts_again_runs_until_its_next_notification() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    claude.message(&task_notification("t1", Some("a1"), "completed"));
+    assert_eq!(
+        subagent_states(&claude.message(&task_started("t1", "a1", true))),
+        [("s".into(), "s/a1".into(), json!({ "state": "running" }))]
+    );
+    assert_eq!(
+        subagent_states(&claude.message(&task_notification("t1", None, "completed"))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )]
+    );
+}
+
+#[test]
+fn a_background_subagent_ends_when_its_task_update_says_the_task_ended() {
+    for (status, state) in [
+        (
+            "completed",
+            json!({ "state": "idle", "stopReason": "end_turn" }),
+        ),
+        (
+            "killed",
+            json!({ "state": "idle", "stopReason": "cancelled" }),
+        ),
+        ("failed", json!({ "state": "idle" })),
+    ] {
+        let mut claude = claude();
+        claude.message(&agent_use("a1", true));
+        claude.message(&of_run(task_started("t1", "a1", true), "r1"));
+        claude.message(&launched("a1", "t1"));
+        assert_eq!(
+            subagent_states(&claude.message(&of_run(task_ended("t1", status), "r1"))),
+            [("s".into(), "s/a1".into(), state)],
+            "{status}"
+        );
+        assert_eq!(
+            subagent_states(
+                &claude.message(&of_run(task_notification("t1", Some("a1"), status), "r1"))
+            ),
+            [],
+            "{status}: the notification that follows ends nothing more"
+        );
+    }
+}
+
+#[test]
+fn a_task_started_again_for_a_run_that_ended_does_not_revive_the_subagent() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&of_run(task_started("t1", "a1", true), "r1"));
+    claude.message(&launched("a1", "t1"));
+    claude.message(&of_run(
+        task_notification("t1", Some("a1"), "completed"),
+        "r1",
+    ));
+    assert_eq!(
+        subagent_states(&claude.message(&of_run(task_started("t1", "a1", true), "r1"))),
+        []
+    );
+}
+
+#[test]
+fn late_frames_of_an_earlier_run_leave_the_run_that_follows_running() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&of_run(task_started("t1", "a1", true), "r1"));
+    claude.message(&launched("a1", "t1"));
+    claude.message(&of_run(task_ended("t1", "completed"), "r1"));
+    assert_eq!(
+        subagent_states(&claude.message(&of_run(task_started("t1", "a1", true), "r2"))),
+        [("s".into(), "s/a1".into(), json!({ "state": "running" }))],
+        "a resumed task opens a new run"
+    );
+    for late in [
+        task_started("t1", "a1", true),
+        task_ended("t1", "completed"),
+        task_notification("t1", Some("a1"), "completed"),
+    ] {
+        assert_eq!(
+            subagent_states(&claude.message(&of_run(late.clone(), "r1"))),
+            [],
+            "{late}"
+        );
+    }
+    assert_eq!(
+        subagent_states(&claude.message(&of_run(
+            task_notification("t1", Some("a1"), "completed"),
+            "r2"
+        ))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )]
+    );
+}
+
+#[test]
+fn a_foreground_subagent_moved_to_the_background_stays_running() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", false));
+    claude.message(&task_started("t1", "a1", false));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_updated", "task_id": "t1",
+        "patch": { "is_backgrounded": true } }),
+    );
+    let result = claude.message(&tool_result("a1"));
+    assert_eq!(subagent_states(&result), []);
+    assert_eq!(
+        subagent_states(&claude.message(&task_notification("t1", Some("a1"), "completed"))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )]
+    );
+}
+
+#[test]
+fn a_foreground_subagent_still_ends_with_its_result() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", false));
+    claude.message(&task_started("t1", "a1", false));
+    assert_eq!(
+        subagent_states(&claude.message(&tool_result("a1"))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )]
+    );
+    assert_eq!(
+        subagent_states(&claude.message(&task_notification("t1", Some("a1"), "completed"))),
+        [],
+        "its task's notification ends nothing more"
+    );
+}
+
+#[test]
+fn a_background_subagent_still_running_when_claude_code_ends_is_cancelled() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&launched("a1", "t1"));
+    assert_eq!(
+        subagent_states(&claude.ended()),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "cancelled" })
+        )]
+    );
+    assert_eq!(subagent_states(&claude.ended()), []);
+}
+
+#[test]
+fn a_task_notification_of_other_work_ends_no_subagent() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&launched("a1", "t1"));
+    let shell = claude.message(&task_notification("b1", Some("bash1"), "completed"));
+    assert_eq!(subagent_states(&shell), []);
+}
+
 #[test]
 fn a_permission_call_is_a_question_with_allow_always_and_reject() {
     let mut claude = claude();

@@ -136,6 +136,36 @@ fn a_subagent_s_work_goes_to_its_child_session_and_an_overloaded_turn_fails() {
 }
 
 #[test]
+fn a_background_subagent_runs_past_its_turn_until_its_task_ends() {
+    // The background work the v2 front reports is told only with that
+    // feature on, so it is left out to keep one golden record for both.
+    let records: Vec<Value> = replay("background-subagent")
+        .into_iter()
+        .filter(|record| record.get("background").is_none())
+        .collect();
+    let states: Vec<(usize, &Value)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record["update"]["sessionUpdate"] == "subagent_update")
+        .map(|(at, record)| (at, &record["update"]["state"]))
+        .collect();
+    let [(_, running), (ended_at, idle)] = &states[..] else {
+        panic!("the subagent starts and ends once: {states:?}")
+    };
+    assert_eq!(**running, json!({ "state": "running" }));
+    assert_eq!(**idle, json!({ "state": "idle", "stopReason": "end_turn" }));
+    let first_turn_end = records
+        .iter()
+        .position(|record| record.get("turnEnded").is_some())
+        .expect("the turn that launched it ends");
+    assert!(
+        first_turn_end < *ended_at,
+        "it ends after the turn that launched it"
+    );
+    compare("background-subagent", records);
+}
+
+#[test]
 fn a_transcript_replays_the_conversation_the_user_had_and_its_compactions() {
     let jsonl = std::fs::read_to_string(fixture("transcript.jsonl")).unwrap();
     let history = transcript::read(&SessionId::new("s1"), Path::new("/work"), &jsonl);

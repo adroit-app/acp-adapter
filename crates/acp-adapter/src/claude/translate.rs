@@ -74,6 +74,16 @@ struct Tool {
     input: Value,
 }
 
+/// A subagent running apart from the turn: its result only says it was
+/// launched, and its task tells when it ended.
+#[derive(Debug)]
+struct Detached {
+    running: bool,
+    /// The task's latest run, when Claude Code named one. A resumed task
+    /// keeps its id and opens a run that sorts after the ones before.
+    run: Option<String>,
+}
+
 /// One Claude Code session's translation.
 #[derive(Debug)]
 pub struct Claude {
@@ -94,6 +104,11 @@ pub struct Claude {
     running: HashSet<String>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
+    /// The subagents running apart from the turn, by the tool use that
+    /// started them.
+    detached: HashMap<String, Detached>,
+    /// The tool use that started each subagent, by Claude Code's task id.
+    subagent_tasks: HashMap<String, String>,
     asks: HashMap<AskId, PermissionCall>,
     /// Messages whose text came as stream events, so the whole message does
     /// not repeat it.
@@ -204,6 +219,8 @@ impl Claude {
             tools: HashMap::new(),
             running: HashSet::new(),
             subagents: HashMap::new(),
+            detached: HashMap::new(),
+            subagent_tasks: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
             thinking_tokens: 0,
@@ -280,9 +297,26 @@ impl Claude {
     }
 
     /// Claude Code's process ended: a change it was asked for and did not
-    /// answer is refused, for the client to ask again.
+    /// answer is refused, for the client to ask again, and a subagent still
+    /// running in the background was cut off with it, as a compaction is.
     pub fn ended(&mut self) -> Vec<AgentEvent> {
-        self.refuse_changes("Claude Code ended before it made the change")
+        let mut events = self.refuse_changes("Claude Code ended before it made the change");
+        let mut running: Vec<String> = self
+            .detached
+            .iter()
+            .filter(|(_, detached)| detached.running)
+            .map(|(id, _)| id.clone())
+            .collect();
+        running.sort();
+        for id in running {
+            self.end_detached(
+                &id,
+                None,
+                Some(crate::acp::v1::schema::IdleStopReason::Cancelled),
+                &mut events,
+            );
+        }
+        events
     }
 
     /// Claude Code could not be started for what was written: the prompt
@@ -700,6 +734,15 @@ impl Claude {
             Some("system") if message["subtype"] == "compact_boundary" => {
                 self.boundary(message, &mut events);
             }
+            Some("system") if message["subtype"] == "task_started" => {
+                self.task_started(message, &mut events);
+            }
+            Some("system") if message["subtype"] == "task_updated" => {
+                self.task_updated(message, &mut events);
+            }
+            Some("system") if message["subtype"] == "task_notification" => {
+                self.task_notification(message, &mut events);
+            }
             Some("command_lifecycle") if message["state"] == "started" => {
                 if let Some(id) = message["command_uuid"].as_str() {
                     self.taken(id, &mut events);
@@ -789,6 +832,12 @@ impl Claude {
             }
         }
         let ended = self.at(message);
+        // A background subagent's result says only that it was launched; the
+        // live output and the transcript name the field differently.
+        let launch = Some(&message["tool_use_result"])
+            .filter(|result| result.is_object())
+            .unwrap_or(&message["toolUseResult"]);
+        let launched = launch["status"] == "async_launched";
         for block in message["message"]["content"]
             .as_array()
             .into_iter()
@@ -826,8 +875,18 @@ impl Claude {
                 fields = fields.content(vec![ContentBlock::from(shown).into()]);
             }
             let session = tool.session.clone();
-            let ended_subagent = tools::is_subagent(&tool.name);
+            let subagent = tools::is_subagent(&tool.name);
             let timed = timing(tool.started, Some(ended));
+            if subagent && launched {
+                self.detached.entry(id.to_string()).or_insert(Detached {
+                    running: true,
+                    run: None,
+                });
+                if let Some(task) = launch["agentId"].as_str() {
+                    self.subagent_tasks.insert(task.to_string(), id.to_string());
+                }
+            }
+            let ended_subagent = subagent && !self.detached.contains_key(id);
             events.push(self.update(
                 session.clone(),
                 SessionUpdate::ToolCallUpdate(
@@ -1016,6 +1075,135 @@ impl Claude {
                 update = update.description(kind.to_string());
             }
             events.push(self.update(session.clone(), SessionUpdate::SubagentUpdate(update)));
+        }
+    }
+
+    /// A task Claude Code started: a subagent's tells its task id, and
+    /// whether it runs in the background.
+    fn task_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(id) = message["tool_use_id"]
+            .as_str()
+            .filter(|id| self.subagents.contains_key(*id))
+        else {
+            return;
+        };
+        if let Some(task) = message["task_id"].as_str() {
+            self.subagent_tasks.insert(task.to_string(), id.to_string());
+        }
+        if message["is_backgrounded"] == true {
+            self.detach(id, message["run_id"].as_str(), events);
+        }
+    }
+
+    /// A task changed: a subagent's moved to the background, or ended.
+    fn task_updated(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(id) = message["task_id"]
+            .as_str()
+            .and_then(|task| self.subagent_tasks.get(task))
+            .cloned()
+        else {
+            return;
+        };
+        let run = message["run_id"].as_str();
+        let patch = &message["patch"];
+        if patch["is_backgrounded"] == true {
+            self.detach(&id, run, events);
+        }
+        if let Some(reason) = stop_reason(&patch["status"]) {
+            self.end_detached(&id, run, reason, events);
+        }
+    }
+
+    /// Whether a frame of the run `run` is late for the subagent of the tool
+    /// use `id`: one of a run that sorts before the latest it has seen. A
+    /// frame or a subagent without a run cannot tell, and is not.
+    fn late(&self, id: &str, run: Option<&str>) -> bool {
+        let latest = self.detached.get(id).and_then(|d| d.run.as_deref());
+        matches!((run, latest), (Some(run), Some(latest)) if run < latest)
+    }
+
+    /// The subagent of the tool use `id` runs in the background, in the run
+    /// `run`: its result no longer ends it. One that had ended runs again
+    /// when Claude Code resumes its task in a new run.
+    fn detach(&mut self, id: &str, run: Option<&str>, events: &mut Vec<AgentEvent>) {
+        if self.late(id, run) {
+            return;
+        }
+        let revived = match self.detached.get(id) {
+            None => false,
+            Some(detached) if detached.running => false,
+            // The run that ended, told again, does not reopen it.
+            Some(detached) if run.is_some() && detached.run.as_deref() == run => return,
+            Some(_) => true,
+        };
+        let detached = self.detached.entry(id.to_string()).or_insert(Detached {
+            running: true,
+            run: None,
+        });
+        detached.running = true;
+        if let Some(run) = run {
+            detached.run = Some(run.to_string());
+        }
+        if revived && let (Some(child), Some(tool)) = (self.subagents.get(id), self.tools.get(id)) {
+            events.push(
+                self.update(
+                    tool.session.clone(),
+                    SessionUpdate::SubagentUpdate(
+                        SubagentUpdate::new(child.clone())
+                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                    ),
+                ),
+            );
+        }
+    }
+
+    /// A task ended: a background subagent's ends the subagent, for the
+    /// reason its status gives.
+    fn task_notification(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let Some(id) = message["tool_use_id"]
+            .as_str()
+            .filter(|id| self.subagents.contains_key(*id))
+            .or_else(|| {
+                message["task_id"]
+                    .as_str()
+                    .and_then(|task| self.subagent_tasks.get(task))
+                    .map(String::as_str)
+            })
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if let Some(reason) = stop_reason(&message["status"]) {
+            self.end_detached(&id, message["run_id"].as_str(), reason, events);
+        }
+    }
+
+    /// Ends the background subagent of the tool use `id` with its run `run`,
+    /// unless it is no longer running or the run is late.
+    fn end_detached(
+        &mut self,
+        id: &str,
+        run: Option<&str>,
+        reason: Option<crate::acp::v1::schema::IdleStopReason>,
+        events: &mut Vec<AgentEvent>,
+    ) {
+        if self.late(id, run) {
+            return;
+        }
+        let Some(detached) = self.detached.get_mut(id).filter(|d| d.running) else {
+            return;
+        };
+        detached.running = false;
+        if let Some(run) = run {
+            detached.run = Some(run.to_string());
+        }
+        if let (Some(child), Some(tool)) = (self.subagents.get(id), self.tools.get(id)) {
+            events.push(self.update(
+                tool.session.clone(),
+                SessionUpdate::SubagentUpdate(SubagentUpdate::new(child.clone()).state(
+                    StateUpdate::Idle(IdleStateUpdate::new().stop_reason(reason)),
+                )),
+            ));
         }
     }
 
@@ -1222,6 +1410,18 @@ fn thought_chunk(id: &str, text: &str) -> SessionUpdate {
         ContentChunk::new(text.to_string().into())
             .message_id((!id.is_empty()).then(|| MessageId::new(format!("{id}/thinking")))),
     )
+}
+
+/// Why a task whose status is `status` ended, when that status ends it; a
+/// failed one ends with no stop reason.
+fn stop_reason(status: &Value) -> Option<Option<crate::acp::v1::schema::IdleStopReason>> {
+    use crate::acp::v1::schema::IdleStopReason;
+    match status.as_str()? {
+        "completed" => Some(Some(IdleStopReason::EndTurn)),
+        "stopped" | "killed" => Some(Some(IdleStopReason::Cancelled)),
+        "failed" => Some(None),
+        _ => None,
+    }
 }
 
 /// `_meta` saying when a tool call started and, once it has, ended.
