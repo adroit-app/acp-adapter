@@ -201,6 +201,13 @@ lifetime is not exposed remain conservatively guarded for the session's
 lifetime. Losing the native process does not clear unresolved work. Ambient tasks
 are retained too: hiding activity does not authorize stopping it.
 
+A shell Claude Code runs in the background is a terminal of the session's
+own: its tool call points to it, it is listed in the background work while
+it runs, and it exits once Claude Code says it ended: with the end of its
+output, its exit code when Claude Code wrote one, and
+[how it ended and how long it ran](acp-extensions.md#background-terminals-v2). A loaded or forked conversation shows the
+shell's tool call, without a terminal.
+
 Older Claude Code versions that cannot account for background work leave
 it unreported rather than claiming an empty list. The session process is
 started with native state notifications enabled, so autonomous work outside

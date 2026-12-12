@@ -269,3 +269,82 @@ fn every_turn_started_in_a_recording_ends_once() {
         assert_eq!(taken, 1, "{name}: the prompt is taken once");
     }
 }
+
+#[test]
+fn a_background_shell_runs_past_its_turn_until_its_task_ends() {
+    let records: Vec<Value> = replay("background-shell")
+        .into_iter()
+        .filter(|record| record.get("background").is_none())
+        .collect();
+    compare("background-shell", records);
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_shows_as_a_terminal_that_exits_with_its_task() {
+    use base64::Engine as _;
+    let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
+    claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("Run it in the background".to_string())],
+    });
+    let output = std::fs::read_to_string(fixture("background-shell.jsonl")).unwrap();
+    let mut events = Vec::new();
+    for line in output.lines() {
+        let message: Value = serde_json::from_str(line).unwrap();
+        if claude.output_file(&message).is_some() {
+            claude.read_output(b"DONE\n\n[exited with code 0]\n".to_vec());
+        }
+        events.extend(claude.message(&message));
+    }
+    let records: Vec<Value> = events.iter().map(record).collect();
+    let terminal = |record: &Value| record["v2Update"]["sessionUpdate"] == "terminal_update";
+    let shown = records
+        .iter()
+        .position(terminal)
+        .expect("the shell shows as a terminal");
+    assert_eq!(records[shown]["v2Update"]["command"], "sleep 4; echo DONE");
+    let listed = |record: &Value| {
+        record["background"]
+            .as_array()
+            .is_some_and(|work| work.iter().any(|item| item["type"] == "terminal"))
+    };
+    let pointed = records
+        .iter()
+        .position(|record| {
+            record["v2Update"]["sessionUpdate"] == "tool_call_update"
+                && record["v2Update"]["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|item| item["type"] == "terminal"))
+        })
+        .expect("its tool call points to it");
+    let first_turn_end = records
+        .iter()
+        .position(|record| record.get("turnEnded").is_some())
+        .expect("the turn that started it ends");
+    let exited = records
+        .iter()
+        .rposition(terminal)
+        .expect("the terminal exits");
+    assert!(shown < pointed && pointed < first_turn_end && first_turn_end < exited);
+    assert_eq!(
+        records[exited]["v2Update"]["exitStatus"],
+        json!({ "exitCode": 0 })
+    );
+    assert_eq!(
+        records[exited]["v2Update"]["output"]["data"],
+        base64::engine::general_purpose::STANDARD.encode("DONE\n")
+    );
+    let snapshot = |record: &&Value| record.get("background").is_some();
+    assert!(
+        records[..exited].iter().rfind(snapshot).is_some_and(listed),
+        "listed past its turn until it exits"
+    );
+    assert!(
+        records[exited..]
+            .iter()
+            .find(snapshot)
+            .is_some_and(|record| !listed(record)),
+        "and no longer once it exited"
+    );
+}

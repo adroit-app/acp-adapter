@@ -14,6 +14,7 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
 | `_meta.acpAdapter.summary`, `usage` on a subagent's end | served | served |
+| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served |
 | `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
@@ -302,6 +303,17 @@ them, the tokens it used, the tools it called and how long it ran.
 
 ```json
 { "_meta": { "acpAdapter": { "summary": "Said hello", "usage": { "totalTokens": 1200, "toolUses": 1, "durationMs": 10000 } } } }
+```
+
+## Background terminals (v2)
+
+A terminal the agent owns for a shell it ran in the background exits with
+how the agent says it ended, `completed`, `failed`, `stopped` or `killed`,
+and how long it ran when the agent says. The exit status carries an exit
+code only when the agent recorded one, so a missing code is not success.
+
+```json
+{ "_meta": { "acpAdapter": { "status": "completed", "durationMs": 4115 } } }
 ```
 
 ## Usage limits

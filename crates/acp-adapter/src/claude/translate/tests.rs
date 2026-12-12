@@ -2910,3 +2910,134 @@ fn a_background_subagent_s_end_carries_its_summary_and_usage() {
     );
     assert_eq!(told.get("outputFile"), None, "a local path stays local");
 }
+
+#[cfg(feature = "v2")]
+fn background_shell(claude: &mut Claude) -> Vec<AgentEvent> {
+    claude.message(&json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "content": [
+            { "type": "tool_use", "id": "b1", "name": "Bash",
+              "input": { "command": "sleep 4; echo DONE", "run_in_background": true } },
+        ] } }));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+        "tool_use_id": "b1", "is_backgrounded": true, "task_type": "local_bash" }),
+    )
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_is_shown_as_a_terminal_its_tool_call_points_to() {
+    let mut claude = claude();
+    let started = background_shell(&mut claude);
+    assert_eq!(
+        v2_updates(&started),
+        [
+            json!({ "sessionUpdate": "terminal_update", "terminalId": "bt1",
+            "command": "sleep 4; echo DONE", "cwd": "/work" })
+        ]
+    );
+    let result = claude.message(&json!({ "type": "user", "parent_tool_use_id": null,
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bt1." },
+        ] } }));
+    let [pointed] = &v2_updates(&result)[..] else {
+        panic!("the tool call points to its terminal: {result:?}")
+    };
+    assert_eq!(pointed["sessionUpdate"], "tool_call_update");
+    assert_eq!(pointed["toolCallId"], "b1");
+    assert_eq!(
+        pointed["content"].as_array().unwrap().last(),
+        Some(&json!({ "type": "terminal", "terminalId": "bt1" }))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_is_listed_as_its_terminal_not_as_a_task() {
+    let mut claude = claude();
+    let started = background_shell(&mut claude);
+    assert_eq!(
+        backgrounds(&started),
+        Some(json!([{ "type": "terminal", "terminalId": "bt1" }]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_s_terminal_exits_when_its_task_notification_comes() {
+    use base64::Engine as _;
+    let mut claude = claude();
+    background_shell(&mut claude);
+    let updated = claude.message(
+        &json!({ "type": "system", "subtype": "task_updated", "task_id": "bt1",
+        "patch": { "status": "completed" } }),
+    );
+    assert_eq!(
+        backgrounds(&updated),
+        None,
+        "listed until its exit is told: {updated:?}"
+    );
+    let notification = json!({ "type": "system", "subtype": "task_notification", "task_id": "bt1",
+        "tool_use_id": "b1", "status": "completed", "output_file": "/tmp/bt1.output",
+        "duration_ms": 4115 });
+    assert_eq!(
+        claude.output_file(&notification),
+        Some(PathBuf::from("/tmp/bt1.output"))
+    );
+    claude.read_output(b"DONE\n\n[exited with code 0]\n".to_vec());
+    let ended = claude.message(&notification);
+    let exited = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::V2Update { .. }))
+        .expect("the terminal exits");
+    let listed = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::Background { .. }))
+        .expect("and leaves the list");
+    assert!(
+        exited < listed,
+        "its exit is told before it leaves the list"
+    );
+    assert_eq!(
+        v2_updates(&ended),
+        [
+            json!({ "sessionUpdate": "terminal_update", "terminalId": "bt1",
+            "output": { "data": base64::engine::general_purpose::STANDARD.encode("DONE\n") },
+            "exitStatus": { "exitCode": 0 },
+            "_meta": { "acpAdapter": { "status": "completed", "durationMs": 4115 } } })
+        ]
+    );
+    assert!(
+        !backgrounds(&ended).unwrap().to_string().contains("bt1"),
+        "and no longer listed"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_a_subagent_runs_exits_in_the_subagent_s_session() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", false));
+    claude.message(&json!({ "type": "assistant", "parent_tool_use_id": "a1",
+        "message": { "id": "m2", "content": [
+            { "type": "tool_use", "id": "b1", "name": "Bash",
+              "input": { "command": "sleep 4", "run_in_background": true } },
+        ] } }));
+    let started = claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+        "tool_use_id": "b1", "is_backgrounded": true, "task_type": "local_bash" }),
+    );
+    let sessions = |events: &[AgentEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::V2Update { session, .. } => Some(session.0.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(sessions(&started), ["s/a1"]);
+    let ended = claude.message(&json!({ "type": "system", "subtype": "task_notification",
+        "task_id": "bt1", "tool_use_id": "b1", "status": "completed" }));
+    assert_eq!(sessions(&ended), ["s/a1"]);
+}

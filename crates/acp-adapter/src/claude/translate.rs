@@ -124,6 +124,14 @@ pub struct Claude {
     /// v2: the thoughts streaming, by the id of their message.
     #[cfg(feature = "v2")]
     thinking: HashMap<String, Thinking>,
+    /// v2: the tool use that started each background shell, by its task id,
+    /// which is its terminal's id.
+    #[cfg(feature = "v2")]
+    shells: HashMap<String, (String, SessionId)>,
+    /// v2: the end of an ended shell's output, read for the task
+    /// notification that comes next.
+    #[cfg(feature = "v2")]
+    output: Option<Vec<u8>>,
     /// The thinking tokens the turn's messages counted so far.
     thinking_tokens: u64,
     /// The tokens the context holds after the latest message.
@@ -240,6 +248,10 @@ impl Claude {
             streamed: HashSet::new(),
             #[cfg(feature = "v2")]
             thinking: HashMap::new(),
+            #[cfg(feature = "v2")]
+            shells: HashMap::new(),
+            #[cfg(feature = "v2")]
+            output: None,
             thinking_tokens: 0,
             context_used: 0,
             context_size: None,
@@ -954,12 +966,29 @@ impl Claude {
                 }
             }
             let ended_subagent = subagent && !self.detached.contains_key(id);
+            #[cfg(feature = "v2")]
+            let shown = fields.content.clone().unwrap_or_default();
             events.push(self.update(
                 session.clone(),
                 SessionUpdate::ToolCallUpdate(
                     ToolCallUpdate::new(id.to_string(), fields).meta(timed),
                 ),
             ));
+            #[cfg(feature = "v2")]
+            if let Some(task) = self
+                .shells
+                .iter()
+                .find_map(|(task, (tool, _))| (tool == id).then_some(task))
+            {
+                let mut content = serde_json::to_value(&shown).unwrap_or_default();
+                if let Some(content) = content.as_array_mut() {
+                    content.push(json!({ "type": "terminal", "terminalId": task }));
+                }
+                events.push(v2_update(
+                    session.clone(),
+                    json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "content": content }),
+                ));
+            }
             if ended_subagent && let Some(child) = self.subagents.get(id) {
                 events.push(
                     self.update(
@@ -1207,6 +1236,11 @@ impl Claude {
     /// A task Claude Code started: a subagent's tells its task id, and
     /// whether it runs in the background.
     fn task_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        #[cfg(feature = "v2")]
+        if message["task_type"] == "local_bash" {
+            self.shell_started(message, events);
+            return;
+        }
         let Some(id) = message["tool_use_id"]
             .as_str()
             .filter(|id| self.subagents.contains_key(*id))
@@ -1221,6 +1255,50 @@ impl Claude {
         if message["is_backgrounded"] == true {
             self.detach(id, message["run_id"].as_str(), events);
         }
+    }
+
+    /// A shell Claude Code runs in the background: shown as a terminal of
+    /// its own, whose id is its task's.
+    #[cfg(feature = "v2")]
+    fn shell_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let (Some(task), Some(id)) = (message["task_id"].as_str(), message["tool_use_id"].as_str())
+        else {
+            return;
+        };
+        let Some(tool) = self.tools.get(id) else {
+            return;
+        };
+        if self.shells.contains_key(task) {
+            return;
+        }
+        let mut terminal = json!({ "sessionUpdate": "terminal_update", "terminalId": task,
+            "cwd": self.cwd });
+        if let Some(command) = tool.input["command"].as_str() {
+            terminal["command"] = json!(command);
+        }
+        events.push(v2_update(tool.session.clone(), terminal));
+        self.shells
+            .insert(task.to_string(), (id.to_string(), tool.session.clone()));
+        self.background.terminal(task);
+    }
+
+    /// The file the output of the shell a task notification ends went to,
+    /// for the process to read the end of before it is translated.
+    #[cfg(feature = "v2")]
+    pub fn output_file(&self, message: &Value) -> Option<PathBuf> {
+        if message["subtype"] != "task_notification" {
+            return None;
+        }
+        message["task_id"]
+            .as_str()
+            .filter(|task| self.shells.contains_key(*task))?;
+        message["output_file"].as_str().map(PathBuf::from)
+    }
+
+    /// The end of the output of the shell the next task notification ends.
+    #[cfg(feature = "v2")]
+    pub fn read_output(&mut self, output: Vec<u8>) {
+        self.output = Some(output);
     }
 
     /// A task changed: a subagent's moved to the background, or ended.
@@ -1294,6 +1372,15 @@ impl Claude {
     /// A task ended: a background subagent's ends the subagent, for the
     /// reason its status gives.
     fn task_notification(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        #[cfg(feature = "v2")]
+        if let Some(task) = message["task_id"].as_str()
+            && terminal_status(&message["status"])
+            && let Some((_, session)) = self.shells.remove(task)
+        {
+            let output = self.output.take().unwrap_or_default();
+            events.push(shell_exited(&session, task, &output, message));
+            return;
+        }
         let Some(id) = message["tool_use_id"]
             .as_str()
             .filter(|id| self.subagents.contains_key(*id))
@@ -1628,6 +1715,71 @@ fn span(started: Option<u64>, ended: Option<u64>) -> Option<Meta> {
     let mut meta = Meta::new();
     meta.insert("acpAdapter".into(), Value::Object(times));
     Some(meta)
+}
+
+/// A v2-only update of the session `session`, from its JSON.
+#[cfg(feature = "v2")]
+fn v2_update(session: SessionId, update: Value) -> AgentEvent {
+    AgentEvent::V2Update {
+        session,
+        update: serde_json::from_value(update).expect("a v2 session update"),
+    }
+}
+
+#[cfg(feature = "v2")]
+fn terminal_status(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("completed" | "failed" | "stopped" | "killed")
+    )
+}
+
+/// The exit of the background shell `task`, with the end of its `output`
+/// and the exit code that output or its `notification` gives.
+#[cfg(feature = "v2")]
+fn shell_exited(
+    session: &SessionId,
+    task: &str,
+    output: &[u8],
+    notification: &Value,
+) -> AgentEvent {
+    use base64::Engine as _;
+    const TRAILER: &[u8] = b"[exited with code ";
+    let (output, code) = match output
+        .windows(TRAILER.len())
+        .rposition(|window| window == TRAILER)
+    {
+        Some(at) => {
+            let code = std::str::from_utf8(&output[at + TRAILER.len()..])
+                .ok()
+                .and_then(|rest| rest.split(']').next())
+                .and_then(|code| code.parse::<i64>().ok());
+            let output = &output[..at];
+            // Claude Code puts a blank line between the output and its exit.
+            (output.strip_suffix(b"\n").unwrap_or(output), code)
+        }
+        None => (output, None),
+    };
+    let code = code.or_else(|| {
+        let summary = notification["summary"].as_str()?;
+        let (_, rest) = summary.rsplit_once("(exit code ")?;
+        rest.split(')').next()?.parse().ok()
+    });
+    let mut exit = json!({});
+    if let Some(code) = code {
+        exit["exitCode"] = json!(code);
+    }
+    // An exit code is not always known, so how the shell ended is told too.
+    let mut ended = json!({ "status": notification["status"] });
+    if let Some(duration) = notification["duration_ms"].as_u64() {
+        ended["durationMs"] = json!(duration);
+    }
+    v2_update(
+        session.clone(),
+        json!({ "sessionUpdate": "terminal_update", "terminalId": task,
+            "output": { "data": base64::engine::general_purpose::STANDARD.encode(output) },
+            "exitStatus": exit, "_meta": { "acpAdapter": ended } }),
+    )
 }
 
 /// `meta` with what a task's end `report` says the subagent did: its

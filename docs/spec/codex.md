@@ -166,4 +166,7 @@ setting disables checkpoints; it does not change how the agent runs.
 
 - Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
+- A command left running in the background: Codex gives no way to tell
+  whether it still runs once its turn ended, so it is not shown as
+  background work.
 - `authenticate`: no login runs inside the ACP connection.

@@ -308,6 +308,10 @@ pub async fn drive(
             } => match line {
                 Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
                     Ok(message) => {
+                        #[cfg(feature = "v2")]
+                        if let Some(file) = claude.output_file(&message) {
+                            claude.read_output(output_end(&file, OUTPUT_SHOWN).await);
+                        }
                         let events = claude.message(&message);
                         if let Some(running) = running.as_mut() {
                             running.took |= events.iter().any(|event| matches!(event, AgentEvent::Taken { .. }));
@@ -800,11 +804,49 @@ pub(super) async fn read_options(
     result
 }
 
+/// The most of a background shell's output its terminal shows: its end.
+#[cfg(feature = "v2")]
+const OUTPUT_SHOWN: u64 = 64 * 1024;
+
+/// The last `limit` bytes of the file `file`; none when it cannot be read.
+#[cfg(feature = "v2")]
+async fn output_end(file: &Path, limit: u64) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let read = async {
+        let mut file = tokio::fs::File::open(file).await?;
+        let length = file.metadata().await?.len();
+        file.seek(std::io::SeekFrom::Start(length.saturating_sub(limit)))
+            .await?;
+        let mut output = Vec::new();
+        file.take(limit).read_to_end(&mut output).await?;
+        std::io::Result::Ok(output)
+    };
+    read.await.unwrap_or_else(|error| {
+        tracing::debug!(%error, file = %file.display(), "could not read a background shell's output");
+        Vec::new()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acp::v1::schema::McpServerStdio;
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "v2")]
+    #[tokio::test]
+    async fn a_finished_background_shell_s_output_is_read_from_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bt1.output");
+        std::fs::write(&file, b"0123456789").unwrap();
+        assert_eq!(output_end(&file, 4).await, b"6789");
+        assert_eq!(output_end(&file, 64).await, b"0123456789");
+        assert_eq!(
+            output_end(&dir.path().join("gone.output"), 4).await,
+            b"",
+            "a file gone shows no output"
+        );
+    }
 
     fn launch() -> Launch {
         Launch {
