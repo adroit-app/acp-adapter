@@ -2,11 +2,14 @@
 //! offered to v1 clients as `_meta` fields and extension methods.
 //!
 //! - `_meta.idempotencyKey` on `session/prompt`: v2's `idempotencyKey`.
-//! - `_meta.acpAdapter.steer` on `session/prompt`: stop the turn in flight and
-//!   take this prompt next.
-//! - `_acp-adapter/queue/list` and `_acp-adapter/queue/remove`: the prompts
-//!   held while a turn runs, and withdrawing one.
-//! - `_acp-adapter/queue/changed`: sent whenever the held prompts change.
+//! - `_meta.acpAdapter.delivery` on `session/prompt`: how a prompt sent while
+//!   a turn runs reaches the agent: `now`, `next` or `later`, the default.
+//! - `_meta.acpAdapter.delivery` in `initialize`: which deliveries the agent
+//!   honours, and whether it gives back a prompt it was delivered.
+//! - `_acp-adapter/queue/list`, `_acp-adapter/queue/remove` and
+//!   `_acp-adapter/queue/deliver`: the prompts queued while a turn runs,
+//!   removing one, and changing how one is delivered.
+//! - `_acp-adapter/queue/changed`: sent whenever the queued prompts change.
 //! - `_acp-adapter/usage-limits/changed`: how much of the account's usage
 //!   limits is used, as the agent reports it during a session.
 
@@ -14,7 +17,8 @@ use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::session::Held;
+use crate::adapter::agent::Delivery;
+use crate::adapter::session::{Held, Redelivery};
 use crate::usage::AccountUsage;
 
 /// The `_meta` key of the idempotency key.
@@ -23,11 +27,16 @@ pub const IDEMPOTENCY_KEY: &str = "idempotencyKey";
 /// The `_meta` key acp-adapter's own fields live under.
 pub const META: &str = "acpAdapter";
 
+/// The `_meta.acpAdapter` key of a prompt's delivery, and of the deliveries
+/// an agent honours in `initialize`.
+pub const DELIVERY: &str = "delivery";
+
 /// What a prompt's `_meta` asks of acp-adapter.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PromptMeta {
     pub key: Option<String>,
-    pub steer: bool,
+    /// How it is delivered, or why the delivery asked for is not one.
+    pub delivery: Result<Delivery, String>,
 }
 
 impl PromptMeta {
@@ -35,28 +44,34 @@ impl PromptMeta {
     /// that the session rejects it rather than taking it for no key.
     pub fn read(meta: Option<&Meta>) -> Self {
         let Some(meta) = meta else {
-            return Self::default();
+            return Self {
+                key: None,
+                delivery: Ok(Delivery::default()),
+            };
         };
         let key = meta.get(IDEMPOTENCY_KEY).and_then(|key| match key {
             serde_json::Value::Null => None,
             serde_json::Value::String(key) => Some(key.clone()),
             _ => Some(String::new()),
         });
-        let steer = meta
-            .get(META)
-            .and_then(|ours| ours.get("steer"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        Self { key, steer }
+        let delivery = match meta.get(META).and_then(|ours| ours.get(DELIVERY)) {
+            None | Some(serde_json::Value::Null) => Ok(Delivery::default()),
+            Some(delivery) => serde_json::from_value(delivery.clone()).map_err(|_| {
+                format!("a delivery is \"now\", \"next\" or \"later\", not {delivery}")
+            }),
+        };
+        Self { key, delivery }
     }
 }
 
-/// A held prompt, as the extension methods list it.
+/// A queued prompt, as the extension methods list it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldPrompt {
     pub prompt_id: String,
     pub prompt: Vec<ContentBlock>,
+    /// How it reaches the agent, as the agent honours it.
+    pub delivery: Delivery,
 }
 
 impl From<Held> for HeldPrompt {
@@ -64,11 +79,12 @@ impl From<Held> for HeldPrompt {
         Self {
             prompt_id: held.id.0,
             prompt: held.prompt,
+            delivery: held.delivery,
         }
     }
 }
 
-/// Lists the prompts a session holds, in the order they will be taken.
+/// Lists the prompts a session queues, in the order they will be taken.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_acp-adapter/queue/list", response = QueueListResponse)]
 #[serde(rename_all = "camelCase")]
@@ -82,8 +98,9 @@ pub struct QueueListResponse {
     pub prompts: Vec<HeldPrompt>,
 }
 
-/// Withdraws a held prompt. Its `session/prompt` request is answered with
-/// the stop reason `cancelled`.
+/// Removes a queued prompt. Its `session/prompt` request is answered with
+/// the stop reason `cancelled`. One delivered to the agent is answered once
+/// the agent gave it back, or kept it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_acp-adapter/queue/remove", response = QueueRemoveResponse)]
 #[serde(rename_all = "camelCase")]
@@ -95,12 +112,29 @@ pub struct QueueRemoveRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueRemoveResponse {
-    /// False when no held prompt has that id, as when the agent already took
-    /// it.
+    /// False when no queued prompt has that id, as when the agent already
+    /// took it in, or when the agent keeps it.
     pub removed: bool,
 }
 
-/// The prompts a session holds changed.
+/// Changes how a queued prompt is delivered. One delivered to the agent is
+/// answered once the agent gave it back, or kept it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/queue/deliver", response = QueueDeliverResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDeliverRequest {
+    pub session_id: SessionId,
+    pub prompt_id: String,
+    pub delivery: Delivery,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDeliverResponse {
+    pub status: Redelivery,
+}
+
+/// The prompts a session queues changed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcNotification)]
 #[notification(method = "_acp-adapter/queue/changed")]
 #[serde(rename_all = "camelCase")]
@@ -207,22 +241,77 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_without_meta_has_no_key_and_does_not_steer() {
-        assert_eq!(PromptMeta::read(None), PromptMeta::default());
+    fn a_prompt_without_meta_has_no_key_and_is_delivered_later() {
+        assert_eq!(
+            PromptMeta::read(None),
+            PromptMeta {
+                key: None,
+                delivery: Ok(Delivery::Later)
+            }
+        );
     }
 
     #[test]
-    fn the_key_and_steering_are_read_from_meta() {
+    fn the_key_and_the_delivery_are_read_from_meta() {
         let read = PromptMeta::read(Some(&meta(
-            json!({ "idempotencyKey": "k1", "acpAdapter": { "steer": true } }),
+            json!({ "idempotencyKey": "k1", "acpAdapter": { "delivery": "now" } }),
         )));
         assert_eq!(
             read,
             PromptMeta {
                 key: Some("k1".into()),
-                steer: true
+                delivery: Ok(Delivery::Now)
             }
         );
+    }
+
+    #[test]
+    fn a_null_delivery_is_later_and_an_unknown_one_is_kept_to_be_rejected() {
+        let read = |delivery| {
+            PromptMeta::read(Some(&meta(
+                json!({ "acpAdapter": { "delivery": delivery } }),
+            )))
+            .delivery
+        };
+        assert_eq!(read(json!(null)), Ok(Delivery::Later));
+        assert_eq!(read(json!("next")), Ok(Delivery::Next));
+        assert!(read(json!("soon")).is_err());
+        assert!(read(json!(true)).is_err());
+    }
+
+    #[test]
+    fn steer_is_no_longer_read() {
+        let read = PromptMeta::read(Some(&meta(json!({ "acpAdapter": { "steer": true } }))));
+        assert_eq!(read.delivery, Ok(Delivery::Later));
+    }
+
+    #[test]
+    fn a_queued_prompt_is_listed_with_its_delivery() {
+        let listed = serde_json::to_value(HeldPrompt {
+            prompt_id: "p1".into(),
+            prompt: Vec::new(),
+            delivery: Delivery::Next,
+        })
+        .unwrap();
+        assert_eq!(
+            listed,
+            json!({ "promptId": "p1", "prompt": [], "delivery": "next" })
+        );
+    }
+
+    #[test]
+    fn a_change_of_delivery_is_answered_with_its_status() {
+        for (status, name) in [
+            (Redelivery::Changed, "changed"),
+            (Redelivery::Taken, "taken"),
+            (Redelivery::Kept, "kept"),
+            (Redelivery::Absent, "absent"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(QueueDeliverResponse { status }).unwrap(),
+                json!({ "status": name })
+            );
+        }
     }
 
     #[test]

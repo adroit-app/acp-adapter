@@ -484,93 +484,105 @@ fn a_prompt_claude_code_never_took_is_written_again_to_the_next_claude_code() {
     assert!(claude.restarted().is_empty());
 }
 
+/// The control request asking Claude Code to give back `id`, written for a
+/// withdrawal.
+fn recall(claude: &mut Claude, id: &str) -> Value {
+    let written = claude.command(AgentCommand::Withdraw {
+        ids: vec![PromptId(id.into())],
+    });
+    let [ToClaude::Write(request)] = written.as_slice() else {
+        panic!("one request: {written:?}")
+    };
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "cancel_async_message", "message_uuid": id })
+    );
+    request.clone()
+}
+
+fn recall_answer(request: &Value, answer: Value) -> Value {
+    json!({ "type": "control_response", "response": {
+        "subtype": "success", "request_id": request["request_id"], "response": answer,
+    } })
+}
+
 #[test]
-fn a_withdrawn_prompt_is_not_written_to_the_next_claude_code() {
+fn a_prompt_delivered_during_a_turn_is_written_with_its_priority() {
+    let mut claude = claude();
+    for (delivery, priority) in [(Delivery::Now, "now"), (Delivery::Next, "next")] {
+        let written = claude.command(AgentCommand::Deliver {
+            id: PromptId(priority.into()),
+            prompt: vec![ContentBlock::from("also".to_string())],
+            delivery,
+        });
+        let [ToClaude::Write(message)] = written.as_slice() else {
+            panic!("written")
+        };
+        assert_eq!(message["priority"], priority);
+        assert_eq!(message["uuid"], priority);
+    }
+}
+
+#[test]
+fn a_withdrawn_prompt_claude_code_gives_back_is_not_written_to_the_next_claude_code() {
     let mut claude = claude();
     prompt(&mut claude, "p1", "hi");
     claude
         .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
     prompt(&mut claude, "p2", "also");
     let written = prompt(&mut claude, "p3", "and");
-    assert!(
-        claude
-            .command(AgentCommand::Withdraw {
-                ids: vec![PromptId("p2".into())]
-            })
-            .is_empty()
+    let request = recall(&mut claude, "p2");
+    assert_eq!(
+        claude.message(&recall_answer(&request, json!({ "cancelled": true }))),
+        [AgentEvent::Recalled {
+            id: PromptId("p2".into()),
+            recalled: true,
+        }]
     );
     assert_eq!(claude.restarted(), written);
 }
 
-fn tool_use(parent: Option<&str>, ids: &[&str]) -> Value {
-    let content: Vec<Value> = ids
-        .iter()
-        .map(|id| json!({ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": "ls" } }))
-        .collect();
-    json!({
-        "type": "assistant",
-        "parent_tool_use_id": parent,
-        "message": { "id": "m1", "content": content },
-    })
-}
-
-fn tool_result(id: &str) -> Value {
-    json!({
-        "type": "user",
-        "parent_tool_use_id": null,
-        "message": { "role": "user", "content": [
-            { "type": "tool_result", "tool_use_id": id, "content": "ok" },
-        ] },
-    })
-}
-
-fn receptive(events: &[AgentEvent]) -> Vec<bool> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            AgentEvent::Receptive(open) => Some(*open),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn the_turn_takes_prompts_in_while_its_own_tools_run() {
+fn a_withdrawn_prompt_claude_code_keeps_or_refuses_is_not_given_back() {
     let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    let kept = recall(&mut claude, "p1");
+    let refused = recall(&mut claude, "p1");
     assert_eq!(
-        receptive(&claude.message(&tool_use(None, &["t1", "t2"]))),
-        [true]
+        claude.message(&recall_answer(&kept, json!({ "cancelled": false }))),
+        [AgentEvent::Recalled {
+            id: PromptId("p1".into()),
+            recalled: false,
+        }]
     );
-    assert!(
-        receptive(&claude.message(&tool_result("t1"))).is_empty(),
-        "t2 still runs"
+    let error = json!({ "type": "control_response", "response": {
+        "subtype": "error", "request_id": refused["request_id"], "error": "busy",
+    } });
+    assert_eq!(
+        claude.message(&error),
+        [AgentEvent::Recalled {
+            id: PromptId("p1".into()),
+            recalled: false,
+        }]
     );
-    assert_eq!(receptive(&claude.message(&tool_result("t2"))), [false]);
+    assert!(claude.between_turns_untaken(), "still Claude Code's");
 }
 
 #[test]
-fn a_subagent_s_tool_does_not_let_the_turn_take_a_prompt_in() {
+fn a_withdrawn_prompt_claude_code_already_took_is_not_given_back_without_asking() {
     let mut claude = claude();
-    let events = claude.message(&tool_use(Some("task"), &["t1"]));
-    assert!(receptive(&events).is_empty());
-}
-
-#[test]
-fn a_message_without_a_tool_does_not_let_the_turn_take_a_prompt_in() {
-    let mut claude = claude();
-    let events = claude.message(&json!({
-        "type": "assistant",
-        "message": { "id": "m1", "content": [{ "type": "text", "text": "done" }] },
-    }));
-    assert!(receptive(&events).is_empty());
-}
-
-#[test]
-fn a_new_process_starts_with_no_tool_running() {
-    let mut claude = claude();
-    claude.message(&tool_use(None, &["t1"]));
-    claude.exited();
-    assert_eq!(receptive(&claude.message(&tool_use(None, &["t2"]))), [true]);
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    assert_eq!(
+        claude.command(AgentCommand::Withdraw {
+            ids: vec![PromptId("p1".into())]
+        }),
+        [ToClaude::Recalled {
+            id: PromptId("p1".into()),
+            recalled: false,
+        }]
+    );
 }
 
 #[test]
@@ -2200,4 +2212,40 @@ fn configuration_is_ready_only_after_both_startup_control_replies_and_resets_on_
                 .any(|event| matches!(event, AgentEvent::ConfigurationReady { ready: false }))
         );
     }
+}
+
+#[test]
+fn a_prompt_asked_back_from_a_claude_code_restarted_is_given_back_and_not_written_again() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    prompt(&mut claude, "p2", "also");
+    recall(&mut claude, "p2");
+    let restarted = claude.restarted();
+    assert_eq!(
+        restarted[0],
+        ToClaude::Recalled {
+            id: PromptId("p2".into()),
+            recalled: true,
+        }
+    );
+    let rewritten: Vec<Value> = restarted
+        .into_iter()
+        .filter_map(|out| match out {
+            ToClaude::Write(message) => Some(message["uuid"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rewritten, [json!("p1")]);
+}
+
+#[test]
+fn a_prompt_asked_back_from_a_claude_code_that_exits_is_left_to_the_session_s_exit() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    prompt(&mut claude, "p2", "also");
+    recall(&mut claude, "p2");
+    assert!(claude.ended().is_empty());
+    assert_eq!(claude.exited(), [AgentEvent::Exited]);
 }

@@ -37,10 +37,9 @@ From what OpenCode advertises:
 
 ## What acp-adapter fills in
 
-- Prompts sent while a turn runs are held and run after it, and steering
-  stops the turn and runs the steering prompt next, as for every agent.
-  OpenCode itself refuses a second prompt while a turn runs, and its own
-  steering is not used.
+- Prompts sent while a turn runs are held and run after it, whatever
+  delivery they ask for: OpenCode itself refuses a second prompt while a
+  turn runs.
 - The session is titled from its first prompt; OpenCode gives the
   conversation no title over ACP.
 - Every permission OpenCode asks for closes, answered as cancelled when the

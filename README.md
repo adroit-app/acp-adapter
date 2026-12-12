@@ -14,8 +14,9 @@ Rust rewrite, for three reasons:
 - **It is a library too.** A Rust program — such as a Tauri app — runs the
   adapter in-process and talks ACP to it without a subprocess in between.
 - **It holds the state agents lack.** Prompts sent while a turn runs are
-  queued and can be listed and withdrawn, a resent prompt runs once, a turn
-  can be steered, permission requests always close, and a reloaded session
+  queued, delivered into the turn or after it as the client asks, and can
+  be listed and withdrawn, a resent prompt runs once, permission requests
+  always close, and a reloaded session
   replays its history — whether or not the agent can do these itself.
 - **It follows current ACP**: it speaks ACP v2 first, with v1 for clients
   that only speak v1, including subagent sessions, elicitation and usage
@@ -73,7 +74,7 @@ acp-adapter --wrap -- <agent that already speaks ACP>…
 ```
 
 `acp-adapter acp` gives an agent that speaks ACP itself — Gemini CLI,
-OpenCode, Goose, Qwen Code — the same queue, steering and permission
+OpenCode, Goose, Qwen Code — the same queue and permission
 handling as Claude Code and Codex; `--wrap` passes its ACP through
 unchanged.
 
@@ -192,9 +193,9 @@ What a client gets from each agent; each heading links to the agent's spec.
    advertises form elicitation; otherwise as a permission request with one
    option per answer.
 
-Whatever the agent, the adapter holds prompts sent during a turn, which the
-client can list and withdraw, runs a resent prompt once, lets a turn be
-steered, closes every permission request, titles a session from its first
+Whatever the agent, the adapter queues prompts sent during a turn, which the
+client can list, withdraw and deliver into the turn where the agent takes
+them, runs a resent prompt once, closes every permission request, titles a session from its first
 prompt until the agent titles it, and runs the agent with the environment
 it is given (`--env`, or `env` in the library's configuration).
 

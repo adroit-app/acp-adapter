@@ -2,7 +2,10 @@
 
 Status: Accepted. Its consequence that prompts are written to an agent one at a
 time, when the previous turn has ended, is superseded by
-20261211-hand-held-prompts-to-a-running-turn-that-takes-them-in.md.
+20261211-hand-held-prompts-to-a-running-turn-that-takes-them-in.md, itself
+superseded by 20261212-deliver-a-prompt-sent-during-a-turn-as-the-client-asks-never-by-interrupting.md, which
+also replaces the steering of a running turn with the delivery a client
+asks for.
 
 ## Context
 

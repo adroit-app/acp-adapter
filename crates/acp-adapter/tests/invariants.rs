@@ -9,8 +9,8 @@ use acp_adapter::acp::v1::schema::{
     ToolCallUpdateFields,
 };
 use acp_adapter::adapter::{
-    Activity, AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Protocol,
-    Question, RequestId, Session, Submit,
+    Activity, AgentCommand, AgentEvent, Answer, AskId, ClientView, Delivering, Delivery, Effect,
+    PromptId, Protocol, Question, RequestId, Session, Submit,
 };
 
 /// A small deterministic generator, so the runs need no dependency and
@@ -30,8 +30,11 @@ impl Lcg {
 #[derive(Default)]
 struct Ledger {
     requests: u64,
-    /// How often each request was answered.
+    /// How often each prompt request was answered.
     answered: HashMap<u64, u32>,
+    /// How often each queue request (remove, deliver) was answered.
+    queue_answered: HashMap<u64, u32>,
+    queue_requests: Vec<u64>,
     /// The prompts the agent took; none of them is sent again.
     taken: HashSet<PromptId>,
     /// Asks the client was asked and the agent not yet answered.
@@ -42,11 +45,15 @@ struct Ledger {
     /// client nor withdrawn.
     on_client: HashSet<AskId>,
     in_flight: Option<PromptId>,
-    /// Prompts handed to the agent during the turn in flight that it has not
-    /// taken; it runs them, in order, after that turn.
-    handed: VecDeque<PromptId>,
-    /// Whether the agent last said it would take prompts into its turn.
-    receptive: bool,
+    /// Prompts delivered to the agent during a turn that it has not taken
+    /// in, in the order it runs them: `now` ones first, each in the order
+    /// it was delivered.
+    handed: VecDeque<(PromptId, Delivery, u64)>,
+    /// How many prompts were delivered.
+    deliveries: u64,
+    /// Prompts the agent was asked to give back and has not answered for,
+    /// and whether the client cancelled since: the agent gives those back.
+    recalling: Vec<(PromptId, Delivery, u64, bool)>,
     turns_started: u32,
     turns_ended: u32,
     /// v2: whether the session said its foreground work runs.
@@ -55,37 +62,74 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn take(&mut self, effects: Vec<Effect>) {
+    /// Queues `id` where the agent keeps it: one it kept when asked back
+    /// stays where it was.
+    fn place(&mut self, id: PromptId, delivery: Delivery, given: u64) {
+        let now = delivery == Delivery::Now;
+        let at = self
+            .handed
+            .iter()
+            .position(|(_, handed, at)| {
+                let handed_now = *handed == Delivery::Now;
+                (now && !handed_now) || (now == handed_now && *at > given)
+            })
+            .unwrap_or(self.handed.len());
+        self.handed.insert(at, (id, delivery, given));
+    }
+
+    /// Carries the effects out as an agent would; `cancelled` when the
+    /// client cancelled, the one thing that may interrupt a turn.
+    fn take(&mut self, effects: Vec<Effect>, cancelled: bool) {
+        if cancelled {
+            for (_, _, _, doomed) in &mut self.recalling {
+                *doomed = true;
+            }
+        }
         for effect in effects {
             match effect {
                 Effect::Respond { request, .. } => {
                     *self.answered.entry(request.0).or_default() += 1;
+                }
+                Effect::Removed { request, .. } | Effect::Redelivered { request, .. } => {
+                    *self.queue_answered.entry(request.0).or_default() += 1;
                 }
                 Effect::Agent(AgentCommand::Prompt { id, .. }) => {
                     assert!(
                         !self.taken.contains(&id),
                         "prompt {id} ran again after the agent took it"
                     );
-                    match &self.in_flight {
-                        Some(running) => {
-                            assert!(
-                                self.receptive && self.taken.contains(running),
-                                "a prompt was sent while another turn ran"
-                            );
-                            self.handed.push_back(id);
-                        }
-                        None => {
-                            self.in_flight = Some(id);
-                            self.turns_started += 1;
-                        }
-                    }
+                    assert!(
+                        self.in_flight.is_none(),
+                        "a prompt was sent while another turn ran"
+                    );
+                    self.in_flight = Some(id);
+                    self.turns_started += 1;
+                }
+                Effect::Agent(AgentCommand::Deliver { id, delivery, .. }) => {
+                    assert!(
+                        !self.taken.contains(&id),
+                        "prompt {id} was delivered again after the agent took it"
+                    );
+                    assert_ne!(delivery, Delivery::Later, "a later prompt is held");
+                    assert!(
+                        self.in_flight
+                            .as_ref()
+                            .is_some_and(|running| self.taken.contains(running)),
+                        "a prompt was delivered into a turn the agent had not taken"
+                    );
+                    self.deliveries += 1;
+                    self.place(id, delivery, self.deliveries);
                 }
                 Effect::Agent(AgentCommand::Withdraw { ids }) => {
                     for id in ids {
-                        let at = self.handed.iter().position(|handed| *handed == id);
-                        assert!(at.is_some(), "{id} was withdrawn but never handed over");
-                        self.handed.remove(at.unwrap());
+                        let at = self.handed.iter().position(|(handed, _, _)| *handed == id);
+                        assert!(at.is_some(), "{id} was withdrawn but never delivered");
+                        let (id, delivery, given) = self.handed.remove(at.unwrap()).unwrap();
+                        self.recalling.push((id, delivery, given, cancelled));
                     }
+                }
+                Effect::Agent(AgentCommand::Interrupt) => {
+                    assert!(cancelled, "a turn was interrupted to deliver a prompt");
                 }
                 Effect::Agent(AgentCommand::Answer { ask, .. }) => {
                     self.open_asks.remove(&ask);
@@ -101,7 +145,7 @@ impl Ledger {
                         "ask {ask} was withdrawn while not open on the client"
                     );
                 }
-                Effect::Agent(AgentCommand::Interrupt | AgentCommand::SetConfigOption { .. })
+                Effect::Agent(AgentCommand::SetConfigOption { .. })
                 | Effect::Configured { .. }
                 | Effect::Update { .. }
                 | Effect::QueueChanged
@@ -119,19 +163,29 @@ impl Ledger {
         }
     }
 
+    /// The agent runs the first prompt it was delivered, by itself, when no
+    /// turn runs.
+    fn run_next(&mut self) {
+        if self.in_flight.is_none()
+            && let Some((next, _, _)) = self.handed.pop_front()
+        {
+            self.in_flight = Some(next);
+            self.turns_started += 1;
+        }
+    }
+
     /// The turn in flight is over, and with it what it asked. The agent runs
-    /// what it was handed next, unless it exited and lost it.
+    /// what it was delivered next, unless it exited and lost it.
     fn ended(&mut self, exited: bool) {
         if self.in_flight.take().is_some() {
             self.turns_ended += 1;
         }
         self.open_asks.clear();
-        self.receptive = false;
         if exited {
             self.handed.clear();
-        } else if let Some(next) = self.handed.pop_front() {
-            self.in_flight = Some(next);
-            self.turns_started += 1;
+            self.recalling.clear();
+        } else {
+            self.run_next();
         }
     }
 }
@@ -148,6 +202,22 @@ fn question() -> Question {
     }
 }
 
+/// An agent that takes prompts into its turn and gives one back, as Claude
+/// Code does.
+const TAKES_IN: Delivering = Delivering {
+    now: Delivery::Now,
+    next: Delivery::Next,
+    recall: true,
+};
+
+fn delivery(rng: &mut Lcg) -> Delivery {
+    match rng.next(3) {
+        0 => Delivery::Now,
+        1 => Delivery::Next,
+        _ => Delivery::Later,
+    }
+}
+
 fn run(seed: u64, steps: usize, protocol: Protocol) {
     let mut rng = Lcg(seed);
     let mut session = Session::new(
@@ -157,11 +227,13 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
             compaction: true,
             protocol,
         },
-    );
+    )
+    .with_delivering(TAKES_IN);
     let mut ledger = Ledger::default();
     let mut asks = 0u64;
     for _ in 0..steps {
-        let effects = match rng.next(11) {
+        let mut cancelled = false;
+        let effects = match rng.next(13) {
             0..=2 => {
                 let request = ledger.requests;
                 ledger.requests += 1;
@@ -176,15 +248,33 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                     Submit {
                         prompt: vec![ContentBlock::from(text)],
                         key,
-                        steer: rng.next(6) == 0,
+                        delivery: delivery(&mut rng),
                     },
                 )
             }
-            3 => session.cancel(),
-            4 => match session.held().first() {
-                Some(held) => session.withdraw(&held.id.clone()).unwrap_or_default(),
-                None => Vec::new(),
-            },
+            3 => {
+                cancelled = true;
+                session.cancel()
+            }
+            4 => {
+                let queued = session.held();
+                match queued.get(rng.next(queued.len().max(1) as u64) as usize) {
+                    Some(held) => {
+                        let request = 1_000_000 + ledger.queue_requests.len() as u64;
+                        ledger.queue_requests.push(request);
+                        if rng.next(2) == 0 {
+                            session.remove(RequestId(request), &held.id.clone())
+                        } else {
+                            session.deliver(
+                                RequestId(request),
+                                &held.id.clone(),
+                                delivery(&mut rng),
+                            )
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
             5 => match ledger.in_flight.clone() {
                 // The agent asks only while its turn runs.
                 Some(_) => {
@@ -214,46 +304,67 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 None => Vec::new(),
             },
             7 => match ledger.in_flight.clone() {
-                Some(running) if ledger.taken.contains(&running) && !ledger.handed.is_empty() => {
-                    let id = ledger.handed.pop_front().unwrap();
+                // A `next` prompt is taken into the turn at its next step; a
+                // `now` one ends the turn there instead.
+                Some(running)
+                    if ledger.taken.contains(&running)
+                        && ledger
+                            .handed
+                            .front()
+                            .is_some_and(|(_, delivery, _)| *delivery == Delivery::Next) =>
+                {
+                    let (id, _, _) = ledger.handed.pop_front().unwrap();
                     ledger.taken.insert(id.clone());
                     session.agent(AgentEvent::Taken { id })
                 }
-                Some(id) => {
+                Some(id) if !ledger.taken.contains(&id) => {
                     ledger.taken.insert(id.clone());
                     session.agent(AgentEvent::Taken { id })
                 }
-                None => Vec::new(),
+                _ => Vec::new(),
             },
-            8 => {
+            8 | 9 => {
                 ledger.ended(false);
                 session.agent(AgentEvent::TurnEnded {
                     stop: StopReason::EndTurn,
                 })
             }
-            9 => {
+            10 => {
                 ledger.ended(true);
                 session.agent(AgentEvent::Exited)
             }
-            _ => {
-                let open = rng.next(2) == 0;
-                if ledger.in_flight.is_some() {
-                    ledger.receptive = open;
+            _ => match ledger.recalling.first().cloned() {
+                Some((id, delivery, given, cancelled)) => {
+                    ledger.recalling.remove(0);
+                    let recalled = cancelled || rng.next(2) == 0;
+                    if !recalled {
+                        ledger.place(id.clone(), delivery, given);
+                        ledger.run_next();
+                    }
+                    session.agent(AgentEvent::Recalled { id, recalled })
                 }
-                session.agent(AgentEvent::Receptive(open))
-            }
+                None => Vec::new(),
+            },
         };
-        ledger.take(effects);
+        ledger.take(effects, cancelled);
     }
-    // Drain: cancel and end whatever runs, until the session is idle.
+    // Drain: answer what was asked back, cancel and end whatever runs, until
+    // the session is idle.
     let effects = session.cancel();
-    ledger.take(effects);
-    while session.busy() {
-        ledger.ended(false);
-        let effects = session.agent(AgentEvent::TurnEnded {
-            stop: StopReason::EndTurn,
-        });
-        ledger.take(effects);
+    ledger.take(effects, true);
+    loop {
+        if let Some((id, _, _, _)) = ledger.recalling.pop() {
+            let effects = session.agent(AgentEvent::Recalled { id, recalled: true });
+            ledger.take(effects, false);
+        } else if session.busy() {
+            ledger.ended(false);
+            let effects = session.agent(AgentEvent::TurnEnded {
+                stop: StopReason::EndTurn,
+            });
+            ledger.take(effects, false);
+        } else {
+            break;
+        }
     }
 
     assert_eq!(
@@ -265,6 +376,13 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
             ledger.answered.get(&request).copied(),
             Some(1),
             "seed {seed}: request {request} is answered exactly once"
+        );
+    }
+    for request in &ledger.queue_requests {
+        assert_eq!(
+            ledger.queue_answered.get(request).copied(),
+            Some(1),
+            "seed {seed}: queue request {request} is answered exactly once"
         );
     }
     for (ask, count) in &ledger.closed_asks {

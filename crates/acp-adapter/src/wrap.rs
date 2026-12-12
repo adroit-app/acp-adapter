@@ -2,7 +2,7 @@
 //!
 //! [`adapter`] runs such an agent behind the adapter: acp-adapter is the
 //! agent's ACP client, and serves the agent to its own client with the state
-//! the adapter holds for every agent — prompts held and steered, permission
+//! the adapter holds for every agent — prompts held, permission
 //! requests that always close, titles, history on reload. What the agent
 //! can do is taken from what it advertises in `initialize`, never from its
 //! name; the rest passes through as the agent says it.

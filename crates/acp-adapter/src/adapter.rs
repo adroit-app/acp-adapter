@@ -17,14 +17,14 @@ pub mod session;
 pub mod v2;
 
 pub use agent::{
-    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, PromptId,
-    Question,
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, Delivering,
+    Delivery, PromptId, Question,
 };
 pub use client::ClientSide;
 pub use server::{
     Adapter, AgentInfo, AgentLink, Backend, GivenUp, ListQuery, Open, Opened, SessionPage,
 };
 pub use session::{
-    Activity, Checkpoint, ClientView, Effect, Ending, Held, Outcome, Protocol, RequestId,
-    Restoration, Session, Submit,
+    Activity, Checkpoint, ClientView, Effect, Ending, Held, Outcome, Protocol, Redelivery,
+    RequestId, Restoration, Session, Submit,
 };

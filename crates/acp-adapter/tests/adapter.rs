@@ -16,11 +16,11 @@ use acp_adapter::acp::v1::schema::{
 };
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::ext::{
-    QueueListRequest, QueueRemoveRequest, UsageLimitsChangedNotification,
+    QueueDeliverRequest, QueueListRequest, QueueRemoveRequest, UsageLimitsChangedNotification,
 };
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Answer, AskId, Backend, Open, Opened,
-    Question,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Answer, AskId, Backend, Delivering,
+    Delivery, Open, Opened, PromptId, Question, Redelivery,
 };
 use acp_adapter::usage::{AccountUsage, Severity, UsageLimit, Window};
 use tokio::sync::mpsc;
@@ -50,6 +50,10 @@ struct Scripted {
     hung: Arc<std::sync::atomic::AtomicUsize>,
     /// The folder whose opening finishes only when told.
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+    /// What the agent does with a prompt sent during a turn.
+    delivering: Delivering,
+    /// The prompts the agent gave back, so a test sees them recalled.
+    given_back: Arc<Mutex<Vec<PromptId>>>,
 }
 
 /// Counts a stalled opening while it lives.
@@ -69,6 +73,10 @@ impl Drop for Stalled {
 }
 
 impl Backend for Scripted {
+    fn delivering(&self) -> Delivering {
+        self.delivering
+    }
+
     fn info(&self) -> AgentInfo {
         AgentInfo {
             name: "scripted".into(),
@@ -156,8 +164,10 @@ impl Backend for Scripted {
         *self.finish.lock().unwrap() = Some(finish);
         let hold = self.hold_turns;
         let named = self.names.map(SessionId::new);
+        let given_back = self.given_back.clone();
         let session = named.clone().unwrap_or_else(|| open.session_id.clone());
         tokio::spawn(async move {
+            let mut handed: Vec<PromptId> = Vec::new();
             while let Some(command) = commanded.recv().await {
                 match command {
                     AgentCommand::Prompt { id, prompt } => {
@@ -217,7 +227,18 @@ impl Backend for Scripted {
                             continue;
                         }
                         if hold {
-                            let _ = finished.recv().await;
+                            loop {
+                                tokio::select! {
+                                    _ = finished.recv() => break,
+                                    Some(command) = commanded.recv() => match command {
+                                        AgentCommand::Deliver { id, .. } => handed.push(id),
+                                        AgentCommand::Withdraw { ids } => {
+                                            give_back(&events, &mut handed, ids, &given_back);
+                                        }
+                                        _ => {}
+                                    },
+                                }
+                            }
                         }
                         let _ = events.send(AgentEvent::TurnEnded {
                             stop: StopReason::EndTurn,
@@ -238,7 +259,11 @@ impl Backend for Scripted {
                             stop: StopReason::EndTurn,
                         });
                     }
-                    AgentCommand::Interrupt | AgentCommand::Withdraw { .. } => {}
+                    AgentCommand::Deliver { id, .. } => handed.push(id),
+                    AgentCommand::Withdraw { ids } => {
+                        give_back(&events, &mut handed, ids, &given_back)
+                    }
+                    AgentCommand::Interrupt => {}
                     AgentCommand::SetConfigOption { change, value, .. } => {
                         let level = value.as_value_id().map(|id| id.0.to_string());
                         let _ = events.send(AgentEvent::ConfigOptions {
@@ -264,6 +289,23 @@ impl Backend for Scripted {
                 config_options: thinking("low"),
             })
         })
+    }
+}
+
+/// Gives back each of `ids` the agent was delivered and still has.
+fn give_back(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    handed: &mut Vec<PromptId>,
+    ids: Vec<PromptId>,
+    given_back: &Mutex<Vec<PromptId>>,
+) {
+    for id in ids {
+        let recalled = handed.contains(&id);
+        if recalled {
+            given_back.lock().unwrap().push(id.clone());
+        }
+        handed.retain(|handed| *handed != id);
+        let _ = events.send(AgentEvent::Recalled { id, recalled });
     }
 }
 
@@ -294,6 +336,8 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             hang: None,
             hung: Arc::default(),
             gate: None,
+            delivering: Delivering::HOLD,
+            given_back: Arc::default(),
         },
         finish,
     )
@@ -619,6 +663,114 @@ async fn a_prompt_sent_during_a_turn_is_listed_held_and_can_be_withdrawn() {
         assert_eq!(first.block_task().await?.stop_reason, StopReason::EndTurn);
         Ok(())
     });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn initialize_tells_the_deliveries_the_agent_honours() {
+    let (mut backend, _) = scripted(false);
+    backend.delivering = Delivering {
+        now: Delivery::Next,
+        next: Delivery::Next,
+        recall: false,
+    };
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        let initialized = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let meta = initialized.meta.expect("acp-adapter's meta");
+        assert_eq!(
+            meta["acpAdapter"]["delivery"],
+            serde_json::json!({ "now": "next", "next": "next", "recall": false })
+        );
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn a_prompt_delivered_next_is_taken_back_from_the_agent_when_asked_to_wait() {
+    let (mut backend, finish) = scripted(true);
+    backend.delivering = Delivering {
+        now: Delivery::Now,
+        next: Delivery::Next,
+        recall: true,
+    };
+    let given_back = backend.given_back.clone();
+    let (echoed, mut echoes) = mpsc::unbounded_channel::<()>();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |_notification: SessionNotification, _cx| {
+                let _ = echoed.send(());
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            let id: SessionId = session.session_id;
+            let first = cx.send_request(PromptRequest::new(id.clone(), vec!["first".into()]));
+            echoes
+                .recv()
+                .await
+                .expect("the agent took the first prompt");
+            let meta: acp_adapter::acp::v1::schema::Meta =
+                serde_json::from_value(serde_json::json!({ "acpAdapter": { "delivery": "next" } }))
+                    .unwrap();
+            let second =
+                cx.send_request(PromptRequest::new(id.clone(), vec!["second".into()]).meta(meta));
+            let listed = loop {
+                let listed = cx
+                    .send_request(QueueListRequest {
+                        session_id: id.clone(),
+                    })
+                    .block_task()
+                    .await?;
+                if !listed.prompts.is_empty() {
+                    break listed;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(listed.prompts[0].delivery, Delivery::Next);
+            let prompt_id = listed.prompts[0].prompt_id.clone();
+            let redelivered = cx
+                .send_request(QueueDeliverRequest {
+                    session_id: id.clone(),
+                    prompt_id: prompt_id.clone(),
+                    delivery: Delivery::Later,
+                })
+                .block_task()
+                .await?;
+            assert_eq!(redelivered.status, Redelivery::Changed);
+            assert_eq!(*given_back.lock().unwrap(), [PromptId(prompt_id)]);
+            let listed = cx
+                .send_request(QueueListRequest {
+                    session_id: id.clone(),
+                })
+                .block_task()
+                .await?;
+            assert_eq!(listed.prompts[0].delivery, Delivery::Later);
+            let finish = finish.lock().unwrap().clone().expect("opened");
+            let _ = finish.send(());
+            let _ = finish.send(());
+            assert_eq!(first.block_task().await?.stop_reason, StopReason::EndTurn);
+            assert_eq!(second.block_task().await?.stop_reason, StopReason::EndTurn);
+            Ok(())
+        });
     tokio::time::timeout(TIMEOUT, client)
         .await
         .expect("timed out")

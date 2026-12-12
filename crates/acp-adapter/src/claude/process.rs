@@ -235,10 +235,18 @@ async fn unable(
     events: mpsc::UnboundedSender<AgentEvent>,
 ) {
     while let Some(command) = commands.recv().await {
-        if let AgentCommand::Prompt { .. } = command {
-            let _ = events.send(AgentEvent::TurnFailed {
-                error: error.clone(),
-            });
+        match command {
+            AgentCommand::Prompt { .. } => {
+                let _ = events.send(AgentEvent::TurnFailed {
+                    error: error.clone(),
+                });
+            }
+            AgentCommand::Withdraw { ids } => {
+                for id in ids {
+                    let _ = events.send(AgentEvent::Recalled { id, recalled: true });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -274,6 +282,10 @@ pub async fn drive(
             command = commands.recv() => match command {
                 Some(command) => {
                     for out in claude.command(command) {
+                        if let ToClaude::Recalled { id, recalled } = out {
+                            let _ = events.send(AgentEvent::Recalled { id, recalled });
+                            continue;
+                        }
                         let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
                         if failed {
                             // Nothing was written; the prompt fails, or the
@@ -326,11 +338,20 @@ pub async fn drive(
                         // that never took a prompt is not started again, so
                         // a Claude Code that cannot start fails the turn.
                         let mut failed = false;
+                        let mut given_back = Vec::new();
                         for out in claude.restarted() {
+                            if let ToClaude::Recalled { id, recalled } = out {
+                                given_back.push(AgentEvent::Recalled { id, recalled });
+                                continue;
+                            }
                             failed |= carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
                         }
+                        // One that could not be started ends the turn, and
+                        // the session takes what it asked back as given back.
                         if failed {
                             told.extend(claude.exited());
+                        } else {
+                            told.extend(given_back);
                         }
                     } else {
                         told.extend(claude.exited());
@@ -507,6 +528,8 @@ async fn carry_out(
                 let _ = permission::write_reply(write, &reply).await;
             }
         }
+        // Nothing is asked of Claude Code: `drive` tells the session.
+        ToClaude::Recalled { .. } => {}
     }
     false
 }

@@ -193,37 +193,38 @@ async fn a_codex_older_than_acp_adapter_drives_is_refused_with_the_release_it_ne
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_steering_prompt_interrupts_codex_s_turn_and_runs_next() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("codex.log");
-    let said = session_with(config(&log), dir.path(), async |cx, session| {
-        let waiting = cx.send_request(PromptRequest::new(session.clone(), vec!["wait".into()]));
-        let meta: acp_adapter::acp::v1::schema::Meta =
-            serde_json::from_value(serde_json::json!({ "acpAdapter": { "steer": true } })).unwrap();
-        let steered = cx
-            .send_request(PromptRequest::new(session, vec!["instead".into()]).meta(meta))
-            .block_task()
-            .await?;
-        assert_eq!(steered.stop_reason, StopReason::EndTurn);
-        assert_eq!(
-            waiting.block_task().await?.stop_reason,
-            StopReason::Cancelled
-        );
-        Ok(())
-    })
-    .await;
-    assert_eq!(said.len(), 1);
-    assert_eq!(said[0].1, "echo: instead");
-    let log = std::fs::read_to_string(&log).unwrap();
-    let methods: Vec<&str> = log
-        .lines()
-        .filter(|line| line.starts_with("turn/"))
-        .collect();
-    assert_eq!(
-        methods,
-        ["turn/start", "turn/interrupt", "turn/start"],
-        "{log}"
-    );
+async fn a_next_or_now_prompt_is_steered_into_codex_s_turn_and_interrupts_nothing() {
+    for delivery in ["next", "now"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("codex.log");
+        let said = session_with(config(&log), dir.path(), async move |cx, session| {
+            let waiting = cx.send_request(PromptRequest::new(session.clone(), vec!["wait".into()]));
+            let meta: acp_adapter::acp::v1::schema::Meta = serde_json::from_value(
+                serde_json::json!({ "acpAdapter": { "delivery": delivery } }),
+            )
+            .unwrap();
+            let steered = cx
+                .send_request(PromptRequest::new(session, vec!["also".into()]).meta(meta))
+                .block_task();
+            let (waited, steered) = futures::join!(waiting.block_task(), steered);
+            assert_eq!(waited?.stop_reason, StopReason::EndTurn);
+            assert_eq!(
+                steered?.stop_reason,
+                StopReason::EndTurn,
+                "one turn took both"
+            );
+            Ok(())
+        })
+        .await;
+        assert_eq!(said.len(), 1, "{delivery}");
+        assert_eq!(said[0].1, "echo: also", "{delivery}");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let methods: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("turn/"))
+            .collect();
+        assert_eq!(methods, ["turn/start", "turn/steer"], "{delivery}: {log}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

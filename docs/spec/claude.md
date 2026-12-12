@@ -42,12 +42,16 @@ re-encoded. A linked file that is not such an image, cannot be read within a
 few seconds or is larger reaches Claude Code as an `@path` mention, as any
 linked file does.
 
-Claude Code takes prompts in during a turn: the prompts held while it runs
-one of the turn's own tools are written to it then, and it takes them in
-with the tool's results, as it takes a message typed in its own terminal
-while it works. A turn that runs no further tool takes them when it ends.
+Claude Code honours every [delivery](acp-extensions.md#prompts-during-a-turn)
+of a prompt sent during a turn, as it orders a message typed in its own
+terminal while it works. A `next` prompt is taken in with the results of
+the tool that runs; a turn that runs no further tool takes it when it ends.
+A `now` prompt ends the turn once that tool finished, and starts its own;
+a tool Claude Code has called and not started, as one still waiting for
+permission, it declines instead.
 A subagent's tools do not count: what the turn takes in goes to the turn
-itself.
+itself. A prompt given to Claude Code and not yet taken in can be withdrawn
+or delivered otherwise; one it already took in stays.
 
 ## What the client sees
 

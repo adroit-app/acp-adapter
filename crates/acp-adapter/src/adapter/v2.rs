@@ -5,7 +5,7 @@
 //! the agent's history; `session/close` ends the session.
 //!
 //! What v2 has no equivalent for stays acp-adapter's own extension: the
-//! queue methods and `_meta.acpAdapter.steer`.
+//! queue methods and `_meta.acpAdapter.delivery`.
 
 mod checkpoint;
 #[cfg(feature = "session-options")]
@@ -29,9 +29,9 @@ use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Q
 use crate::adapter::convert;
 use crate::adapter::ext::{
     CheckpointRequest, CheckpointResponse, HeldPrompt, IdleRequest, IdleResponse, PromptMeta,
-    QueueChangedNotification, QueueListRequest, QueueListResponse, QueueRemoveRequest,
-    QueueRemoveResponse, RestoreRequest, RestoreResponse, TuiRequest, TuiResponse,
-    UsageLimitsChangedNotification,
+    QueueChangedNotification, QueueDeliverRequest, QueueDeliverResponse, QueueListRequest,
+    QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest, RestoreResponse,
+    TuiRequest, TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
@@ -106,6 +106,7 @@ enum Inbox {
     InitialNext(v1::SessionId, u64, u64),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
+    QueueDeliver(QueueDeliverRequest, Responder<QueueDeliverResponse>),
     Agent(v1::SessionId, u64, Box<AgentEvent>),
     Answered(v1::SessionId, u64, AskId, Answer),
     #[cfg(feature = "session-title")]
@@ -261,6 +262,10 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                forward!(QueueDeliverRequest, Inbox::QueueDeliver),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 {
                     let backend = backend.clone();
                     async move |_request: v2::LogoutAuthRequest,
@@ -345,6 +350,8 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     generation: 0,
                     prompts: HashMap::new(),
                     configs: HashMap::new(),
+                    removals: HashMap::new(),
+                    redeliveries: HashMap::new(),
                     #[cfg(feature = "session-options")]
                     option_queries: HashMap::new(),
                     next_request: 0,
@@ -411,6 +418,8 @@ struct State<B> {
     generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
     configs: HashMap<RequestId, (v1::SessionId, Responder<v2::SetSessionConfigOptionResponse>)>,
+    removals: HashMap<RequestId, Responder<QueueRemoveResponse>>,
+    redeliveries: HashMap<RequestId, Responder<QueueDeliverResponse>>,
     #[cfg(feature = "session-options")]
     option_queries: HashMap<u64, AbortHandle>,
     next_request: u64,
@@ -601,13 +610,27 @@ impl<B: Backend> State<B> {
                     responder.respond_with_error(not_found(&request.session_id))
                 } else {
                     let id = PromptId(request.prompt_id);
-                    let mut removed = false;
+                    let request_id = RequestId(self.next_request);
+                    self.next_request += 1;
+                    self.removals.insert(request_id, responder);
                     self.with_session(&request.session_id, |session| {
-                        let effects = session.withdraw(&id);
-                        removed = effects.is_some();
-                        effects.unwrap_or_default()
+                        session.remove(request_id, &id)
                     });
-                    responder.respond(QueueRemoveResponse { removed })
+                    Ok(())
+                }
+            }
+            Inbox::QueueDeliver(request, responder) => {
+                if !self.sessions.contains_key(&request.session_id) {
+                    responder.respond_with_error(not_found(&request.session_id))
+                } else {
+                    let id = PromptId(request.prompt_id);
+                    let request_id = RequestId(self.next_request);
+                    self.next_request += 1;
+                    self.redeliveries.insert(request_id, responder);
+                    self.with_session(&request.session_id, |session| {
+                        session.deliver(request_id, &id, request.delivery)
+                    });
+                    Ok(())
                 }
             }
             Inbox::Agent(session, generation, event) => {
@@ -803,7 +826,7 @@ impl<B: Backend> State<B> {
                 _ => None,
             })
             .collect();
-        let mut meta = revision_meta();
+        let mut meta = revision_meta(self.backend.delivering());
         if self.backend.supports_permissions() {
             meta["acpAdapter"]
                 .as_object_mut()
@@ -1125,7 +1148,7 @@ impl<B: Backend> State<B> {
         if self.sessions.contains_key(&id) {
             return then.fail(already_open(&id));
         }
-        let mut session = Session::new(id.clone(), VIEW);
+        let mut session = Session::new(id.clone(), VIEW).with_delivering(self.backend.delivering());
         session.offer(opened.config_options);
         session.remember(opened.prompts);
         let AgentLink {
@@ -1261,13 +1284,20 @@ impl<B: Backend> State<B> {
         }
         self.sessions.get_mut(&id).expect("just found").prompted = true;
         let meta = PromptMeta::read(request.meta.as_ref());
+        let delivery = match meta.delivery {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                return responder
+                    .respond_with_error(crate::acp::Error::invalid_params().data(error));
+            }
+        };
         let request_id = RequestId(self.next_request);
         self.next_request += 1;
         self.prompts.insert(request_id, responder);
         let submit = Submit {
             prompt: prompt_v1(&request.prompt),
             key: request.idempotency_key.map(|key| key.as_ref().to_string()),
-            steer: meta.steer,
+            delivery,
         };
         self.with_session(&id, |session| session.prompt(request_id, submit));
         Ok(())
@@ -1440,6 +1470,17 @@ impl<B: Backend> State<B> {
                         .respond_with_error(crate::acp::Error::invalid_params().data(error)),
                 }
             }
+            Effect::Removed { request, removed } => match self.removals.remove(&request) {
+                Some(responder) => responder.respond(QueueRemoveResponse { removed }),
+                None => Ok(()),
+            },
+            Effect::Redelivered {
+                request,
+                redelivery,
+            } => match self.redeliveries.remove(&request) {
+                Some(responder) => responder.respond(QueueDeliverResponse { status: redelivery }),
+                None => Ok(()),
+            },
             Effect::Background => {
                 let activity = self
                     .sessions

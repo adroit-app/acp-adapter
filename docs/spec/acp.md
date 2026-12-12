@@ -5,7 +5,7 @@ OpenCode, Goose, Qwen Code and the like — run behind acp-adapter with
 `acp-adapter acp -- <command> <args>…` or `acp_adapter::wrap::adapter`.
 
 acp-adapter is the agent's ACP client and serves the agent to its own client
-as it serves Claude Code and Codex: the same queue, steering, permission
+as it serves Claude Code and Codex: the same queue, permission
 handling and titles, on ACP v2 and v1. What the agent does well passes
 through as it says it; acp-adapter fills in only what the shared session
 needs and the agent's messages lack.
