@@ -64,6 +64,9 @@ itself.
 - Claude Code's to-do list as the session's plan.
 - A subagent's work in a child session of its own, for a client that
   advertises `subagents`; otherwise its tool calls show on the session.
+  A subagent running in the background stays running past the call that
+  launched it, until it ends; one still running when Claude Code ends, or
+  when a loaded conversation's record stops, ends with it, cancelled.
 - Context usage and cost after each turn.
 - Each compaction of the conversation, automatic or by `/compact`: in
   progress while Claude Code compacts, then completed, failed or cancelled,

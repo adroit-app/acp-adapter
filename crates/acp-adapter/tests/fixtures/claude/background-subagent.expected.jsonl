@@ -1,0 +1,14 @@
+{"taken":"p1"}
+{"session":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_agent","title":"Run sleep and echo","name":"Agent","kind":"think","status":"in_progress","rawInput":{"description":"Run sleep and echo","prompt":"Run the Bash command `sleep 10; echo HELLO` and reply with its output.","subagent_type":"general-purpose","run_in_background":true},"_meta":{"acpAdapter":{"startedAt":1797069584434}}}}
+{"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_agent","title":"Run sleep and echo","description":"general-purpose","state":{"state":"running"},"cwd":"/work"}}
+{"receptive":true}
+{"receptive":false}
+{"session":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_agent","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Async agent launched successfully.\nagentId: a1"}}],"rawOutput":[{"type":"text","text":"Async agent launched successfully.\nagentId: a1"}],"_meta":{"acpAdapter":{"startedAt":1797069584434,"endedAt":1797069584439}}}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LAUNCHED"},"messageId":"msg_2"}}
+{"turnEnded":"end_turn"}
+{"session":"s1/toolu_agent","update":{"sessionUpdate":"tool_call","toolCallId":"toolu_bash","title":"Sleep 10 seconds then echo HELLO","name":"Bash","kind":"execute","status":"in_progress","rawInput":{"command":"sleep 10; echo HELLO","description":"Sleep 10 seconds then echo HELLO"},"_meta":{"acpAdapter":{"startedAt":1797069585411}}}}
+{"session":"s1/toolu_agent","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","content":[{"type":"content","content":{"type":"text","text":"```console\nHELLO\n```"}}],"rawOutput":"HELLO","_meta":{"acpAdapter":{"startedAt":1797069585411,"endedAt":1797069595471}}}}
+{"session":"s1/toolu_agent","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"HELLO"},"messageId":"msg_4"}}
+{"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_agent","state":{"state":"idle","stopReason":"end_turn"}}}
+{"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"FINISHED"},"messageId":"msg_5"}}
+{"turnEnded":"end_turn"}
