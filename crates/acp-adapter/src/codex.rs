@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use crate::acp::BoxFuture;
 use crate::acp::v1::schema::{AuthMethod, AuthMethodTerminal, SessionId};
 use crate::adapter::{
-    Adapter, AgentInfo, AgentLink, Backend, HistoryEntry, ListQuery, Open, Opened, SessionPage,
+    Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
 };
 use crate::command::{Env, LoginCommand};
 use crate::links::{self, Images};
@@ -512,12 +512,7 @@ impl Backend for CodexBackend {
                     commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
-                history: opened
-                    .thread
-                    .history
-                    .into_iter()
-                    .map(HistoryEntry::from)
-                    .collect(),
+                history: opened.thread.history,
                 prompts: opened.thread.prompts,
                 session_id: Some(SessionId::new(opened.thread.id)),
                 config_options,

@@ -18,7 +18,7 @@ use crate::acp::v1::schema::{
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
-use crate::adapter::{AgentCommand, AgentEvent, AskId, PromptId};
+use crate::adapter::{AgentCommand, AgentEvent, AskId, Ending, HistoryEntry, PromptId};
 use crate::codex::options::{self, Options};
 use serde_json::{Value, json};
 
@@ -79,9 +79,23 @@ pub struct Thread {
     /// The thread's id, which is the session's.
     pub id: String,
     /// What the session replays, when [`Start::replay`] asked for it.
-    pub history: Vec<(SessionId, SessionUpdate)>,
+    pub history: Vec<HistoryEntry>,
     /// The ids of the prompts the history holds.
     pub prompts: Vec<PromptId>,
+}
+
+impl Thread {
+    /// The updates the history tells, without the turns they fall in.
+    pub fn updates(&self) -> impl Iterator<Item = (&SessionId, &SessionUpdate)> {
+        self.history.iter().filter_map(|entry| match entry {
+            HistoryEntry::Update { session, update } => Some((session, update.as_ref())),
+            _ => None,
+        })
+    }
+
+    fn said(&mut self, session: SessionId, update: SessionUpdate) {
+        self.history.push(HistoryEntry::from((session, update)));
+    }
 }
 
 /// Why the thread could not be opened.
@@ -194,6 +208,8 @@ pub struct Codex {
     skills: Vec<Skill>,
     /// The history read back so far, while the thread opens.
     history: Thread,
+    /// The turn the listed history is in, and when its latest item ended.
+    listed_turn: Option<(String, Option<u64>)>,
     /// The thread's model and reasoning effort.
     options: Options,
     /// The models listed so far, while Codex lists them page by page.
@@ -310,6 +326,7 @@ impl Codex {
             asks: HashMap::new(),
             skills: Vec::new(),
             history: Thread::default(),
+            listed_turn: None,
             options: Options::default(),
             listing: Vec::new(),
             options_ready: false,
@@ -404,9 +421,7 @@ impl Codex {
         if item["type"] == "agentMessage" && item["delivery"] == "async" {
             if let Some(text) = item["text"].as_str() {
                 let id = item["id"].as_str().unwrap_or_default();
-                self.history
-                    .history
-                    .push((session, message_chunk(id, text)));
+                self.history.said(session, message_chunk(id, text));
             }
             return;
         }
@@ -451,8 +466,7 @@ impl Codex {
                 if let Some(block) = block {
                     let chunk = ContentChunk::new(block).message_id(MessageId::new(id.as_str()));
                     self.history
-                        .history
-                        .push((session.clone(), SessionUpdate::UserMessageChunk(chunk)));
+                        .said(session.clone(), SessionUpdate::UserMessageChunk(chunk));
                 }
             }
             return;
@@ -464,7 +478,7 @@ impl Codex {
         }
         for event in step.events {
             if let AgentEvent::Update { session, update } = event {
-                self.history.history.push((session, update));
+                self.history.said(session, update);
             }
         }
     }
@@ -935,6 +949,7 @@ impl Codex {
                 Some(error) => {
                     tracing::debug!(%error, "Codex did not list the thread's items; reading its turns");
                     self.history = Thread::default();
+                    self.listed_turn = None;
                     let params = json!({ "threadId": self.thread, "includeTurns": true });
                     let request = self.request(Call::Read, "thread/read", params);
                     step.send.push(request);
@@ -970,9 +985,19 @@ impl Codex {
                 for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
                     // Turns stamp themselves in seconds; their items are not.
                     let started = turn["startedAt"].as_u64().map(|at| at * 1000);
-                    let ended = turn["completedAt"].as_u64().map(|at| at * 1000).or(started);
+                    let completed = turn["completedAt"].as_u64().map(|at| at * 1000);
+                    let ended = completed.or(started);
+                    self.history
+                        .history
+                        .push(HistoryEntry::TurnBegan { at: started });
                     for item in turn["items"].as_array().into_iter().flatten() {
                         self.replay(item, started, ended);
+                    }
+                    if turn["status"] != "inProgress" {
+                        self.history.history.push(HistoryEntry::TurnEnded {
+                            ending: Some(ending(turn)),
+                            at: completed,
+                        });
                     }
                 }
                 self.ready(step);
@@ -1036,7 +1061,32 @@ impl Codex {
     fn replay_entry(&mut self, entry: &Value) {
         let started = entry["startedAtMs"].as_u64();
         let ended = entry["completedAtMs"].as_u64().or(started);
+        if let Some(turn) = entry["turnId"].as_str()
+            && self
+                .listed_turn
+                .as_ref()
+                .is_none_or(|(listed, _)| listed != turn)
+        {
+            self.end_listed_turn();
+            self.history
+                .history
+                .push(HistoryEntry::TurnBegan { at: started });
+            self.listed_turn = Some((turn.to_string(), None));
+        }
+        if let Some((_, last)) = &mut self.listed_turn {
+            *last = ended.or(*last);
+        }
         self.replay(&entry["item"], started, ended);
+    }
+
+    /// Ends the turn the listed history is in, where its latest item ended:
+    /// the items do not say how it ended.
+    fn end_listed_turn(&mut self) {
+        if let Some((_, at)) = self.listed_turn.take() {
+            self.history
+                .history
+                .push(HistoryEntry::TurnEnded { ending: None, at });
+        }
     }
 
     fn history_entries(&mut self, entries: Vec<Value>, next: Option<String>, step: &mut Step) {
@@ -1062,6 +1112,7 @@ impl Codex {
             let request = self.items_request(Some(cursor));
             step.send.push(request);
         } else {
+            self.end_listed_turn();
             self.ready(step);
         }
     }
@@ -1504,27 +1555,10 @@ impl Codex {
         }
         self.by_itself = None;
         step.events.extend(self.usage());
-        let event = match turn["status"].as_str() {
-            Some("interrupted") => AgentEvent::TurnEnded {
-                stop: StopReason::Cancelled,
-            },
-            Some("failed") if auth::unauthorized(&turn["error"]) => AgentEvent::SignInRequired {
-                error: turn["error"]["message"]
-                    .as_str()
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or("Codex is not signed in")
-                    .to_string(),
-            },
-            Some("failed") => AgentEvent::TurnFailed {
-                error: turn["error"]["message"]
-                    .as_str()
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or("the turn failed")
-                    .to_string(),
-            },
-            _ => AgentEvent::TurnEnded {
-                stop: StopReason::EndTurn,
-            },
+        let event = match ending(turn) {
+            Ending::Stopped(stop) => AgentEvent::TurnEnded { stop },
+            Ending::Failed(error) => AgentEvent::TurnFailed { error },
+            Ending::AuthRequired(error) => AgentEvent::SignInRequired { error },
         };
         // The session runs the first prompt handed to the turn that the turn
         // did not take as the next turn, but none before a sign-in.
@@ -1628,6 +1662,25 @@ fn tool_call(id: &str, item: &Value, status: ToolCallStatus, meta: Meta) -> Tool
 }
 
 /// A chunk of the agent message `item`.
+/// How `turn`, ended, ended.
+fn ending(turn: &Value) -> Ending {
+    let error = |otherwise: &str| {
+        turn["error"]["message"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+            .unwrap_or(otherwise)
+            .to_string()
+    };
+    match turn["status"].as_str() {
+        Some("interrupted") => Ending::Stopped(StopReason::Cancelled),
+        Some("failed") if auth::unauthorized(&turn["error"]) => {
+            Ending::AuthRequired(error("Codex is not signed in"))
+        }
+        Some("failed") => Ending::Failed(error("the turn failed")),
+        _ => Ending::Stopped(StopReason::EndTurn),
+    }
+}
+
 fn message_chunk(item: &str, text: &str) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(
         ContentChunk::new(text.to_string().into()).message_id(MessageId::new(item)),

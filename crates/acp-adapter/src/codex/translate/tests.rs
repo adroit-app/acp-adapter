@@ -986,9 +986,9 @@ fn a_question_without_options_still_offers_a_text_form() {
 fn replayed_async_questions_are_history_and_do_not_ask_again() {
     let mut codex = Codex::new(start());
     codex.replay(&json!({ "type": "agentMessage", "id": "old-question", "delivery": "async", "text": "Where?", "questions": [{ "title": "Where?", "options": ["staging"] }] }), Some(1), Some(2));
-    assert_eq!(codex.history.history.len(), 1);
+    assert_eq!(codex.history.updates().count(), 1);
     assert!(matches!(
-        &codex.history.history[0].1,
+        codex.history.updates().next().unwrap().1,
         SessionUpdate::AgentMessageChunk(_)
     ));
 }
@@ -1073,11 +1073,11 @@ fn user_images_and_mentions_are_not_lost_when_history_is_replayed() {
         None,
         None,
     );
-    assert_eq!(codex.history.history.len(), 3);
+    assert_eq!(codex.history.updates().count(), 3);
     assert!(
-        matches!(&codex.history.history[0].1, SessionUpdate::UserMessageChunk(chunk) if matches!(&chunk.content, ContentBlock::Image(_)))
+        matches!(codex.history.updates().next().unwrap().1, SessionUpdate::UserMessageChunk(chunk) if matches!(&chunk.content, ContentBlock::Image(_)))
     );
-    assert!(!format!("{:?}", codex.history.history[2]).contains("$Docs"));
+    assert!(!format!("{:?}", codex.history.updates().nth(2).unwrap()).contains("$Docs"));
 }
 
 #[test]
@@ -1149,12 +1149,12 @@ fn deferred_history_output_is_read_before_later_items_are_replayed() {
     assert_eq!(step.send[0]["method"], "thread/items/read");
     let step = codex.message(&json!({ "id": step.send[0]["id"], "result": { "data": [{ "turnId": "old-turn", "item": { "id": "cmd", "type": "commandExecution", "command": "ls", "status": "completed", "aggregatedOutput": "a.rs", "exitCode": 0 } }] } }));
     let thread = step.opened.unwrap().unwrap();
-    assert_eq!(thread.history.len(), 3);
+    assert_eq!(thread.updates().count(), 3);
     assert!(
-        matches!(&thread.history[1].1, SessionUpdate::ToolCallUpdate(c) if c.fields.content.is_some())
+        matches!(thread.updates().nth(1).unwrap().1, SessionUpdate::ToolCallUpdate(c) if c.fields.content.is_some())
     );
     assert!(matches!(
-        &thread.history[2].1,
+        thread.updates().nth(2).unwrap().1,
         SessionUpdate::AgentMessageChunk(_)
     ));
 }
@@ -1455,4 +1455,96 @@ fn a_turn_started_for_a_prompt_the_session_then_withdrew_is_stopped_unreported()
     assert!(stopped.events.is_empty(), "{:?}", stopped.events);
     let next = prompt(&mut codex, "p3", "next");
     assert_eq!(next.send[0]["method"], "turn/start");
+}
+
+/// Each turn bound a thread's history holds: `"began"` or how the turn
+/// ended, and when.
+fn turn_bounds(thread: &Thread) -> Vec<(String, Option<u64>)> {
+    thread
+        .history
+        .iter()
+        .filter_map(|entry| match entry {
+            HistoryEntry::TurnBegan { at } => Some(("began".into(), *at)),
+            HistoryEntry::TurnEnded { ending, at } => Some((format!("{ending:?}"), *at)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A translation resuming thread `thr-1`, asked for its items.
+fn resuming() -> Codex {
+    let mut codex = Codex::new(Start {
+        thread: Some("thr-1".into()),
+        replay: true,
+        ..start()
+    });
+    codex.begin();
+    codex.message(&json!({ "id": 1, "result": {} }));
+    codex.message(&json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }));
+    codex
+}
+
+#[test]
+fn a_listed_thread_s_turns_begin_and_end_where_its_items_change_turns() {
+    let mut codex = resuming();
+    let step = codex.message(&json!({ "id": 3, "result": { "data": [
+        { "turnId": "t1", "startedAtMs": 10, "completedAtMs": 10, "item": { "type": "userMessage", "id": "u1", "content": [{ "type": "text", "text": "hi" }] } },
+        { "turnId": "t1", "startedAtMs": 11, "completedAtMs": 15, "item": { "type": "agentMessage", "id": "m1", "text": "hello" } },
+    ], "nextCursor": "page-2" } }));
+    assert!(step.opened.is_none());
+    let step = codex.message(&json!({ "id": step.send[0]["id"], "result": { "data": [
+        { "turnId": "t2", "startedAtMs": 20, "completedAtMs": 20, "item": { "type": "userMessage", "id": "u2", "content": [{ "type": "text", "text": "again" }] } },
+        { "turnId": "t2", "startedAtMs": 21, "completedAtMs": 29, "item": { "type": "agentMessage", "id": "m2", "text": "hello again" } },
+    ], "nextCursor": null } }));
+    let thread = step.opened.unwrap().unwrap();
+    assert_eq!(
+        turn_bounds(&thread),
+        [
+            ("began".into(), Some(10)),
+            ("None".into(), Some(15)),
+            ("began".into(), Some(20)),
+            ("None".into(), Some(29)),
+        ]
+    );
+    assert!(matches!(
+        thread.history.first(),
+        Some(HistoryEntry::TurnBegan { .. })
+    ));
+    assert!(matches!(
+        thread.history.last(),
+        Some(HistoryEntry::TurnEnded { .. })
+    ));
+}
+
+#[test]
+fn a_read_thread_s_turns_end_as_their_status_says() {
+    let mut codex = resuming();
+    let step = codex
+        .message(&json!({ "id": 3, "error": { "code": -32601, "message": "unknown method" } }));
+    assert_eq!(step.send[0]["method"], "thread/read");
+    let turn = |id: &str, status: &str, started: u64, completed: Value, error: Value| {
+        json!({ "id": id, "status": status, "startedAt": started, "completedAt": completed, "error": error,
+            "items": [{ "type": "userMessage", "id": format!("u-{id}"), "content": [{ "type": "text", "text": id }] }] })
+    };
+    let step = codex.message(
+        &json!({ "id": step.send[0]["id"], "result": { "thread": { "id": "thr-1", "turns": [
+        turn("t1", "completed", 1, json!(2), Value::Null),
+        turn("t2", "interrupted", 3, json!(4), Value::Null),
+        turn("t3", "failed", 5, json!(6), json!({ "message": "boom" })),
+        turn("t4", "inProgress", 7, Value::Null, Value::Null),
+    ] } } }),
+    );
+    let thread = step.opened.unwrap().unwrap();
+    assert_eq!(
+        turn_bounds(&thread),
+        [
+            ("began".into(), Some(1000)),
+            ("Some(Stopped(EndTurn))".into(), Some(2000)),
+            ("began".into(), Some(3000)),
+            ("Some(Stopped(Cancelled))".into(), Some(4000)),
+            ("began".into(), Some(5000)),
+            ("Some(Failed(\"boom\"))".into(), Some(6000)),
+            ("began".into(), Some(7000)),
+        ]
+    );
 }

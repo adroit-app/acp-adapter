@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use acp_adapter::acp::v1::schema::ContentBlock;
-use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, PromptId};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, HistoryEntry, PromptId};
 use acp_adapter::codex::translate::{Codex, Start};
 use serde_json::{Value, json};
 
@@ -221,7 +221,21 @@ fn a_thread_s_history_replays_its_items_page_by_page_with_the_prompts_it_was_sen
     let mut records: Vec<Value> = thread
         .history
         .iter()
-        .map(|(session, update)| json!({ "session": session.0, "update": update }))
+        .map(|entry| match entry {
+            HistoryEntry::Update { session, update } => {
+                json!({ "session": session.0, "update": update })
+            }
+            #[cfg(feature = "v2")]
+            HistoryEntry::V2Update { session, update } => {
+                json!({ "session": session.0, "v2": update })
+            }
+            HistoryEntry::TurnBegan { at } => json!({ "turn": "began", "at": at }),
+            HistoryEntry::TurnEnded { ending, at } => json!({
+                "turn": "ended",
+                "ending": ending.as_ref().map(|ending| format!("{ending:?}")),
+                "at": at,
+            }),
+        })
         .collect();
     records.push(
         json!({ "prompts": thread.prompts.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),

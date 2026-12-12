@@ -28,6 +28,12 @@ forked is left as it is. `session/list` lists Codex's
 threads, most recently updated first, titled by their name or their first
 message.
 
+On v2, a replay tells each of the thread's
+[turns](acp-extensions.md#turns-on-replay-v2) where it began and ended. A
+turn ends with how it ended when this Codex records it; otherwise, when
+its last item ended, without a stop reason. A turn Codex records as still
+running is left running.
+
 The client's MCP servers reach Codex beside its own, those over stdio or
 HTTP.
 
