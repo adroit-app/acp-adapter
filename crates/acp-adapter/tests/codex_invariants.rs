@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use acp_adapter::acp::v1::schema::{ContentBlock, SessionId};
 use acp_adapter::adapter::{
-    AgentCommand, AgentEvent, Answer, AskId, ClientView, Effect, PromptId, Protocol, RequestId,
-    Session, Submit,
+    AgentCommand, AgentEvent, Answer, AskId, ClientView, Delivering, Delivery, Effect, PromptId,
+    Protocol, RequestId, Session, Submit,
 };
 use acp_adapter::codex::translate::{Codex, Start};
 use serde_json::{Value, json};
@@ -132,10 +132,10 @@ struct Ledger {
     answered: HashMap<u64, u32>,
     taken: HashSet<PromptId>,
     in_flight: Option<PromptId>,
-    /// Prompts handed to the turn in flight that Codex has not taken, which
-    /// run as the next turns.
+    /// Prompts delivered to the turn in flight that Codex has not taken,
+    /// which run as the next turns.
     handed: VecDeque<PromptId>,
-    /// Prompts Codex took into a running turn, and those handed that ran
+    /// Prompts Codex took into a running turn, and those delivered that ran
     /// as the next turn instead.
     steered: u32,
     ran_next: u32,
@@ -167,16 +167,26 @@ impl Rig {
                                 !self.ledger.taken.contains(id),
                                 "prompt {id} ran again after it was taken"
                             );
-                            if let Some(running) = &self.ledger.in_flight {
-                                assert!(
-                                    self.ledger.taken.contains(running),
-                                    "{id} handed to a turn Codex had not taken"
-                                );
-                                self.ledger.handed.push_back(id.clone());
-                            } else {
-                                self.ledger.in_flight = Some(id.clone());
-                                self.ledger.turns_started += 1;
-                            }
+                            assert!(
+                                self.ledger.in_flight.is_none(),
+                                "{id} was sent while a turn ran"
+                            );
+                            self.ledger.in_flight = Some(id.clone());
+                            self.ledger.turns_started += 1;
+                        }
+                        AgentCommand::Deliver { id, .. } => {
+                            assert!(
+                                !self.ledger.taken.contains(id),
+                                "prompt {id} was delivered again after it was taken"
+                            );
+                            assert!(
+                                self.ledger
+                                    .in_flight
+                                    .as_ref()
+                                    .is_some_and(|running| self.ledger.taken.contains(running)),
+                                "{id} delivered to a turn Codex had not taken"
+                            );
+                            self.ledger.handed.push_back(id.clone());
                         }
                         AgentCommand::Withdraw { ids } => {
                             self.ledger.handed.retain(|handed| !ids.contains(handed));
@@ -212,7 +222,7 @@ impl Rig {
                     self.ledger.turns_ended += 1;
                 }
                 self.ledger.asks.clear();
-                // A prompt handed to the turn and not taken runs next.
+                // A prompt delivered to the turn and not taken runs next.
                 if let Some(next) = self.ledger.handed.pop_front() {
                     self.ledger.in_flight = Some(next);
                     self.ledger.turns_started += 1;
@@ -253,7 +263,12 @@ fn rig() -> Rig {
                 compaction: true,
                 protocol: Protocol::V2,
             },
-        ),
+        )
+        .with_delivering(Delivering {
+            now: Delivery::Next,
+            next: Delivery::Next,
+            recall: false,
+        }),
         codex,
         server: Server::default(),
         ledger: Ledger::default(),
@@ -274,7 +289,11 @@ fn run(seed: u64, steps: usize) -> (u32, usize, u32, u32) {
                     Submit {
                         prompt: vec![ContentBlock::from(format!("prompt {request}"))],
                         key,
-                        steer: rng.next(5) == 0,
+                        delivery: match rng.next(3) {
+                            0 => Delivery::Now,
+                            1 => Delivery::Next,
+                            _ => Delivery::Later,
+                        },
                     },
                 );
                 rig.effects(effects);
@@ -285,7 +304,13 @@ fn run(seed: u64, steps: usize) -> (u32, usize, u32, u32) {
             }
             4 => {
                 if let Some(held) = rig.session.held().first() {
-                    let effects = rig.session.withdraw(&held.id.clone()).unwrap_or_default();
+                    let id = held.id.clone();
+                    let request = RequestId(1_000_000 + rig.ledger.requests);
+                    let effects = if rng.next(2) == 0 {
+                        rig.session.remove(request, &id)
+                    } else {
+                        rig.session.deliver(request, &id, Delivery::Next)
+                    };
                     rig.effects(effects);
                 }
             }
@@ -383,6 +408,6 @@ fn every_request_is_answered_once_every_turn_ends_and_every_approval_closes_with
     assert!(steered > 100, "{steered} prompts steered into a turn");
     assert!(
         ran_next > 100,
-        "{ran_next} handed prompts ran as the next turn"
+        "{ran_next} delivered prompts ran as the next turn"
     );
 }

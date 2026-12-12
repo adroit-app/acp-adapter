@@ -2,8 +2,8 @@
 //! capabilities whatever the agent.
 //!
 //! - [`adapter`] is the ACP Agent side every agent shares: sessions, the
-//!   queue of prompts sent while a turn runs, permission requests,
-//!   deduplication of resent prompts and steering.
+//!   queue of prompts sent while a turn runs and their delivery,
+//!   permission requests, deduplication of resent prompts.
 //! - [`claude`] puts Claude Code behind it.
 //! - [`codex`] puts Codex behind it.
 //! - [`goose`] puts Goose behind it.

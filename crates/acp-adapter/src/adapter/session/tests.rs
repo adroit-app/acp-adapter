@@ -25,7 +25,7 @@ fn submit(prompt: &str) -> Submit {
     Submit {
         prompt: text(prompt),
         key: None,
-        steer: false,
+        delivery: Delivery::Later,
     }
 }
 
@@ -55,6 +55,29 @@ fn responses(effects: &[Effect]) -> Vec<(u64, Outcome)> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Respond { request, outcome } => Some((request.0, outcome.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removals(effects: &[Effect]) -> Vec<(u64, bool)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Removed { request, removed } => Some((request.0, *removed)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn redeliveries(effects: &[Effect]) -> Vec<(u64, Redelivery)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Redelivered {
+                request,
+                redelivery,
+            } => Some((request.0, *redelivery)),
             _ => None,
         })
         .collect()
@@ -161,12 +184,13 @@ fn held_text(held: &Held) -> String {
 }
 
 #[test]
-fn a_held_prompt_can_be_withdrawn_and_its_request_is_answered_cancelled() {
+fn a_held_prompt_can_be_removed_and_its_request_is_answered_cancelled() {
     let mut session = session();
     session.prompt(RequestId(1), submit("first"));
     session.prompt(RequestId(2), submit("second"));
     let id = session.held()[0].id.clone();
-    let effects = session.withdraw(&id).expect("it was held");
+    let effects = session.remove(RequestId(9), &id);
+    assert_eq!(removals(&effects), [(9, true)]);
     assert_eq!(
         responses(&effects),
         [(2, Outcome::Stopped(StopReason::Cancelled))]
@@ -177,11 +201,13 @@ fn a_held_prompt_can_be_withdrawn_and_its_request_is_answered_cancelled() {
 }
 
 #[test]
-fn a_prompt_the_agent_has_already_been_sent_cannot_be_withdrawn() {
+fn a_prompt_whose_turn_runs_cannot_be_removed() {
     let mut session = session();
     let effects = session.prompt(RequestId(1), submit("first"));
     let (id, _) = sent(&effects)[0].clone();
-    assert!(session.withdraw(&id).is_none());
+    let effects = session.remove(RequestId(9), &id);
+    assert_eq!(removals(&effects), [(9, false)]);
+    assert!(responses(&effects).is_empty());
 }
 
 #[test]
@@ -215,42 +241,6 @@ fn cancel_drops_the_held_prompts_too() {
 fn cancel_on_an_idle_session_does_nothing() {
     let mut session = session();
     assert!(session.cancel().is_empty());
-}
-
-#[test]
-fn a_steering_prompt_interrupts_the_turn_and_goes_next() {
-    let mut session = session();
-    session.prompt(RequestId(1), submit("first"));
-    session.prompt(RequestId(2), submit("queued"));
-    let steer = session.prompt(
-        RequestId(3),
-        Submit {
-            steer: true,
-            ..submit("change of plan")
-        },
-    );
-    assert_eq!(commands(&steer), [AgentCommand::Interrupt]);
-    let effects = session.agent(ended());
-    assert_eq!(
-        responses(&effects),
-        [(1, Outcome::Stopped(StopReason::Cancelled))]
-    );
-    assert_eq!(sent(&effects)[0].1, "change of plan");
-    assert_eq!(held_text(&session.held()[0]), "queued");
-}
-
-#[test]
-fn a_steering_prompt_on_an_idle_session_is_an_ordinary_prompt() {
-    let mut session = session();
-    let effects = session.prompt(
-        RequestId(1),
-        Submit {
-            steer: true,
-            ..submit("go")
-        },
-    );
-    assert_eq!(sent(&effects)[0].1, "go");
-    assert!(!commands(&effects).contains(&AgentCommand::Interrupt));
 }
 
 #[test]
@@ -303,15 +293,15 @@ fn a_resent_held_prompt_is_held_once() {
 }
 
 #[test]
-fn a_withdrawn_prompt_leaves_its_key_unused() {
+fn a_removed_prompt_leaves_its_key_unused() {
     let mut session = session();
     session.prompt(RequestId(1), submit("first"));
     session.prompt(RequestId(2), keyed("second", "k2"));
     let id = session.held()[0].id.clone();
-    session.withdraw(&id);
+    session.remove(RequestId(9), &id);
     session.agent(ended());
     let again = session.prompt(RequestId(3), keyed("second", "k2"));
-    assert_eq!(sent(&again).len(), 1, "a withdrawn prompt was never taken");
+    assert_eq!(sent(&again).len(), 1, "a removed prompt was never taken");
 }
 
 #[test]
@@ -1630,11 +1620,27 @@ fn an_async_question_has_a_titled_transcript_call_before_and_after_answering() {
     assert!(answered.iter().any(|e| matches!(e, Effect::Update { update: SessionUpdate::ToolCallUpdate(call), .. } if call.fields.raw_output.is_some())));
 }
 
-// Prompts a running turn takes in: an agent that says it would take a prompt
-// into the turn in flight is handed the held prompts there and then.
+// Prompts sent during a turn are delivered as they ask: held until the turn
+// ends, or given to an agent that takes them into its running turn.
 
-/// A session whose turn for "first" the agent took, with `held` held behind
-/// it.
+/// An agent that takes `next` prompts into its turn, ends its turn for `now`
+/// ones, and gives back one it was given, as Claude Code does.
+const TAKES_IN: Delivering = Delivering {
+    now: Delivery::Now,
+    next: Delivery::Next,
+    recall: true,
+};
+
+/// An agent that takes both into its turn and gives nothing back, as Codex
+/// does.
+const FOLDS: Delivering = Delivering {
+    now: Delivery::Next,
+    next: Delivery::Next,
+    recall: false,
+};
+
+/// A session whose turn for "first" the agent took, with `held` sent after
+/// it to be delivered later.
 fn running(mut session: Session, held: &[&str]) -> (Session, PromptId) {
     let first = session.prompt(RequestId(1), submit("first"));
     let (id, _) = sent(&first)[0].clone();
@@ -1645,11 +1651,29 @@ fn running(mut session: Session, held: &[&str]) -> (Session, PromptId) {
     (session, id)
 }
 
-fn steering(prompt: &str) -> Submit {
+fn delivered_as(prompt: &str, delivery: Delivery) -> Submit {
     Submit {
-        steer: true,
+        delivery,
         ..submit(prompt)
     }
+}
+
+/// The prompts the effects deliver into the turn, by their text.
+fn delivered(effects: &[Effect]) -> Vec<(PromptId, String, Delivery)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Agent(AgentCommand::Deliver {
+                id,
+                prompt,
+                delivery,
+            }) => match &prompt[0] {
+                ContentBlock::Text(text) => Some((id.clone(), text.text.clone(), *delivery)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn withdrawn_prompts(effects: &[Effect]) -> Vec<PromptId> {
@@ -1662,82 +1686,120 @@ fn withdrawn_prompts(effects: &[Effect]) -> Vec<PromptId> {
         .collect()
 }
 
+fn queued(session: &Session) -> Vec<(String, Delivery)> {
+    session
+        .held()
+        .iter()
+        .map(|held| (held_text(held), held.delivery))
+        .collect()
+}
+
+/// A session of `delivering` whose turn for "first" runs, with "second"
+/// delivered into it as `delivery`; and the id of "second".
+fn delivering(delivering: Delivering, delivery: Delivery) -> (Session, PromptId) {
+    let (mut session, _) = running(session().with_delivering(delivering), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", delivery));
+    let (id, _, _) = delivered(&effects)[0].clone();
+    (session, id)
+}
+
 #[test]
-fn a_turn_that_takes_prompts_in_is_handed_every_held_prompt_in_order() {
-    let (mut session, _) = running(session(), &["second", "third"]);
-    let effects = session.agent(AgentEvent::Receptive(true));
-    let handed: Vec<String> = sent(&effects).into_iter().map(|(_, text)| text).collect();
-    assert_eq!(handed, ["second", "third"]);
+fn a_later_prompt_is_held_even_by_an_agent_that_takes_prompts_in() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(RequestId(2), submit("second"));
+    assert!(delivered(&effects).is_empty());
+    assert!(sent(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Later)]);
+}
+
+#[test]
+fn a_next_or_now_prompt_is_delivered_into_the_running_turn_at_once() {
+    for delivery in [Delivery::Next, Delivery::Now] {
+        let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+        let effects = session.prompt(RequestId(2), delivered_as("second", delivery));
+        let delivered: Vec<(String, Delivery)> = delivered(&effects)
+            .into_iter()
+            .map(|(_, text, delivery)| (text, delivery))
+            .collect();
+        assert_eq!(delivered, [("second".into(), delivery)]);
+        assert_eq!(
+            queued(&session),
+            [("second".into(), delivery)],
+            "listed until the agent takes it in"
+        );
+        assert!(responses(&effects).is_empty());
+    }
+}
+
+#[test]
+fn delivering_a_prompt_never_interrupts_the_turn() {
+    for delivery in [Delivery::Next, Delivery::Now] {
+        for agent in [TAKES_IN, FOLDS, Delivering::HOLD] {
+            let (mut session, _) = running(session().with_delivering(agent), &[]);
+            let effects = session.prompt(RequestId(2), delivered_as("second", delivery));
+            assert!(!commands(&effects).contains(&AgentCommand::Interrupt));
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_takes_no_prompt_in_holds_next_and_now_prompts_until_the_turn_ends() {
+    let (mut session, _) = running(session(), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Now));
+    assert!(delivered(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Later)]);
+    assert_eq!(sent(&session.agent(ended()))[0].1, "second");
+}
+
+#[test]
+fn an_agent_that_cannot_end_its_turn_at_a_step_takes_a_now_prompt_as_next() {
+    let (_, _) = delivering(FOLDS, Delivery::Now);
+    let (mut session, _) = running(session().with_delivering(FOLDS), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Now));
+    assert_eq!(delivered(&effects)[0].2, Delivery::Next);
+}
+
+#[test]
+fn a_prompt_is_delivered_only_once_the_agent_took_the_turn_s_own() {
+    let mut session = session().with_delivering(TAKES_IN);
+    let first = session.prompt(RequestId(1), submit("first"));
+    let (id, _) = sent(&first)[0].clone();
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Next));
+    assert!(delivered(&effects).is_empty());
+
+    let taken = session.agent(AgentEvent::Taken { id });
+    assert_eq!(delivered(&taken)[0].1, "second");
+}
+
+#[test]
+fn on_an_idle_session_every_delivery_is_an_ordinary_prompt() {
+    for delivery in [Delivery::Now, Delivery::Next, Delivery::Later] {
+        let mut session = session().with_delivering(TAKES_IN);
+        let effects = session.prompt(RequestId(1), delivered_as("go", delivery));
+        assert_eq!(sent(&effects)[0].1, "go");
+        assert!(delivered(&effects).is_empty());
+    }
+}
+
+#[test]
+fn a_now_prompt_goes_ahead_of_next_prompts_delivered_before_it() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    session.prompt(RequestId(2), delivered_as("next", Delivery::Next));
+    session.prompt(RequestId(3), delivered_as("now", Delivery::Now));
+    session.prompt(RequestId(4), submit("later"));
     assert_eq!(
-        session.held().iter().map(held_text).collect::<Vec<_>>(),
-        ["second", "third"],
-        "listed until the agent takes them"
+        queued(&session),
+        [
+            ("now".into(), Delivery::Now),
+            ("next".into(), Delivery::Next),
+            ("later".into(), Delivery::Later),
+        ]
     );
-    assert!(
-        sent(&session.agent(AgentEvent::Receptive(true))).is_empty(),
-        "each is handed over once"
-    );
 }
 
 #[test]
-fn a_turn_whose_prompt_the_agent_has_not_taken_is_handed_nothing() {
-    let mut session = session();
-    session.prompt(RequestId(1), submit("first"));
-    session.prompt(RequestId(2), submit("second"));
-    assert!(sent(&session.agent(AgentEvent::Receptive(true))).is_empty());
-}
-
-#[test]
-fn a_prompt_sent_while_the_turn_takes_prompts_in_is_handed_over_at_once() {
-    let (mut session, _) = running(session(), &[]);
-    session.agent(AgentEvent::Receptive(true));
-    let effects = session.prompt(RequestId(2), submit("second"));
-    assert_eq!(sent(&effects)[0].1, "second");
-    assert_eq!(held_text(&session.held()[0]), "second");
-}
-
-#[test]
-fn a_prompt_sent_once_the_turn_stopped_taking_prompts_in_is_held() {
-    let (mut session, _) = running(session(), &[]);
-    session.agent(AgentEvent::Receptive(true));
-    session.agent(AgentEvent::Receptive(false));
-    let effects = session.prompt(RequestId(2), submit("second"));
-    assert!(sent(&effects).is_empty());
-    assert!(session.withdraw(&session.held()[0].id.clone()).is_some());
-}
-
-#[test]
-fn the_next_turn_starts_without_taking_prompts_in() {
-    let (mut session, _) = running(session(), &[]);
-    session.agent(AgentEvent::Receptive(true));
-    session.agent(ended());
-    let next = session.prompt(RequestId(2), submit("second"));
-    let (id, _) = sent(&next)[0].clone();
-    session.agent(AgentEvent::Taken { id });
-    let effects = session.prompt(RequestId(3), submit("third"));
-    assert!(sent(&effects).is_empty());
-}
-
-#[test]
-fn a_cancelled_turn_is_handed_nothing() {
-    let (mut session, _) = running(session(), &[]);
-    session.prompt(RequestId(2), steering("steer"));
-    assert!(sent(&session.agent(AgentEvent::Receptive(true))).is_empty());
-}
-
-#[test]
-fn a_handed_prompt_cannot_be_withdrawn() {
-    let (mut session, _) = running(session(), &["second"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (id, _) = sent(&handed)[0].clone();
-    assert!(session.withdraw(&id).is_none());
-}
-
-#[test]
-fn a_handed_prompt_the_agent_takes_leaves_the_queue_and_is_answered_with_the_turn() {
-    let (mut session, _) = running(session(), &["second"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (id, _) = sent(&handed)[0].clone();
+fn a_delivered_prompt_the_agent_takes_in_leaves_the_queue_and_is_answered_with_the_turn() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
     let taken = session.agent(AgentEvent::Taken { id });
     assert!(taken.contains(&Effect::QueueChanged));
     assert!(session.held().is_empty());
@@ -1759,10 +1821,33 @@ fn a_handed_prompt_the_agent_takes_leaves_the_queue_and_is_answered_with_the_tur
 }
 
 #[test]
-fn a_handed_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent_again() {
-    let (mut session, _) = running(session(), &["second", "third"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (second, _) = sent(&handed)[0].clone();
+fn a_now_prompt_ends_the_turn_and_is_answered_when_its_own_turn_ends() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Now);
+
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(1, Outcome::Stopped(StopReason::EndTurn))],
+        "the turn it ended is answered as it ended"
+    );
+    assert!(sent(&effects).is_empty(), "the agent runs it by itself");
+    assert!(session.busy());
+    assert!(session.held().is_empty());
+
+    session.agent(AgentEvent::Taken { id });
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[test]
+fn a_delivered_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent_again() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Next));
+    let (second, _, _) = delivered(&effects)[0].clone();
+    session.prompt(RequestId(3), delivered_as("third", Delivery::Next));
 
     let effects = session.agent(ended());
     assert_eq!(
@@ -1770,7 +1855,7 @@ fn a_handed_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent
         [(1, Outcome::Stopped(StopReason::EndTurn))]
     );
     assert!(sent(&effects).is_empty(), "the agent runs it by itself");
-    assert!(session.busy());
+    assert!(effects.contains(&Effect::QueueChanged));
 
     session.agent(AgentEvent::Taken { id: second });
     let effects = session.agent(ended());
@@ -1782,43 +1867,245 @@ fn a_handed_prompt_the_turn_did_not_take_starts_the_next_turn_without_being_sent
 }
 
 #[test]
-fn a_handed_prompt_that_becomes_the_next_turn_leaves_the_queue() {
-    let (mut session, _) = running(session(), &["second"]);
-    session.agent(AgentEvent::Receptive(true));
+fn held_prompts_run_after_the_delivered_ones() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &["later"]);
+    let effects = session.prompt(RequestId(3), delivered_as("next", Delivery::Next));
+    let (next, _, _) = delivered(&effects)[0].clone();
     let effects = session.agent(ended());
+    assert!(sent(&effects).is_empty());
+    session.agent(AgentEvent::Taken { id: next });
+    assert_eq!(sent(&session.agent(ended()))[0].1, "later");
+}
+
+#[test]
+fn a_delivered_prompt_is_asked_back_to_be_removed_and_removed_once_the_agent_gives_it_back() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    let effects = session.remove(RequestId(9), &id);
+    assert_eq!(withdrawn_prompts(&effects), std::slice::from_ref(&id));
+    assert!(
+        removals(&effects).is_empty(),
+        "answered once the agent answers"
+    );
+    assert_eq!(session.held().len(), 1, "still queued until then");
+
+    let effects = session.agent(AgentEvent::Recalled { id, recalled: true });
+    assert_eq!(removals(&effects), [(9, true)]);
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::Cancelled))]
+    );
     assert!(effects.contains(&Effect::QueueChanged));
     assert!(session.held().is_empty());
 }
 
 #[test]
-fn a_turn_that_needs_a_sign_in_takes_back_the_handed_prompts_and_holds_them() {
-    let (mut session, _) = running(session(), &["second", "third"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let ids: Vec<PromptId> = sent(&handed).into_iter().map(|(id, _)| id).collect();
+fn a_delivered_prompt_the_agent_keeps_is_not_removed_and_stays_queued_until_taken_in() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.remove(RequestId(9), &id);
+    let effects = session.agent(AgentEvent::Recalled {
+        id: id.clone(),
+        recalled: false,
+    });
+    assert_eq!(removals(&effects), [(9, false)]);
+    assert!(responses(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Next)]);
+
+    let taken = session.agent(AgentEvent::Taken { id });
+    assert!(session.held().is_empty());
+    assert!(taken.contains(&Effect::QueueChanged));
+}
+
+#[test]
+fn an_agent_that_gives_nothing_back_keeps_a_delivered_prompt() {
+    let (mut session, id) = delivering(FOLDS, Delivery::Next);
+    let effects = session.remove(RequestId(9), &id);
+    assert_eq!(removals(&effects), [(9, false)]);
+    assert!(withdrawn_prompts(&effects).is_empty());
+
+    let effects = session.deliver(RequestId(10), &id, Delivery::Later);
+    assert_eq!(redeliveries(&effects), [(10, Redelivery::Kept)]);
+    assert!(withdrawn_prompts(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Next)]);
+}
+
+#[test]
+fn changing_a_held_prompt_to_next_delivers_it_at_once() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &["second"]);
+    let id = session.held()[0].id.clone();
+    let effects = session.deliver(RequestId(9), &id, Delivery::Next);
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Changed)]);
+    assert_eq!(delivered(&effects), [(id, "second".into(), Delivery::Next)]);
+    assert!(effects.contains(&Effect::QueueChanged));
+    assert_eq!(queued(&session), [("second".into(), Delivery::Next)]);
+}
+
+#[test]
+fn changing_a_held_prompt_for_an_agent_that_takes_no_prompt_in_leaves_it_held() {
+    let (mut session, _) = running(session(), &["second"]);
+    let id = session.held()[0].id.clone();
+    let effects = session.deliver(RequestId(9), &id, Delivery::Now);
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Changed)]);
+    assert!(delivered(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Later)]);
+}
+
+#[test]
+fn changing_a_delivered_prompt_asks_it_back_and_delivers_it_again() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Now);
+    let effects = session.deliver(RequestId(9), &id, Delivery::Next);
+    assert_eq!(withdrawn_prompts(&effects), std::slice::from_ref(&id));
+    assert!(redeliveries(&effects).is_empty());
+    assert!(delivered(&effects).is_empty());
+
+    let effects = session.agent(AgentEvent::Recalled {
+        id: id.clone(),
+        recalled: true,
+    });
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Changed)]);
+    assert_eq!(delivered(&effects), [(id, "second".into(), Delivery::Next)]);
+    assert!(responses(&effects).is_empty(), "its request still waits");
+    assert_eq!(queued(&session), [("second".into(), Delivery::Next)]);
+}
+
+#[test]
+fn changing_a_delivered_prompt_to_later_holds_it_once_given_back() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.deliver(RequestId(9), &id, Delivery::Later);
+    let effects = session.agent(AgentEvent::Recalled { id, recalled: true });
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Changed)]);
+    assert!(delivered(&effects).is_empty());
+    assert_eq!(queued(&session), [("second".into(), Delivery::Later)]);
+    assert_eq!(sent(&session.agent(ended()))[0].1, "second");
+}
+
+#[test]
+fn changing_a_delivered_prompt_to_the_delivery_it_has_changes_nothing() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    let effects = session.deliver(RequestId(9), &id, Delivery::Next);
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Changed)]);
+    assert!(commands(&effects).is_empty());
+}
+
+#[test]
+fn a_prompt_the_agent_keeps_when_asked_back_is_answered_as_taken() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Now);
+    session.deliver(RequestId(9), &id, Delivery::Next);
+    let effects = session.agent(AgentEvent::Recalled {
+        id: id.clone(),
+        recalled: false,
+    });
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Taken)]);
+    assert_eq!(queued(&session), [("second".into(), Delivery::Now)]);
+}
+
+#[test]
+fn a_prompt_taken_in_before_the_agent_answers_is_answered_as_taken() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.remove(RequestId(9), &id);
+    session.deliver(RequestId(10), &id, Delivery::Now);
+    let taken = session.agent(AgentEvent::Taken { id: id.clone() });
+    assert_eq!(removals(&taken), [(9, false)]);
+    assert_eq!(redeliveries(&taken), [(10, Redelivery::Taken)]);
+    assert!(session.held().is_empty());
+
+    let late = session.agent(AgentEvent::Recalled {
+        id,
+        recalled: false,
+    });
+    assert!(late.is_empty(), "nothing waits on that answer any more");
+
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [
+            (1, Outcome::Stopped(StopReason::EndTurn)),
+            (2, Outcome::Stopped(StopReason::EndTurn)),
+        ]
+    );
+}
+
+#[test]
+fn changing_a_prompt_the_agent_took_in_answers_taken_and_an_unknown_one_absent() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.agent(AgentEvent::Taken { id: id.clone() });
+    let effects = session.deliver(RequestId(9), &id, Delivery::Later);
+    assert_eq!(redeliveries(&effects), [(9, Redelivery::Taken)]);
+
+    let effects = session.deliver(RequestId(10), &PromptId("nobody".into()), Delivery::Next);
+    assert_eq!(redeliveries(&effects), [(10, Redelivery::Absent)]);
+}
+
+#[test]
+fn the_next_turn_waits_for_the_agent_to_say_whether_it_gives_a_prompt_back() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.prompt(RequestId(3), submit("later"));
+    session.deliver(RequestId(9), &id, Delivery::Later);
+
+    let effects = session.agent(ended());
+    assert!(sent(&effects).is_empty(), "the agent may still run it");
+    assert!(!session.busy());
+
+    let effects = session.agent(AgentEvent::Recalled { id, recalled: true });
+    assert_eq!(sent(&effects)[0].1, "second");
+    assert_eq!(queued(&session), [("later".into(), Delivery::Later)]);
+}
+
+#[test]
+fn a_prompt_the_agent_keeps_after_the_turn_ended_runs_as_its_next_turn() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.remove(RequestId(9), &id);
+    session.agent(ended());
+
+    let effects = session.agent(AgentEvent::Recalled {
+        id,
+        recalled: false,
+    });
+    assert_eq!(removals(&effects), [(9, false)]);
+    assert!(sent(&effects).is_empty(), "the agent runs it by itself");
+    assert!(session.busy());
+}
+
+#[test]
+fn a_turn_that_needs_a_sign_in_takes_back_the_delivered_prompts_and_holds_them() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let mut ids = Vec::new();
+    for (n, prompt) in ["second", "third"].into_iter().enumerate() {
+        let effects = session.prompt(
+            RequestId(2 + n as u64),
+            delivered_as(prompt, Delivery::Next),
+        );
+        ids.push(delivered(&effects)[0].0.clone());
+    }
     let effects = session.agent(AgentEvent::SignInRequired {
         error: "signed out".into(),
     });
     assert_eq!(withdrawn_prompts(&effects), ids);
     assert!(sent(&effects).is_empty(), "nothing runs before a sign-in");
     assert_eq!(
-        session.held().iter().map(held_text).collect::<Vec<_>>(),
-        ["second", "third"]
+        queued(&session),
+        [
+            ("second".into(), Delivery::Next),
+            ("third".into(), Delivery::Next)
+        ]
     );
-    assert!(
-        session.withdraw(&ids[0]).is_some(),
-        "held again, and withdrawable"
+    assert_eq!(
+        removals(&session.remove(RequestId(9), &ids[0])),
+        [(9, true)],
+        "held again, and removable at once"
     );
 }
 
 #[test]
 fn a_keyed_prompt_taken_into_a_turn_is_not_run_again() {
-    let mut session = session();
-    let first = session.prompt(RequestId(1), submit("first"));
-    let (id, _) = sent(&first)[0].clone();
-    session.agent(AgentEvent::Taken { id });
-    session.prompt(RequestId(2), keyed("second", "k"));
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (second, _) = sent(&handed)[0].clone();
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(
+        RequestId(2),
+        Submit {
+            delivery: Delivery::Next,
+            ..keyed("second", "k")
+        },
+    );
+    let (second, _, _) = delivered(&effects)[0].clone();
     session.agent(AgentEvent::Taken { id: second });
     session.agent(ended());
 
@@ -1832,13 +2119,15 @@ fn a_keyed_prompt_taken_into_a_turn_is_not_run_again() {
 
 #[test]
 fn a_keyed_prompt_resent_after_the_turn_took_it_in_is_answered_with_that_turn() {
-    let mut session = session();
-    let first = session.prompt(RequestId(1), submit("first"));
-    let (id, _) = sent(&first)[0].clone();
-    session.agent(AgentEvent::Taken { id });
-    session.prompt(RequestId(2), keyed("second", "k"));
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (second, _) = sent(&handed)[0].clone();
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(
+        RequestId(2),
+        Submit {
+            delivery: Delivery::Next,
+            ..keyed("second", "k")
+        },
+    );
+    let (second, _, _) = delivered(&effects)[0].clone();
     session.agent(AgentEvent::Taken { id: second });
 
     let resent = session.prompt(RequestId(3), keyed("second", "k"));
@@ -1856,10 +2145,8 @@ fn a_keyed_prompt_resent_after_the_turn_took_it_in_is_answered_with_that_turn() 
 }
 
 #[test]
-fn cancel_withdraws_the_handed_prompts_from_the_agent_and_drops_them() {
-    let (mut session, _) = running(session(), &["second"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (second, _) = sent(&handed)[0].clone();
+fn cancel_withdraws_the_delivered_prompts_from_the_agent_and_drops_them() {
+    let (mut session, second) = delivering(TAKES_IN, Delivery::Next);
 
     let effects = session.cancel();
     assert_eq!(withdrawn_prompts(&effects), [second]);
@@ -1883,36 +2170,40 @@ fn cancel_withdraws_the_handed_prompts_from_the_agent_and_drops_them() {
 }
 
 #[test]
-fn a_steering_prompt_goes_ahead_of_the_handed_prompts() {
-    let (mut session, _) = running(session(), &["second"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (second, _) = sent(&handed)[0].clone();
-
-    let effects = session.prompt(RequestId(3), steering("steer"));
-    assert_eq!(withdrawn_prompts(&effects), [second]);
+fn cancel_drops_a_prompt_being_asked_back_and_answers_its_requests() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.remove(RequestId(9), &id);
+    let effects = session.cancel();
+    assert_eq!(removals(&effects), [(9, true)]);
     assert_eq!(
-        session.held().iter().map(held_text).collect::<Vec<_>>(),
-        ["steer", "second"]
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::Cancelled))]
     );
-
-    let ended = session.agent(ended());
-    assert_eq!(sent(&ended)[0].1, "steer");
+    assert!(session.held().is_empty());
 }
 
 #[test]
-fn handed_prompts_are_sent_again_after_an_agent_that_exits_mid_turn() {
-    let (mut session, _) = running(session(), &["second"]);
-    session.agent(AgentEvent::Receptive(true));
-
+fn delivered_prompts_are_sent_again_after_an_agent_that_exits_mid_turn() {
+    let (mut session, _) = delivering(TAKES_IN, Delivery::Next);
     let effects = session.agent(AgentEvent::Exited);
     assert_eq!(sent(&effects)[0].1, "second");
 }
 
 #[test]
-fn v2_a_handed_prompt_is_answered_and_told_as_inserted_when_the_agent_takes_it() {
-    let (mut session, _) = running(v2(), &["second"]);
-    let handed = session.agent(AgentEvent::Receptive(true));
-    let (id, _) = sent(&handed)[0].clone();
+fn a_prompt_being_asked_back_from_an_agent_that_exits_becomes_what_was_asked() {
+    let (mut session, id) = delivering(TAKES_IN, Delivery::Next);
+    session.remove(RequestId(9), &id);
+    let effects = session.agent(AgentEvent::Exited);
+    assert_eq!(removals(&effects), [(9, true)]);
+    assert!(sent(&effects).is_empty());
+    assert!(session.held().is_empty());
+}
+
+#[test]
+fn v2_a_delivered_prompt_is_answered_and_told_as_inserted_when_the_agent_takes_it() {
+    let (mut session, _) = running(v2().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Next));
+    let (id, _, _) = delivered(&effects)[0].clone();
 
     let taken = session.agent(AgentEvent::Taken { id: id.clone() });
     assert_eq!(responses(&taken), [(2, Outcome::Inserted(id.clone()))]);
@@ -1930,9 +2221,9 @@ fn v2_a_handed_prompt_is_answered_and_told_as_inserted_when_the_agent_takes_it()
 }
 
 #[test]
-fn v2_a_handed_prompt_the_turn_did_not_take_keeps_the_session_running() {
-    let (mut session, _) = running(v2(), &["second"]);
-    session.agent(AgentEvent::Receptive(true));
+fn v2_a_delivered_prompt_the_turn_did_not_take_keeps_the_session_running() {
+    let (mut session, _) = running(v2().with_delivering(TAKES_IN), &[]);
+    session.prompt(RequestId(2), delivered_as("second", Delivery::Now));
     let effects = session.agent(ended());
     assert_eq!(
         states(&effects),
@@ -1940,5 +2231,103 @@ fn v2_a_handed_prompt_the_turn_did_not_take_keeps_the_session_running() {
             Activity::Idle(Ending::Stopped(StopReason::EndTurn)),
             Activity::Running
         ]
+    );
+}
+
+/// A session whose turn for "first" runs, with "second" and "third"
+/// delivered into it as `next`, and "second" asked back to be removed; and
+/// the ids of "second" and "third".
+fn second_asked_back() -> (Session, PromptId, PromptId) {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Next));
+    let (second, _, _) = delivered(&effects)[0].clone();
+    let effects = session.prompt(RequestId(3), delivered_as("third", Delivery::Next));
+    let (third, _, _) = delivered(&effects)[0].clone();
+    session.remove(RequestId(9), &second);
+    (session, second, third)
+}
+
+#[test]
+fn a_turn_that_ends_while_a_prompt_is_asked_back_starts_nothing_until_the_agent_answers() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(ended());
+
+    let effects = session.agent(AgentEvent::Taken { id: second });
+    assert_eq!(removals(&effects), [(9, false)]);
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))],
+        "the turn the agent ran was the kept prompt's, not the one after it"
+    );
+}
+
+#[test]
+fn a_delivered_prompt_the_agent_runs_while_another_is_asked_back_is_its_turn() {
+    let (mut session, second, third) = second_asked_back();
+    session.agent(ended());
+
+    session.agent(AgentEvent::Taken { id: third });
+    let effects = session.agent(AgentEvent::Recalled {
+        id: second,
+        recalled: true,
+    });
+    assert_eq!(removals(&effects), [(9, true)]);
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(3, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[test]
+fn a_delivered_prompt_the_agent_keeps_stays_where_it_was_queued() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(AgentEvent::Recalled {
+        id: second,
+        recalled: false,
+    });
+    assert_eq!(
+        queued(&session),
+        [
+            ("second".into(), Delivery::Next),
+            ("third".into(), Delivery::Next),
+        ]
+    );
+}
+
+#[test]
+fn a_delivered_prompt_changed_to_later_waits_behind_the_later_prompts_sent_before_it() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &["held"]);
+    let effects = session.prompt(RequestId(3), delivered_as("next", Delivery::Next));
+    let (next, _, _) = delivered(&effects)[0].clone();
+    session.deliver(RequestId(9), &next, Delivery::Later);
+    session.agent(AgentEvent::Recalled {
+        id: next,
+        recalled: true,
+    });
+    assert_eq!(
+        queued(&session),
+        [
+            ("held".into(), Delivery::Later),
+            ("next".into(), Delivery::Later),
+        ]
+    );
+}
+
+#[test]
+fn a_kept_prompt_the_agent_takes_ahead_of_the_one_after_it_is_its_turn() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(ended());
+    session.agent(AgentEvent::Recalled {
+        id: second.clone(),
+        recalled: false,
+    });
+
+    session.agent(AgentEvent::Taken { id: second });
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))]
     );
 }

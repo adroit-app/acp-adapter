@@ -1,6 +1,7 @@
 # Hand held prompts to a running turn that takes them in
 
-Status: Accepted. Supersedes the consequence of
+Status: Superseded by
+20261212-deliver-a-prompt-sent-during-a-turn-as-the-client-asks-never-by-interrupting.md. Superseded the consequence of
 20261206-hold-the-state-agents-lack-in-the-adapter.md that prompts are
 written to an agent one at a time, when the previous turn has ended.
 

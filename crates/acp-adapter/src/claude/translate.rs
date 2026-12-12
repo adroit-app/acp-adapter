@@ -20,8 +20,8 @@ use crate::acp::v1::schema::{
 };
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{
-    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, PromptId,
-    Question,
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, Delivery,
+    PromptId, Question,
 };
 use serde_json::{Value, json};
 
@@ -41,6 +41,10 @@ pub enum ToClaude {
     /// Answer the permission prompt tool's call `ask` with `reply`, the
     /// tool's result.
     Reply { ask: AskId, reply: Value },
+    /// Tell the session whether Claude Code gave back this prompt, without
+    /// asking it: one not written, or already taken in, is kept; one a
+    /// Claude Code that ended had not taken in is given back.
+    Recalled { id: PromptId, recalled: bool },
 }
 
 /// A call of the permission prompt tool, as the tool received it.
@@ -88,10 +92,10 @@ pub struct Claude {
     /// Prompts written that Claude Code has not said it took, with the
     /// message each was written as.
     pending: VecDeque<(PromptId, Value)>,
+    /// Prompts written that Claude Code was asked to give back and has not
+    /// answered for.
+    recalling: HashSet<PromptId>,
     tools: HashMap<String, Tool>,
-    /// The turn's own tool uses still running: while there is one, Claude
-    /// Code takes a message written to it into the turn with their results.
-    running: HashSet<String>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
     asks: HashMap<AskId, PermissionCall>,
@@ -161,6 +165,8 @@ enum Control {
     Mode { change: ChangeId, value: String },
     /// Set the effort level, for the client's change.
     Effort { change: ChangeId, value: String },
+    /// Give back a prompt written that it has not taken in.
+    Recall { id: PromptId },
 }
 
 impl Control {
@@ -170,7 +176,7 @@ impl Control {
             Self::Model { change, .. }
             | Self::Mode { change, .. }
             | Self::Effort { change, .. } => Some(*change),
-            Self::Initialize | Self::Settings => None,
+            Self::Initialize | Self::Settings | Self::Recall { .. } => None,
         }
     }
 }
@@ -201,8 +207,8 @@ impl Claude {
             session,
             cwd,
             pending: VecDeque::new(),
+            recalling: HashSet::new(),
             tools: HashMap::new(),
-            running: HashSet::new(),
             subagents: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
@@ -357,6 +363,14 @@ impl Claude {
             return;
         }
         let change = match (control, error) {
+            // Claude Code that cannot give it back may have taken it in.
+            (Control::Recall { id }, error) => {
+                self.recalling.remove(&id);
+                let recalled =
+                    error.is_none() && answer["cancelled"] == true && self.forget_pending(&id);
+                events.push(AgentEvent::Recalled { id, recalled });
+                return;
+            }
             // Claude Code that cannot say them keeps what the session
             // offered; a refused change was told above.
             (_, Some(_)) => return,
@@ -443,23 +457,31 @@ impl Claude {
     /// What to tell Claude Code for `command`.
     pub fn command(&mut self, command: AgentCommand) -> Vec<ToClaude> {
         match command {
-            AgentCommand::Prompt { id, prompt } => {
-                let message = json!({
-                    "type": "user",
-                    "message": { "role": "user", "content": user_content(&prompt) },
-                    "parent_tool_use_id": null,
-                    "uuid": id.0,
-                });
-                self.pending.push_back((id, message.clone()));
-                vec![ToClaude::Write(message)]
-            }
+            AgentCommand::Prompt { id, prompt } => self.write_prompt(id, &prompt, None),
+            AgentCommand::Deliver {
+                id,
+                prompt,
+                delivery,
+            } => self.write_prompt(id, &prompt, Some(delivery)),
             AgentCommand::Interrupt => vec![ToClaude::Interrupt],
-            // Claude Code drops what it holds when the interrupt ends it; the
-            // prompts are only not to be written to the next one.
-            AgentCommand::Withdraw { ids } => {
-                self.pending.retain(|(id, _)| !ids.contains(id));
-                Vec::new()
-            }
+            AgentCommand::Withdraw { ids } => ids
+                .into_iter()
+                .map(|id| {
+                    if self.pending.iter().any(|(pending, _)| *pending == id) {
+                        self.recalling.insert(id.clone());
+                        let request = self.control(
+                            Control::Recall { id: id.clone() },
+                            json!({ "subtype": "cancel_async_message", "message_uuid": id.0 }),
+                        );
+                        ToClaude::Write(request)
+                    } else {
+                        ToClaude::Recalled {
+                            id,
+                            recalled: false,
+                        }
+                    }
+                })
+                .collect(),
             AgentCommand::SetConfigOption {
                 change,
                 config,
@@ -517,6 +539,34 @@ impl Claude {
                 }]
             }
         }
+    }
+
+    /// Writes a prompt as the user's message; one delivered during a turn
+    /// carries its priority, which Claude Code orders its queue by.
+    fn write_prompt(
+        &mut self,
+        id: PromptId,
+        prompt: &[ContentBlock],
+        delivery: Option<Delivery>,
+    ) -> Vec<ToClaude> {
+        let mut message = json!({
+            "type": "user",
+            "message": { "role": "user", "content": user_content(prompt) },
+            "parent_tool_use_id": null,
+            "uuid": id.0,
+        });
+        if let Some(delivery) = delivery {
+            message["priority"] = json!(delivery);
+        }
+        self.pending.push_back((id, message.clone()));
+        vec![ToClaude::Write(message)]
+    }
+
+    /// Forgets `id` as written and not taken. False when it was not.
+    fn forget_pending(&mut self, id: &PromptId) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|(pending, _)| pending != id);
+        self.pending.len() != before
     }
 
     /// Claude Code's permission prompt tool was called.
@@ -581,6 +631,7 @@ impl Claude {
         let had_configuration = self.initializing || self.configured;
         self.forget_process();
         self.pending.clear();
+        self.recalling.clear();
         self.in_turn = false;
         let mut events = Vec::new();
         self.abandon_compaction(&mut events);
@@ -599,18 +650,25 @@ impl Claude {
     }
 
     /// Claude Code's process ended before it took the prompts written to it,
-    /// and a new one is started: the prompts are written again. Nothing
-    /// changes for the session, as no turn ran.
+    /// and a new one is started: the prompts are written again, but for
+    /// those it was asked to give back, which it gave back by ending. No
+    /// turn ran.
     pub fn restarted(&mut self) -> Vec<ToClaude> {
         self.forget_process();
-        self.pending
-            .iter()
-            .map(|(_, message)| ToClaude::Write(message.clone()))
-            .collect()
+        let mut told: Vec<ToClaude> = std::mem::take(&mut self.recalling)
+            .into_iter()
+            .filter(|id| self.forget_pending(id))
+            .map(|id| ToClaude::Recalled { id, recalled: true })
+            .collect();
+        told.extend(
+            self.pending
+                .iter()
+                .map(|(_, message)| ToClaude::Write(message.clone())),
+        );
+        told
     }
 
     fn forget_process(&mut self) {
-        self.running.clear();
         #[cfg(feature = "v2")]
         {
             self.background.lost_process(self.in_turn);
@@ -774,20 +832,6 @@ impl Claude {
             self.taken(id, events);
             return;
         }
-        if !self.running.is_empty() {
-            for block in message["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if let Some(id) = block["tool_use_id"].as_str() {
-                    self.running.remove(id);
-                }
-            }
-            if self.running.is_empty() {
-                events.push(AgentEvent::Receptive(false));
-            }
-        }
         let ended = self.at(message);
         for block in message["message"]["content"]
             .as_array()
@@ -938,23 +982,6 @@ impl Claude {
                 }
                 Some("tool_use") => self.tool_use(block, &session, at, events),
                 _ => {}
-            }
-        }
-        // A message written after the turn's own tools returned waits for its
-        // next tool or its end, so only their run counts; a subagent's tools
-        // return to the subagent.
-        if message["parent_tool_use_id"].is_null() {
-            let was = !self.running.is_empty();
-            self.running.extend(
-                message["message"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block["type"] == "tool_use")
-                    .filter_map(|block| block["id"].as_str().map(str::to_string)),
-            );
-            if !was && !self.running.is_empty() {
-                events.push(AgentEvent::Receptive(true));
             }
         }
     }
@@ -1145,8 +1172,6 @@ impl Claude {
 
     fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
         self.in_turn = false;
-        // A tool the turn was stopped in never returns.
-        self.running.clear();
         self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
             models

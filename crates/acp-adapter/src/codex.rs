@@ -224,6 +224,14 @@ async fn check_version(
 }
 
 impl Backend for CodexBackend {
+    fn delivering(&self) -> crate::adapter::Delivering {
+        crate::adapter::Delivering {
+            now: crate::adapter::Delivery::Next,
+            next: crate::adapter::Delivery::Next,
+            recall: false,
+        }
+    }
+
     fn supports_permissions(&self) -> bool {
         true
     }

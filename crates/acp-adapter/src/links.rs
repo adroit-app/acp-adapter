@@ -316,29 +316,40 @@ where
                     None => break,
                 },
             };
-            let command = match command {
-                AgentCommand::Prompt { id, prompt } => {
-                    let reading =
-                        read_with(prompt, images, PROMPT_BUDGET, limit, load.clone(), reads);
-                    tokio::pin!(reading);
-                    loop {
-                        tokio::select! {
-                            // The session is looked at first: once it closed,
-                            // a read that ended at the same moment is not
-                            // sent on to it.
-                            biased;
-                            next = commanded.recv() => match next {
-                                Some(next) => waiting.push_back(next),
-                                // The session closed while the files were
-                                // read: the prompt and what followed it have
-                                // nowhere to go.
-                                None => return,
-                            },
-                            prompt = &mut reading => break AgentCommand::Prompt { id, prompt },
-                        }
+            let (id, prompt, delivery) = match command {
+                AgentCommand::Prompt { id, prompt } => (id, prompt, None),
+                AgentCommand::Deliver {
+                    id,
+                    prompt,
+                    delivery,
+                } => (id, prompt, Some(delivery)),
+                command => {
+                    if agent.send(command).is_err() {
+                        break;
                     }
+                    continue;
                 }
-                command => command,
+            };
+            let reading = read_with(prompt, images, PROMPT_BUDGET, limit, load.clone(), reads);
+            tokio::pin!(reading);
+            let command = loop {
+                tokio::select! {
+                    // The session is looked at first: once it closed,
+                    // a read that ended at the same moment is not
+                    // sent on to it.
+                    biased;
+                    next = commanded.recv() => match next {
+                        Some(next) => waiting.push_back(next),
+                        // The session closed while the files were
+                        // read: the prompt and what followed it have
+                        // nowhere to go.
+                        None => return,
+                    },
+                    prompt = &mut reading => break match delivery {
+                        Some(delivery) => AgentCommand::Deliver { id, prompt, delivery },
+                        None => AgentCommand::Prompt { id, prompt },
+                    },
+                }
             };
             if agent.send(command).is_err() {
                 break;

@@ -4,9 +4,11 @@
 # `app-server` speaks the app-server protocol on stdio: it answers each turn
 # with "echo: <text>", followed by "[localImage <path>]" for each local image
 # it was given; a prompt "wait" runs until interrupted, and a prompt
-# "ask" asks to run a command and echoes the decision; `thread/fork` names
-# the copy `thr-fork-<n>`, whose items are the thread's. A thread runs
-# gpt-5.5 at high effort; `model/list` lists gpt-5.5 and gpt-5.5-mini.
+# "ask" asks to run a command and echoes the decision; `turn/steer` ends the
+# turn that waits with "echo: <text>" of the input steered into it;
+# `thread/fork` names the copy `thr-fork-<n>`, whose items are the thread's.
+# A thread runs gpt-5.5 at high effort; `model/list` lists gpt-5.5 and
+# gpt-5.5-mini.
 # `--log FILE` before `app-server` appends the arguments and every method
 # received to FILE, and `chose <model> <effort>` for a turn that sets either.
 # With `--usage FILE`, or a `usage.json` in `$CODEX_HOME`, each turn says
@@ -169,6 +171,15 @@ while (my $line = <STDIN>) {
                     command => 'ls', cwd => '/work', commandActions => [] } });
         } else {
             reply_turn($turn, "echo: $text");
+        }
+    } elsif ($method eq 'turn/steer') {
+        my $text = join '', map { $_->{text} // '' } @{ $params->{input} // [] };
+        if (defined $waiting && $params->{expectedTurnId} eq $waiting) {
+            send_message({ id => $id, result => { turnId => $waiting } });
+            reply_turn($waiting, "echo: $text");
+            undef $waiting;
+        } else {
+            send_message({ id => $id, error => { code => -32600, message => 'no active turn to steer' } });
         }
     } elsif ($method eq 'turn/interrupt') {
         send_message({ id => $id, result => {} });

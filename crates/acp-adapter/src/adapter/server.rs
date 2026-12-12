@@ -26,12 +26,13 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::adapter::agent::{
-    AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, PromptId, Question,
+    AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, Delivering, PromptId, Question,
 };
 use crate::adapter::client::{ClientCall, ClientSide};
 use crate::adapter::ext::{
-    HeldPrompt, PromptMeta, QueueChangedNotification, QueueListRequest, QueueListResponse,
-    QueueRemoveRequest, QueueRemoveResponse, UsageLimitsChangedNotification,
+    DELIVERY, HeldPrompt, PromptMeta, QueueChangedNotification, QueueDeliverRequest,
+    QueueDeliverResponse, QueueListRequest, QueueListResponse, QueueRemoveRequest,
+    QueueRemoveResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::session::{ClientView, Effect, Outcome, Protocol, RequestId, Session, Submit};
 
@@ -247,6 +248,13 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Whether v2 restoration waits for an ordered ConfigurationReady event.
+    /// Which deliveries of a prompt sent during a turn the agent honours.
+    /// An agent that takes no prompt into a running turn holds them all
+    /// until the turn ends.
+    fn delivering(&self) -> Delivering {
+        Delivering::HOLD
+    }
+
     fn waits_for_configuration(&self) -> bool {
         false
     }
@@ -420,12 +428,16 @@ pub(crate) fn offered_auth_methods(methods: &[AuthMethod], terminal: bool) -> Ve
         .collect()
 }
 
-/// The `_meta` of an `initialize` response: which ACP acp-adapter speaks.
-pub(crate) fn revision_meta() -> serde_json::Map<String, Value> {
+/// The `_meta` of an `initialize` response: which ACP acp-adapter speaks,
+/// and which deliveries of a prompt sent during a turn the agent honours.
+pub(crate) fn revision_meta(delivering: Delivering) -> serde_json::Map<String, Value> {
     let mut meta = serde_json::Map::new();
     meta.insert(
         "acpAdapter".into(),
-        json!({ "acp": crate::revision::acp_revision().to_json() }),
+        json!({
+            "acp": crate::revision::acp_revision().to_json(),
+            DELIVERY: delivering,
+        }),
     );
     meta
 }
@@ -494,6 +506,15 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                     let inbox = inbox.clone();
                     async move |request: QueueRemoveRequest, responder, _cx| {
                         deliver(&inbox, Inbox::QueueRemove(request, responder))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let inbox = inbox.clone();
+                    async move |request: QueueDeliverRequest, responder, _cx| {
+                        deliver(&inbox, Inbox::QueueDeliver(request, responder))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -645,6 +666,8 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                     generation: 0,
                     prompts: HashMap::new(),
                     configs: HashMap::new(),
+                    removals: HashMap::new(),
+                    redeliveries: HashMap::new(),
                     next_request: 0,
                 };
                 loop {
@@ -688,6 +711,7 @@ enum Inbox {
     Cancel(CancelNotification),
     QueueList(QueueListRequest, Responder<QueueListResponse>),
     QueueRemove(QueueRemoveRequest, Responder<QueueRemoveResponse>),
+    QueueDeliver(QueueDeliverRequest, Responder<QueueDeliverResponse>),
     Agent(SessionId, Box<AgentEvent>),
     Answered(SessionId, AskId, Answer),
     #[cfg(feature = "session-title")]
@@ -754,6 +778,8 @@ struct State<B> {
     generation: u64,
     prompts: HashMap<RequestId, Responder<PromptResponse>>,
     configs: HashMap<RequestId, Responder<SetSessionConfigOptionResponse>>,
+    removals: HashMap<RequestId, Responder<QueueRemoveResponse>>,
+    redeliveries: HashMap<RequestId, Responder<QueueDeliverResponse>>,
     next_request: u64,
 }
 
@@ -806,13 +832,25 @@ impl<B: Backend> State<B> {
                     responder.respond_with_error(no_session(&request.session_id))
                 } else {
                     let id = PromptId(request.prompt_id);
-                    let mut removed = false;
+                    let request_id = self.request_id();
+                    self.removals.insert(request_id, responder);
                     self.with_session(&request.session_id, |session| {
-                        let effects = session.withdraw(&id);
-                        removed = effects.is_some();
-                        effects.unwrap_or_default()
+                        session.remove(request_id, &id)
                     });
-                    responder.respond(QueueRemoveResponse { removed })
+                    Ok(())
+                }
+            }
+            Inbox::QueueDeliver(request, responder) => {
+                if !self.sessions.contains_key(&request.session_id) {
+                    responder.respond_with_error(no_session(&request.session_id))
+                } else {
+                    let id = PromptId(request.prompt_id);
+                    let request_id = self.request_id();
+                    self.redeliveries.insert(request_id, responder);
+                    self.with_session(&request.session_id, |session| {
+                        session.deliver(request_id, &id, request.delivery)
+                    });
+                    Ok(())
                 }
             }
             Inbox::Agent(session, event) => {
@@ -914,7 +952,7 @@ impl<B: Backend> State<B> {
                 )
                 .auth_methods(auth_methods)
                 .agent_info(implementation)
-                .meta(revision_meta()),
+                .meta(revision_meta(self.backend.delivering())),
         )
     }
 
@@ -1004,7 +1042,8 @@ impl<B: Backend> State<B> {
         if self.sessions.contains_key(&session_id) {
             return then.fail(already_open(&session_id));
         }
-        let mut session = Session::new(session_id.clone(), self.view);
+        let mut session =
+            Session::new(session_id.clone(), self.view).with_delivering(self.backend.delivering());
         let config_options = opened.config_options;
         session.offer(config_options.clone());
         session.remember(opened.prompts);
@@ -1085,13 +1124,20 @@ impl<B: Backend> State<B> {
             return responder.respond_with_error(no_session(&request.session_id));
         }
         let meta = PromptMeta::read(request.meta.as_ref());
-        let id = RequestId(self.next_request);
-        self.next_request += 1;
+        let delivery = match meta.delivery {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                return responder.respond_with_error(
+                    agent_client_protocol::Error::invalid_params().data(error),
+                );
+            }
+        };
+        let id = self.request_id();
         self.prompts.insert(id, responder);
         let submit = Submit {
             prompt: request.prompt,
             key: meta.key,
-            steer: meta.steer,
+            delivery,
         };
         self.with_session(&request.session_id, |session| session.prompt(id, submit));
         Ok(())
@@ -1112,6 +1158,13 @@ impl<B: Backend> State<B> {
             session.set_config_option(id, request.config_id, request.value)
         });
         Ok(())
+    }
+
+    /// A number for a request the session answers later.
+    fn request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request);
+        self.next_request += 1;
+        id
     }
 
     /// Runs `step` on a session and carries out its effects.
@@ -1164,6 +1217,17 @@ impl<B: Backend> State<B> {
                     ),
                 }
             }
+            Effect::Removed { request, removed } => match self.removals.remove(&request) {
+                Some(responder) => responder.respond(QueueRemoveResponse { removed }),
+                None => Ok(()),
+            },
+            Effect::Redelivered {
+                request,
+                redelivery,
+            } => match self.redeliveries.remove(&request) {
+                Some(responder) => responder.respond(QueueDeliverResponse { status: redelivery }),
+                None => Ok(()),
+            },
             // v2 only.
             Effect::Inserted { .. } | Effect::State(_) => Ok(()),
             #[cfg(feature = "v2")]

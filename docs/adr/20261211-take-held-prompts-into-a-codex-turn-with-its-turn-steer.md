@@ -2,8 +2,10 @@
 
 Status: Accepted. Supersedes the decision of
 20261206-steer-codex-the-shared-way-and-leave-its-turn-steer-unused.md that
-Codex's `turn/steer` is not used; a steering prompt still stops the turn and
-runs next, the shared way.
+Codex's `turn/steer` is not used. Its decision that held prompts are steered
+into a Codex turn on the shared layer's own account is superseded by
+20261212-deliver-a-prompt-sent-during-a-turn-as-the-client-asks-never-by-interrupting.md; Codex is steered only with the
+prompts a client sends for the turn in flight.
 
 ## Context
 

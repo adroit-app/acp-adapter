@@ -40,6 +40,60 @@ impl std::fmt::Display for AskId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChangeId(pub u64);
 
+/// How a prompt sent while a turn runs reaches the agent.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// The agent is given it at once; the turn in flight ends at its next
+    /// step, and a new turn starts with it.
+    Now,
+    /// The agent is given it at once and takes it into the turn in flight at
+    /// its next step.
+    Next,
+    /// It is held until the turn in flight ends.
+    #[default]
+    Later,
+}
+
+/// Which deliveries an agent honours, as its backend says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Delivering {
+    /// What a prompt asking for [`Delivery::Now`] is delivered as.
+    pub now: Delivery,
+    /// What a prompt asking for [`Delivery::Next`] is delivered as.
+    pub next: Delivery,
+    /// Whether the agent gives back a prompt it was given and has not taken
+    /// in ([`AgentCommand::Withdraw`]).
+    pub recall: bool,
+}
+
+impl Delivering {
+    /// An agent that takes no prompt into a running turn: every prompt sent
+    /// during a turn is held until it ends.
+    pub const HOLD: Self = Self {
+        now: Delivery::Later,
+        next: Delivery::Later,
+        recall: false,
+    };
+
+    /// What a prompt asking for `asked` is delivered as.
+    pub fn honoured(&self, asked: Delivery) -> Delivery {
+        match asked {
+            Delivery::Now => self.now,
+            Delivery::Next => self.next,
+            Delivery::Later => Delivery::Later,
+        }
+    }
+}
+
+impl Default for Delivering {
+    fn default() -> Self {
+        Self::HOLD
+    }
+}
+
 /// What the session tells the agent to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
@@ -48,12 +102,19 @@ pub enum AgentCommand {
         id: PromptId,
         prompt: Vec<ContentBlock>,
     },
+    /// Take this prompt in during the turn in flight, as `delivery`, which is
+    /// never [`Delivery::Later`]. Sent only to an agent whose backend honours
+    /// it; [`AgentEvent::Taken`] tells when the agent took it in.
+    Deliver {
+        id: PromptId,
+        prompt: Vec<ContentBlock>,
+        delivery: Delivery,
+    },
     /// Stop the turn in flight.
     Interrupt,
-    /// Forget these prompts, written during the turn in flight and not yet
-    /// taken: they are not to run. Sent just before [`AgentCommand::Interrupt`],
-    /// so an agent that drops what it holds when interrupted, as Claude Code
-    /// does, does not write them again.
+    /// Give back these prompts, delivered during the turn and not yet taken
+    /// in: they are not to run. Each is answered with
+    /// [`AgentEvent::Recalled`].
     Withdraw { ids: Vec<PromptId> },
     /// The answer to a question the agent asked.
     Answer { ask: AskId, answer: Answer },
@@ -81,11 +142,10 @@ pub enum AgentEvent {
     /// The agent took the prompt: it is now part of the conversation and its
     /// turn runs.
     Taken { id: PromptId },
-    /// Whether a prompt written from now on would be taken into the turn in
-    /// flight at the agent's next step, as Claude Code takes a message
-    /// written while one of its tools runs. Told only by agents that do so;
-    /// a turn starts without it.
-    Receptive(bool),
+    /// The agent's answer to [`AgentCommand::Withdraw`] for one prompt:
+    /// `recalled` when it gave the prompt back, which then never runs;
+    /// otherwise it took the prompt in, or will.
+    Recalled { id: PromptId, recalled: bool },
     /// Something for the client to see, on the session or on one of its
     /// subagents' sessions.
     Update {

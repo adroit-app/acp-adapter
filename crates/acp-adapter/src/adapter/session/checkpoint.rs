@@ -63,6 +63,8 @@ impl Session {
         }
         if self.turn.is_some()
             || !self.held.is_empty()
+            || !self.handed.is_empty()
+            || !self.recalling.is_empty()
             || !self.asks.is_empty()
             || self.cancelling
             || !self.configuring.is_empty()

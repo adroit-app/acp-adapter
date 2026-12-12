@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use acp_adapter::acp::v1::schema::ContentBlock;
-use acp_adapter::adapter::{AgentCommand, AgentEvent, PromptId};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, PromptId};
 use acp_adapter::codex::translate::{Codex, Start};
 use serde_json::{Value, json};
 
@@ -20,7 +20,7 @@ fn fixture(name: &str) -> PathBuf {
 fn record(event: &AgentEvent) -> Value {
     match event {
         AgentEvent::Taken { id } => json!({ "taken": id.0 }),
-        AgentEvent::Receptive(open) => json!({ "receptive": open }),
+        AgentEvent::Recalled { id, recalled } => json!({ "recalled": id.0, "given": recalled }),
         AgentEvent::Update { session, update } => {
             json!({ "session": session.0, "update": update })
         }
@@ -123,7 +123,7 @@ fn every_turn_started_in_a_transcript_is_taken_once_and_ends_once() {
 }
 
 #[test]
-fn a_prompt_handed_while_the_turn_runs_is_steered_into_it() {
+fn a_prompt_delivered_while_the_turn_runs_is_steered_into_it() {
     let mut codex = prompted();
     let transcript = std::fs::read_to_string(fixture("steered.jsonl")).unwrap();
     let mut records = Vec::new();
@@ -131,14 +131,17 @@ fn a_prompt_handed_while_the_turn_runs_is_steered_into_it() {
     for line in transcript.lines() {
         let message: Value = serde_json::from_str(line).unwrap();
         let step = codex.message(&message);
-        let receptive = step
-            .events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::Receptive(true)));
+        let started = step.events.iter().any(|event| {
+            *event
+                == AgentEvent::Taken {
+                    id: PromptId("p1".into()),
+                }
+        });
         records.extend(step.events.iter().map(record));
-        if receptive && !handed {
+        if started && !handed {
             handed = true;
-            let step = codex.command(AgentCommand::Prompt {
+            let step = codex.command(AgentCommand::Deliver {
+                delivery: Delivery::Next,
                 id: PromptId("p2".into()),
                 prompt: vec![ContentBlock::from(
                     "Reply with the single word BANANA.".to_string(),

@@ -174,6 +174,14 @@ pub fn adapter(config: ClaudeConfig) -> Adapter<ClaudeBackend> {
 }
 
 impl Backend for ClaudeBackend {
+    fn delivering(&self) -> crate::adapter::Delivering {
+        crate::adapter::Delivering {
+            now: crate::adapter::Delivery::Now,
+            next: crate::adapter::Delivery::Next,
+            recall: true,
+        }
+    }
+
     fn supports_permissions(&self) -> bool {
         true
     }
