@@ -12,7 +12,8 @@ use acp_adapter::acp::v1::schema::{
 };
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, Open, Opened,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Backend, Ending, HistoryEntry, Open,
+    Opened,
 };
 use tokio::sync::mpsc;
 
@@ -56,18 +57,32 @@ impl Backend for Forking {
         let session = open.session_id.clone();
         let history = match open.fork {
             Some(_) => vec![
-                (
-                    session.clone(),
-                    SessionUpdate::UserMessageChunk(
+                HistoryEntry::TurnBegan { at: Some(5) },
+                HistoryEntry::Update {
+                    session: session.clone(),
+                    update: Box::new(SessionUpdate::UserMessageChunk(
                         ContentChunk::new("earlier".into()).message_id(MessageId::new("m1")),
-                    ),
-                ),
-                (
-                    session.clone(),
-                    SessionUpdate::AgentMessageChunk(
+                    )),
+                },
+                #[cfg(feature = "v2")]
+                HistoryEntry::V2Update {
+                    session: session.clone(),
+                    update: serde_json::from_value(serde_json::json!({
+                        "sessionUpdate": "user_message", "messageId": "m1",
+                        "_meta": { "acpAdapter": { "at": 1 } },
+                    }))
+                    .unwrap(),
+                },
+                HistoryEntry::Update {
+                    session: session.clone(),
+                    update: Box::new(SessionUpdate::AgentMessageChunk(
                         ContentChunk::new("copied answer".into()).message_id(MessageId::new("m2")),
-                    ),
-                ),
+                    )),
+                },
+                HistoryEntry::TurnEnded {
+                    ending: Some(Ending::Stopped(StopReason::EndTurn)),
+                    at: Some(9),
+                },
             ],
             None => Vec::new(),
         };
@@ -348,14 +363,32 @@ mod v2 {
         assert_eq!(
             kinds,
             [
+                (forked.as_str(), "state_update"),
                 (forked.as_str(), "user_message_chunk"),
+                (forked.as_str(), "user_message"),
                 (forked.as_str(), "agent_message_chunk"),
+                (forked.as_str(), "state_update"),
                 (forked.as_str(), "replay_complete"),
                 (forked.as_str(), "state_update"),
             ],
             "{seen:#?}"
         );
-        assert_eq!(seen[3].1["state"], "idle");
+        assert_eq!(
+            seen[0].1,
+            serde_json::json!({
+                "sessionUpdate": "state_update", "state": "running",
+                "_meta": { "acpAdapter": { "at": 5 } },
+            })
+        );
+        assert_eq!(seen[2].1["_meta"]["acpAdapter"]["at"], 1);
+        assert_eq!(
+            seen[4].1,
+            serde_json::json!({
+                "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn",
+                "_meta": { "acpAdapter": { "at": 9 } },
+            })
+        );
+        assert_eq!(seen[6].1["state"], "idle");
     }
 
     #[tokio::test]

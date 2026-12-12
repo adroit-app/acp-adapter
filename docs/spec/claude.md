@@ -70,8 +70,19 @@ or delivered otherwise; one it already took in stays.
   advertises `subagents`; otherwise its tool calls show on the session.
   A subagent running in the background stays running past the call that
   launched it, until it ends; one still running when Claude Code ends, or
-  when a loaded conversation's record stops, ends with it, cancelled.
-- Context usage and cost after each turn.
+  when a loaded conversation's record stops, ends with it, cancelled. On
+  v2 it is listed in the session's background work as its child session.
+  Its end carries the [summary and usage](acp-extensions.md#subagent-reports)
+  Claude Code reports for it.
+- Context usage as the turn goes on, after each message of the model's once
+  the context's size is known, and the turn's cost when it ends.
+- On v2, a loaded or forked conversation's
+  [turns](acp-extensions.md#turns-on-replay-v2), as Claude Code recorded
+  them: each begins at the prompt that started it, and ends where the
+  model last stopped or the user interrupted it, cancelled. A prompt taken
+  in during a turn starts none, and an interruption never shows as the
+  user's message. A turn whose end Claude Code did not record ends without
+  a stop reason.
 - Each compaction of the conversation, automatic or by `/compact`: in
   progress while Claude Code compacts, then completed, failed or cancelled,
   with the summary the conversation goes on from. A loaded or forked
@@ -189,6 +200,13 @@ stay guarded until their terminal notification. Scheduled wakeups whose
 lifetime is not exposed remain conservatively guarded for the session's
 lifetime. Losing the native process does not clear unresolved work. Ambient tasks
 are retained too: hiding activity does not authorize stopping it.
+
+A shell Claude Code runs in the background is a terminal of the session's
+own: its tool call points to it, it is listed in the background work while
+it runs, and it exits once Claude Code says it ended: with the end of its
+output, its exit code when Claude Code wrote one, and
+[how it ended and how long it ran](acp-extensions.md#background-terminals-v2). A loaded or forked conversation shows the
+shell's tool call, without a terminal.
 
 Older Claude Code versions that cannot account for background work leave
 it unreported rather than claiming an empty list. The session process is

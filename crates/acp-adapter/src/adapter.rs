@@ -22,7 +22,8 @@ pub use agent::{
 };
 pub use client::ClientSide;
 pub use server::{
-    Adapter, AgentInfo, AgentLink, Backend, GivenUp, ListQuery, Open, Opened, SessionPage,
+    Adapter, AgentInfo, AgentLink, Backend, GivenUp, HistoryEntry, ListQuery, Open, Opened,
+    SessionPage,
 };
 pub use session::{
     Activity, Checkpoint, ClientView, Effect, Ending, Held, Outcome, Protocol, Redelivery,

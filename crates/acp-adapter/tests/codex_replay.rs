@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use acp_adapter::acp::v1::schema::ContentBlock;
-use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, PromptId};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, HistoryEntry, PromptId};
 use acp_adapter::codex::translate::{Codex, Start};
 use serde_json::{Value, json};
 
@@ -14,6 +14,12 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/codex")
         .join(name)
+}
+
+/// Whether `record` is told with the v2 feature and without it: what only v2
+/// carries is left out of the golden records, which hold either way.
+fn told_either_way(record: &Value) -> bool {
+    record.get("v2Update").is_none()
 }
 
 /// An event as a line of the golden record.
@@ -41,6 +47,10 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::ConfigurationReady { ready } => json!({"configurationReady":ready}),
         #[cfg(feature = "v2")]
         AgentEvent::Background { work } => json!({"background": work}),
+        #[cfg(feature = "v2")]
+        AgentEvent::V2Update { session, update } => {
+            json!({ "session": session.0, "v2Update": update })
+        }
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }
@@ -90,6 +100,7 @@ fn replay(name: &str) -> Vec<Value> {
         .lines()
         .flat_map(|line| codex.message(&serde_json::from_str(line).unwrap()).events)
         .map(|event| record(&event))
+        .filter(told_either_way)
         .collect()
 }
 
@@ -137,7 +148,7 @@ fn a_prompt_delivered_while_the_turn_runs_is_steered_into_it() {
                     id: PromptId("p1".into()),
                 }
         });
-        records.extend(step.events.iter().map(record));
+        records.extend(step.events.iter().map(record).filter(told_either_way));
         if started && !handed {
             handed = true;
             let step = codex.command(AgentCommand::Deliver {
@@ -217,7 +228,21 @@ fn a_thread_s_history_replays_its_items_page_by_page_with_the_prompts_it_was_sen
     let mut records: Vec<Value> = thread
         .history
         .iter()
-        .map(|(session, update)| json!({ "session": session.0, "update": update }))
+        // What only v2 carries is left out, so the record is the same with
+        // the feature or without it.
+        .flat_map(|entry| match entry {
+            HistoryEntry::Update { session, update } => {
+                Some(json!({ "session": session.0, "update": update }))
+            }
+            #[cfg(feature = "v2")]
+            HistoryEntry::V2Update { .. } => None,
+            HistoryEntry::TurnBegan { at } => Some(json!({ "turn": "began", "at": at })),
+            HistoryEntry::TurnEnded { ending, at } => Some(json!({
+                "turn": "ended",
+                "ending": ending.as_ref().map(|ending| format!("{ending:?}")),
+                "at": at,
+            })),
+        })
         .collect();
     records.push(
         json!({ "prompts": thread.prompts.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),

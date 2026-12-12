@@ -326,7 +326,7 @@ impl Backend for ClaudeBackend {
                 Some(path) => {
                     off_the_runtime(move || {
                         std::fs::read_to_string(path).ok().is_some_and(|jsonl| {
-                            !transcript::read(&session, &cwd, &jsonl).updates.is_empty()
+                            !transcript::read(&session, &cwd, &jsonl).entries.is_empty()
                         })
                     })
                     .await?
@@ -538,7 +538,7 @@ impl Backend for ClaudeBackend {
                     commands: links::attaching(commands, IMAGES),
                     events: received,
                 },
-                history: history.updates,
+                history: history.entries,
                 prompts: history.prompts,
                 // Claude Code takes the id the adapter proposes.
                 session_id: None,

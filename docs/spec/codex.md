@@ -28,6 +28,12 @@ forked is left as it is. `session/list` lists Codex's
 threads, most recently updated first, titled by their name or their first
 message.
 
+On v2, a replay tells each of the thread's
+[turns](acp-extensions.md#turns-on-replay-v2) where it began and ended. A
+turn ends with how it ended when this Codex records it; otherwise, when
+its last item ended, without a stop reason. A turn Codex records as still
+running is left running.
+
 The client's MCP servers reach Codex beside its own, those over stdio or
 HTTP.
 
@@ -73,7 +79,8 @@ they came. Codex gives back no prompt it was sent.
 - A subagent Codex spawns as a child session of its own, with its state,
   for a client that advertises `subagents`; otherwise its tool calls show
   on the session.
-- The context used and the window's size after each turn.
+- The context used and the window's size each time Codex counts the
+  turn's tokens.
 - The thread's name as the session's title, when it opens and whenever Codex
   renames it. A title the client sets becomes the thread's name.
 - As the session's available commands: `compact`, `review`,
@@ -159,4 +166,7 @@ setting disables checkpoints; it does not change how the agent runs.
 
 - Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
+- A command left running in the background: Codex gives no way to tell
+  whether it still runs once its turn ended, so it is not shown as
+  background work.
 - `authenticate`: no login runs inside the ACP connection.

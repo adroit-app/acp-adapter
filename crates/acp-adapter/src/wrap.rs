@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::acp::v1::schema::{AuthMethod, AuthMethodId, AuthMethodTerminal, Meta, SessionInfo};
 use crate::acp::{AcpAgent, AcpAgentConfig, BoxFuture};
 use crate::adapter::{
-    Adapter, AgentInfo, AgentLink, Backend, ListQuery, Open, Opened, SessionPage,
+    Adapter, AgentInfo, AgentLink, Backend, HistoryEntry, ListQuery, Open, Opened, SessionPage,
 };
 use crate::command::Env;
 /// The command that signs an agent in; kept here, where it was first given.
@@ -246,7 +246,12 @@ impl Backend for WrapBackend {
                     },
                     events: session.events,
                 },
-                history: session.opened.history,
+                history: session
+                    .opened
+                    .history
+                    .into_iter()
+                    .map(HistoryEntry::from)
+                    .collect(),
                 prompts: Vec::new(),
                 session_id: Some(session.opened.id),
                 config_options: session.opened.config_options,

@@ -12,9 +12,14 @@ use.
 | `_meta.acpAdapter.delivery` | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
-| `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
+| `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
+| `_meta.acpAdapter.summary`, `usage` on a subagent's end | served | served |
+| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served |
+| `_meta.acpAdapter.at` on user messages | not served | served |
+| `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
+| `_meta.acpAdapter.turns`, turns on replay | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
 | `_meta.acpAdapter.permissions` on setup | not served | optional |
@@ -118,6 +123,23 @@ stop reason; a prompt dropped before it ran is answered with
 those given to the agent included. A turn that ends because the agent needs
 a sign-in takes the prompts given to it back too: they are held again, and
 with every held prompt wait for the next prompt the client sends.
+
+## Turns on replay (v2)
+
+The ACP v2 front advertises `_meta.acpAdapter.turns: 1` in `initialize`. A
+replayed session tells its turns as the live session told them: a
+`state_update` `running` where a turn began, and `idle` where it ended, with
+its stop reason when the agent recorded one. A wait for the user's answer is
+no turn boundary and is not replayed. Each boundary says when it happened,
+in milliseconds since the epoch, live and replayed alike, when known:
+
+```json
+{ "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn", "_meta": { "acpAdapter": { "at": 1796489631500 } } }
+```
+
+A replayed `state_update` carries no background work; the state told after
+the replay does. A session replays the turns it ran while open, and those
+its agent's records hold, as each agent's page says.
 
 ## `_acp-adapter/session/idle`
 
@@ -235,24 +257,64 @@ with the same `prompts` list as `_acp-adapter/queue/list`.
 ## Thinking tokens
 
 An `agent_thought_chunk` carries only text the agent wrote. When an agent
-reports how many tokens a turn spent thinking, the turn's `usage_update`
-carries the count, whether or not the agent said what it thought:
+reports how many tokens a turn spent thinking, each of the turn's
+`usage_update`s carries the count so far, whether or not the agent said what
+it thought. A v2 resume replays only the latest `usage_update` of each turn.
 
 ```json
 { "_meta": { "acpAdapter": { "thinkingTokens": 12 } } }
 ```
 
-## Tool call times
+## Times
 
-A tool call says when it started, and its final update when it ended, in
-milliseconds since the epoch. The times are the agent's own where it records
-them, so a replayed session shows the same durations as the live one.
+A tool call, a compaction and a subagent say when they started, and their
+final update when they ended, in milliseconds since the epoch. The times are
+the agent's own where it records them, so a replayed session shows the same
+durations as the live one.
 
 ```json
 { "_meta": { "acpAdapter": { "startedAt": 1796489629033, "endedAt": 1796489631500 } } }
 ```
 
-The final update repeats `startedAt`, as v2 replaces `_meta` keys whole.
+The final update repeats `startedAt`, as v2 replaces `_meta` keys whole. A
+time the agent did not record is left out, as when a replayed compaction
+does not say how long it ran, or a subagent ends with its agent.
+
+On v2, each message of the user's says when the agent took it, on its
+`user_message`, live and replayed, wherever the agent recorded when:
+
+```json
+{ "sessionUpdate": "user_message", "messageId": "…", "_meta": { "acpAdapter": { "at": 1796489629010 } } }
+```
+
+On v2, a thought says when it started once it has text, and when it ended,
+on its `agent_thought`, live and replayed. A time the agent did not record is
+left out, as when a replayed thought shows only when it ended.
+
+```json
+{ "sessionUpdate": "agent_thought", "messageId": "…", "_meta": { "acpAdapter": { "startedAt": 1796489629100, "endedAt": 1796489629400 } } }
+```
+
+## Subagent reports
+
+When an agent reports what a subagent did as it ends, the subagent's final
+`subagent_update` carries it: a short summary and, as far as the agent counts
+them, the tokens it used, the tools it called and how long it ran.
+
+```json
+{ "_meta": { "acpAdapter": { "summary": "Said hello", "usage": { "totalTokens": 1200, "toolUses": 1, "durationMs": 10000 } } } }
+```
+
+## Background terminals (v2)
+
+A terminal the agent owns for a shell it ran in the background exits with
+how the agent says it ended, `completed`, `failed`, `stopped` or `killed`,
+and how long it ran when the agent says. The exit status carries an exit
+code only when the agent recorded one, so a missing code is not success.
+
+```json
+{ "_meta": { "acpAdapter": { "status": "completed", "durationMs": 4115 } } }
+```
 
 ## Usage limits
 

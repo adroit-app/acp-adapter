@@ -17,4 +17,5 @@
 {"session":"thr-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed the "},"messageId":"msg-1"}}
 {"session":"thr-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"off-by-one in `last`."},"messageId":"msg-1"}}
 {"session":"thr-1","update":{"sessionUpdate":"usage_update","used":12455,"size":258400,"_meta":{"acpAdapter":{"thinkingTokens":200}}}}
+{"session":"thr-1","update":{"sessionUpdate":"usage_update","used":12455,"size":258400,"_meta":{"acpAdapter":{"thinkingTokens":200}}}}
 {"turnEnded":"end_turn"}

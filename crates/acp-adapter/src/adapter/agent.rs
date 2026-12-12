@@ -152,6 +152,13 @@ pub enum AgentEvent {
         session: SessionId,
         update: SessionUpdate,
     },
+    /// v2: something for the client to see that only ACP v2 carries, on the
+    /// session or on one of its subagents' sessions. A v1 client is not told.
+    #[cfg(feature = "v2")]
+    V2Update {
+        session: SessionId,
+        update: agent_client_protocol::v2::schema::SessionUpdate,
+    },
     /// The turn in flight ended.
     TurnEnded { stop: StopReason },
     /// The turn in flight failed.
@@ -182,6 +189,32 @@ pub enum AgentEvent {
     /// reported it: every limit it reported, replacing what it reported
     /// before.
     UsageLimits(AccountUsage),
+}
+
+impl AgentEvent {
+    /// v2: when the thought of message `message` started and ended, in
+    /// milliseconds since the epoch, as far as known.
+    #[cfg(feature = "v2")]
+    pub fn thought_times(
+        session: SessionId,
+        message: &str,
+        started: Option<u64>,
+        ended: Option<u64>,
+    ) -> Self {
+        let mut times = serde_json::Map::new();
+        if let Some(started) = started {
+            times.insert("startedAt".into(), started.into());
+        }
+        if let Some(ended) = ended {
+            times.insert("endedAt".into(), ended.into());
+        }
+        let update = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "agent_thought", "messageId": message,
+            "_meta": { "acpAdapter": times },
+        }))
+        .expect("an agent_thought upsert");
+        Self::V2Update { session, update }
+    }
 }
 
 /// A question the agent waits on.

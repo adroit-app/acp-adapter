@@ -86,6 +86,10 @@ struct Detached {
     /// The task's latest run, when Claude Code named one. A resumed task
     /// keeps its id and opens a run that sorts after the ones before.
     run: Option<String>,
+    /// Whether the run's report, its summary and usage, was told.
+    reported: bool,
+    /// When the run ended, once it has and the time is known.
+    ended: Option<u64>,
 }
 
 /// One Claude Code session's translation.
@@ -117,6 +121,17 @@ pub struct Claude {
     /// Messages whose text came as stream events, so the whole message does
     /// not repeat it.
     streamed: HashSet<String>,
+    /// v2: the thoughts streaming, by the id of their message.
+    #[cfg(feature = "v2")]
+    thinking: HashMap<String, Thinking>,
+    /// v2: the tool use that started each background shell, by its task id,
+    /// which is its terminal's id.
+    #[cfg(feature = "v2")]
+    shells: HashMap<String, (String, SessionId)>,
+    /// v2: the end of an ended shell's output, read for the task
+    /// notification that comes next.
+    #[cfg(feature = "v2")]
+    output: Option<Vec<u8>>,
     /// The thinking tokens the turn's messages counted so far.
     thinking_tokens: u64,
     /// The tokens the context holds after the latest message.
@@ -153,6 +168,8 @@ pub struct Claude {
     usage_asked: bool,
     /// Where the latest compaction of the conversation stands.
     compaction: Option<Compaction>,
+    /// When the latest compaction started and ended, as far as known.
+    compaction_times: (Option<u64>, Option<u64>),
     /// How many compactions were given an id of the adapter's own.
     compactions: u64,
 }
@@ -229,6 +246,12 @@ impl Claude {
             subagent_tasks: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
+            #[cfg(feature = "v2")]
+            thinking: HashMap::new(),
+            #[cfg(feature = "v2")]
+            shells: HashMap::new(),
+            #[cfg(feature = "v2")]
+            output: None,
             thinking_tokens: 0,
             context_used: 0,
             context_size: None,
@@ -244,6 +267,7 @@ impl Claude {
             account: None,
             usage_asked: false,
             compaction: None,
+            compaction_times: (None, None),
             compactions: 0,
         }
     }
@@ -319,6 +343,10 @@ impl Claude {
                 &id,
                 None,
                 Some(crate::acp::v1::schema::IdleStopReason::Cancelled),
+                // Ended with Claude Code or the record of it, at no time
+                // either says.
+                None,
+                &Value::Null,
                 &mut events,
             );
         }
@@ -468,8 +496,11 @@ impl Claude {
 
     /// When `message` happened: its timestamp, or now.
     fn at(&self, message: &Value) -> u64 {
+        // Claude Code stamps what it records `timestamp`, and what it only
+        // streams `written_at`.
         message["timestamp"]
             .as_str()
+            .or_else(|| message["written_at"].as_str())
             .and_then(millis)
             .unwrap_or_else(self.clock)
     }
@@ -711,6 +742,8 @@ impl Claude {
         }
         self.asks.clear();
         self.streamed.clear();
+        #[cfg(feature = "v2")]
+        self.thinking.clear();
         self.thinking_tokens = 0;
         self.usage_asked = false;
     }
@@ -925,29 +958,54 @@ impl Claude {
                 self.detached.entry(id.to_string()).or_insert(Detached {
                     running: true,
                     run: None,
+                    reported: false,
+                    ended: None,
                 });
                 if let Some(task) = launch["agentId"].as_str() {
                     self.subagent_tasks.insert(task.to_string(), id.to_string());
                 }
             }
             let ended_subagent = subagent && !self.detached.contains_key(id);
+            #[cfg(feature = "v2")]
+            let shown = fields.content.clone().unwrap_or_default();
             events.push(self.update(
                 session.clone(),
                 SessionUpdate::ToolCallUpdate(
                     ToolCallUpdate::new(id.to_string(), fields).meta(timed),
                 ),
             ));
-            if ended_subagent && let Some(child) = self.subagents.get(id) {
-                events.push(self.update(
-                    session,
-                    SessionUpdate::SubagentUpdate(SubagentUpdate::new(child.clone()).state(
-                        StateUpdate::Idle(IdleStateUpdate::new().stop_reason(if failed {
-                            None
-                        } else {
-                            Some(crate::acp::v1::schema::IdleStopReason::EndTurn)
-                        })),
-                    )),
+            #[cfg(feature = "v2")]
+            if let Some(task) = self
+                .shells
+                .iter()
+                .find_map(|(task, (tool, _))| (tool == id).then_some(task))
+            {
+                let mut content = serde_json::to_value(&shown).unwrap_or_default();
+                if let Some(content) = content.as_array_mut() {
+                    content.push(json!({ "type": "terminal", "terminalId": task }));
+                }
+                events.push(v2_update(
+                    session.clone(),
+                    json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "content": content }),
                 ));
+            }
+            if ended_subagent && let Some(child) = self.subagents.get(id) {
+                events.push(
+                    self.update(
+                        session,
+                        SessionUpdate::SubagentUpdate(
+                            SubagentUpdate::new(child.clone())
+                                .meta(timing(tool.started, Some(ended)))
+                                .state(StateUpdate::Idle(IdleStateUpdate::new().stop_reason(
+                                    if failed {
+                                        None
+                                    } else {
+                                        Some(crate::acp::v1::schema::IdleStopReason::EndTurn)
+                                    },
+                                ))),
+                        ),
+                    ),
+                );
             }
         }
     }
@@ -965,6 +1023,31 @@ impl Claude {
                 self.streamed.insert(id);
                 self.track_usage(&event["message"]["usage"]);
             }
+            #[cfg(feature = "v2")]
+            Some("content_block_start") if event["content_block"]["type"] == "thinking" => {
+                let now = (self.clock)();
+                let thinking = self.thinking.entry(id).or_insert(Thinking {
+                    started: now,
+                    told: false,
+                    blocks: HashSet::new(),
+                });
+                thinking.blocks.extend(event["index"].as_u64());
+            }
+            #[cfg(feature = "v2")]
+            Some("content_block_stop") => {
+                let index = event["index"].as_u64();
+                if let Some(thinking) = self.thinking.get_mut(&id)
+                    && index.is_some_and(|index| thinking.blocks.remove(&index))
+                    && thinking.told
+                {
+                    events.push(AgentEvent::thought_times(
+                        session,
+                        &format!("{id}/thinking"),
+                        Some(thinking.started),
+                        Some((self.clock)()),
+                    ));
+                }
+            }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
                 match delta["type"].as_str() {
@@ -977,7 +1060,18 @@ impl Claude {
                         if let Some(text) =
                             delta["thinking"].as_str().filter(|text| !text.is_empty())
                         {
-                            events.push(self.update(session, thought_chunk(&id, text)));
+                            events.push(self.update(session.clone(), thought_chunk(&id, text)));
+                            #[cfg(feature = "v2")]
+                            if let Some(thinking) = self.thinking.get_mut(&id)
+                                && !std::mem::replace(&mut thinking.told, true)
+                            {
+                                events.push(AgentEvent::thought_times(
+                                    session,
+                                    &format!("{id}/thinking"),
+                                    Some(thinking.started),
+                                    None,
+                                ));
+                            }
                         }
                     }
                     _ => {}
@@ -993,9 +1087,33 @@ impl Claude {
                 self.thinking_tokens += usage["output_tokens_details"]["thinking_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                // A subagent's messages fill its own context, not the
+                // session's.
+                if session == self.session {
+                    events.extend(self.usage_update(None));
+                }
             }
             _ => {}
         }
+    }
+
+    /// The context the session uses as it now stands, once its size is
+    /// known, with what the turn cost when it ended.
+    fn usage_update(&self, cost: Option<f64>) -> Option<AgentEvent> {
+        let size = self.context_size?;
+        let mut usage = UsageUpdate::new(self.context_used, size);
+        if let Some(cost) = cost {
+            usage = usage.cost(Cost::new(cost, "USD"));
+        }
+        if self.thinking_tokens > 0 {
+            let mut meta = Meta::new();
+            meta.insert(
+                "acpAdapter".into(),
+                json!({ "thinkingTokens": self.thinking_tokens }),
+            );
+            usage = usage.meta(meta);
+        }
+        Some(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)))
     }
 
     fn track_usage(&mut self, usage: &Value) {
@@ -1037,6 +1155,15 @@ impl Claude {
                 Some("thinking") if !streamed => {
                     if let Some(text) = block["thinking"].as_str().filter(|text| !text.is_empty()) {
                         events.push(self.update(session.clone(), thought_chunk(&id, text)));
+                        // A recorded thought is stamped when it was written
+                        // out, after it ended; when it started is unknown.
+                        #[cfg(feature = "v2")]
+                        events.push(AgentEvent::thought_times(
+                            session.clone(),
+                            &format!("{id}/thinking"),
+                            None,
+                            Some(at),
+                        ));
                     }
                 }
                 Some("tool_use") => self.tool_use(block, &session, at, events),
@@ -1097,7 +1224,8 @@ impl Claude {
             let mut update = SubagentUpdate::new(child)
                 .title(described.title)
                 .cwd(self.cwd.clone())
-                .state(StateUpdate::Running(RunningStateUpdate::new()));
+                .state(StateUpdate::Running(RunningStateUpdate::new()))
+                .meta(timing(started, None));
             if let Some(kind) = input["subagent_type"].as_str() {
                 update = update.description(kind.to_string());
             }
@@ -1108,6 +1236,11 @@ impl Claude {
     /// A task Claude Code started: a subagent's tells its task id, and
     /// whether it runs in the background.
     fn task_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        #[cfg(feature = "v2")]
+        if message["task_type"] == "local_bash" {
+            self.shell_started(message, events);
+            return;
+        }
         let Some(id) = message["tool_use_id"]
             .as_str()
             .filter(|id| self.subagents.contains_key(*id))
@@ -1116,10 +1249,56 @@ impl Claude {
         };
         if let Some(task) = message["task_id"].as_str() {
             self.subagent_tasks.insert(task.to_string(), id.to_string());
+            #[cfg(feature = "v2")]
+            self.background.subagent(task, &self.subagents[id].0);
         }
         if message["is_backgrounded"] == true {
             self.detach(id, message["run_id"].as_str(), events);
         }
+    }
+
+    /// A shell Claude Code runs in the background: shown as a terminal of
+    /// its own, whose id is its task's.
+    #[cfg(feature = "v2")]
+    fn shell_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let (Some(task), Some(id)) = (message["task_id"].as_str(), message["tool_use_id"].as_str())
+        else {
+            return;
+        };
+        let Some(tool) = self.tools.get(id) else {
+            return;
+        };
+        if self.shells.contains_key(task) {
+            return;
+        }
+        let mut terminal = json!({ "sessionUpdate": "terminal_update", "terminalId": task,
+            "cwd": self.cwd });
+        if let Some(command) = tool.input["command"].as_str() {
+            terminal["command"] = json!(command);
+        }
+        events.push(v2_update(tool.session.clone(), terminal));
+        self.shells
+            .insert(task.to_string(), (id.to_string(), tool.session.clone()));
+        self.background.terminal(task);
+    }
+
+    /// The file the output of the shell a task notification ends went to,
+    /// for the process to read the end of before it is translated.
+    #[cfg(feature = "v2")]
+    pub fn output_file(&self, message: &Value) -> Option<PathBuf> {
+        if message["subtype"] != "task_notification" {
+            return None;
+        }
+        message["task_id"]
+            .as_str()
+            .filter(|task| self.shells.contains_key(*task))?;
+        message["output_file"].as_str().map(PathBuf::from)
+    }
+
+    /// The end of the output of the shell the next task notification ends.
+    #[cfg(feature = "v2")]
+    pub fn read_output(&mut self, output: Vec<u8>) {
+        self.output = Some(output);
     }
 
     /// A task changed: a subagent's moved to the background, or ended.
@@ -1137,7 +1316,8 @@ impl Claude {
             self.detach(&id, run, events);
         }
         if let Some(reason) = stop_reason(&patch["status"]) {
-            self.end_detached(&id, run, reason, events);
+            let ended = self.at(message);
+            self.end_detached(&id, run, reason, Some(ended), &Value::Null, events);
         }
     }
 
@@ -1166,8 +1346,12 @@ impl Claude {
         let detached = self.detached.entry(id.to_string()).or_insert(Detached {
             running: true,
             run: None,
+            reported: false,
+            ended: None,
         });
         detached.running = true;
+        detached.reported = false;
+        detached.ended = None;
         if let Some(run) = run {
             detached.run = Some(run.to_string());
         }
@@ -1177,7 +1361,8 @@ impl Claude {
                     tool.session.clone(),
                     SessionUpdate::SubagentUpdate(
                         SubagentUpdate::new(child.clone())
-                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                            .state(StateUpdate::Running(RunningStateUpdate::new()))
+                            .meta(timing(tool.started, None)),
                     ),
                 ),
             );
@@ -1187,6 +1372,15 @@ impl Claude {
     /// A task ended: a background subagent's ends the subagent, for the
     /// reason its status gives.
     fn task_notification(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        #[cfg(feature = "v2")]
+        if let Some(task) = message["task_id"].as_str()
+            && terminal_status(&message["status"])
+            && let Some((_, session)) = self.shells.remove(task)
+        {
+            let output = self.output.take().unwrap_or_default();
+            events.push(shell_exited(&session, task, &output, message));
+            return;
+        }
         let Some(id) = message["tool_use_id"]
             .as_str()
             .filter(|id| self.subagents.contains_key(*id))
@@ -1201,7 +1395,15 @@ impl Claude {
             return;
         };
         if let Some(reason) = stop_reason(&message["status"]) {
-            self.end_detached(&id, message["run_id"].as_str(), reason, events);
+            let ended = self.at(message);
+            self.end_detached(
+                &id,
+                message["run_id"].as_str(),
+                reason,
+                Some(ended),
+                message,
+                events,
+            );
         }
     }
 
@@ -1212,25 +1414,47 @@ impl Claude {
         id: &str,
         run: Option<&str>,
         reason: Option<crate::acp::v1::schema::IdleStopReason>,
+        ended: Option<u64>,
+        report: &Value,
         events: &mut Vec<AgentEvent>,
     ) {
         if self.late(id, run) {
             return;
         }
-        let Some(detached) = self.detached.get_mut(id).filter(|d| d.running) else {
+        let reports = report["summary"].is_string() || report["usage"].is_object();
+        let Some(detached) = self.detached.get_mut(id) else {
             return;
         };
+        // Claude Code ends a task with its update before the notification
+        // that reports what it did, so a run that ended still takes its
+        // report once.
+        if !detached.running
+            && (!reports
+                || detached.reported
+                || run.is_some() && detached.run.is_some() && detached.run.as_deref() != run)
+        {
+            return;
+        }
+        // A late report tells only what the run did: its end was told.
+        let late = !detached.running;
+        if !late {
+            detached.ended = ended;
+        }
+        let ended = detached.ended;
         detached.running = false;
+        detached.reported |= reports;
         if let Some(run) = run {
             detached.run = Some(run.to_string());
         }
         if let (Some(child), Some(tool)) = (self.subagents.get(id), self.tools.get(id)) {
-            events.push(self.update(
-                tool.session.clone(),
-                SessionUpdate::SubagentUpdate(SubagentUpdate::new(child.clone()).state(
-                    StateUpdate::Idle(IdleStateUpdate::new().stop_reason(reason)),
-                )),
-            ));
+            let mut update = SubagentUpdate::new(child.clone())
+                .meta(reported(timing(tool.started, ended), report));
+            if !late {
+                update = update.state(StateUpdate::Idle(
+                    IdleStateUpdate::new().stop_reason(reason),
+                ));
+            }
+            events.push(self.update(tool.session.clone(), SessionUpdate::SubagentUpdate(update)));
         }
     }
 
@@ -1246,7 +1470,11 @@ impl Claude {
         }
     }
 
-    fn compaction_update(&self, update: CompactionUpdate) -> AgentEvent {
+    fn compaction_update(&self, mut update: CompactionUpdate) -> AgentEvent {
+        let (started, ended) = self.compaction_times;
+        if let Some(times) = span(started, ended) {
+            update = update.meta(times);
+        }
         self.update(
             self.session.clone(),
             SessionUpdate::CompactionUpdate(update),
@@ -1263,6 +1491,7 @@ impl Claude {
         if message["status"] == "compacting" {
             // Claude Code repeats the status while it compacts.
             if running.is_none() {
+                self.compaction_times = (Some(self.at(message)), None);
                 let id = self.compaction_id(message);
                 events.push(self.compaction_update(CompactionUpdate::new(
                     id.clone(),
@@ -1275,6 +1504,9 @@ impl Claude {
         // A status that does not say how compacting ended, as one telling a
         // permission mode, leaves it to the boundary or the turn's end.
         let Some(id) = running else { return };
+        if message["compact_result"].is_string() {
+            self.compaction_times.1 = Some(self.at(message));
+        }
         match message["compact_result"].as_str() {
             Some("success") => {
                 events.push(self.compaction_update(CompactionUpdate::new(
@@ -1301,9 +1533,11 @@ impl Claude {
 
     /// The boundary Claude Code puts where the conversation was compacted.
     fn boundary(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        let at = self.at(message);
         let id = match self.compaction.take() {
             Some(Compaction::Succeeded(id)) => id,
             Some(Compaction::Running(id)) => {
+                self.compaction_times.1 = Some(at);
                 events.push(self.compaction_update(CompactionUpdate::new(
                     id.clone(),
                     CompactionStatus::Completed,
@@ -1311,6 +1545,14 @@ impl Claude {
                 id
             }
             Some(Compaction::Bounded(_)) | None => {
+                // A boundary alone, as a transcript records it, is stamped
+                // when the compaction ended; how long it ran tells when it
+                // started.
+                let metadata = &message["compactMetadata"];
+                let duration = metadata["durationMs"]
+                    .as_u64()
+                    .or(message["compact_metadata"]["duration_ms"].as_u64());
+                self.compaction_times = (duration.and_then(|ms| at.checked_sub(ms)), Some(at));
                 let id = self.compaction_id(message);
                 events.push(self.compaction_update(CompactionUpdate::new(
                     id.clone(),
@@ -1329,7 +1571,10 @@ impl Claude {
             Some(Compaction::Running(id) | Compaction::Succeeded(id) | Compaction::Bounded(id)) => {
                 id
             }
-            None => self.compaction_id(message),
+            None => {
+                self.compaction_times = (None, None);
+                self.compaction_id(message)
+            }
         };
         let summary: Vec<ContentBlock> = match &message["message"]["content"] {
             Value::String(text) => vec![ContentBlock::from(text.clone())],
@@ -1350,6 +1595,7 @@ impl Claude {
     /// finished.
     fn abandon_compaction(&mut self, events: &mut Vec<AgentEvent>) {
         if let Some(Compaction::Running(id)) = &self.compaction {
+            self.compaction_times.1 = Some((self.clock)());
             events.push(self.compaction_update(CompactionUpdate::new(
                 id.clone(),
                 CompactionStatus::Cancelled,
@@ -1368,22 +1614,15 @@ impl Claude {
         }) {
             self.context_size = Some(size);
         }
-        if let Some(size) = self.context_size {
-            let mut usage = UsageUpdate::new(self.context_used, size);
-            if let Some(cost) = message["total_cost_usd"].as_f64() {
-                usage = usage.cost(Cost::new(cost, "USD"));
-            }
-            let thinking = message["usage"]["output_tokens_details"]["thinking_tokens"]
-                .as_u64()
-                .unwrap_or(self.thinking_tokens);
-            if thinking > 0 {
-                let mut meta = Meta::new();
-                meta.insert("acpAdapter".into(), json!({ "thinkingTokens": thinking }));
-                usage = usage.meta(meta);
-            }
-            events.push(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)));
+        if let Some(thinking) =
+            message["usage"]["output_tokens_details"]["thinking_tokens"].as_u64()
+        {
+            self.thinking_tokens = thinking;
         }
+        events.extend(self.usage_update(message["total_cost_usd"].as_f64()));
         self.streamed.clear();
+        #[cfg(feature = "v2")]
+        self.thinking.clear();
         self.thinking_tokens = 0;
         let sign_in = self.sign_in.take();
         if let Some(error) = auth::sign_in_result(message).or(sign_in) {
@@ -1430,6 +1669,17 @@ fn message_chunk(id: &str, text: &str) -> SessionUpdate {
 
 /// A chunk of the thinking of the model message `id`, which is a message of
 /// its own beside the text.
+/// v2: a thought streaming.
+#[cfg(feature = "v2")]
+#[derive(Debug)]
+struct Thinking {
+    started: u64,
+    /// Whether the client was told it started: once it had text.
+    told: bool,
+    /// The indexes of its blocks still streaming.
+    blocks: HashSet<u64>,
+}
+
 fn thought_chunk(id: &str, text: &str) -> SessionUpdate {
     SessionUpdate::AgentThoughtChunk(
         ContentChunk::new(text.to_string().into())
@@ -1450,6 +1700,113 @@ fn stop_reason(status: &Value) -> Option<Option<crate::acp::v1::schema::IdleStop
 }
 
 /// `_meta` saying when a tool call started and, once it has, ended.
+/// When something ran, as far as known; `None` when neither is.
+fn span(started: Option<u64>, ended: Option<u64>) -> Option<Meta> {
+    let mut times = serde_json::Map::new();
+    if let Some(started) = started {
+        times.insert("startedAt".into(), started.into());
+    }
+    if let Some(ended) = ended {
+        times.insert("endedAt".into(), ended.into());
+    }
+    if times.is_empty() {
+        return None;
+    }
+    let mut meta = Meta::new();
+    meta.insert("acpAdapter".into(), Value::Object(times));
+    Some(meta)
+}
+
+/// A v2-only update of the session `session`, from its JSON.
+#[cfg(feature = "v2")]
+fn v2_update(session: SessionId, update: Value) -> AgentEvent {
+    AgentEvent::V2Update {
+        session,
+        update: serde_json::from_value(update).expect("a v2 session update"),
+    }
+}
+
+#[cfg(feature = "v2")]
+fn terminal_status(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("completed" | "failed" | "stopped" | "killed")
+    )
+}
+
+/// The exit of the background shell `task`, with the end of its `output`
+/// and the exit code that output or its `notification` gives.
+#[cfg(feature = "v2")]
+fn shell_exited(
+    session: &SessionId,
+    task: &str,
+    output: &[u8],
+    notification: &Value,
+) -> AgentEvent {
+    use base64::Engine as _;
+    const TRAILER: &[u8] = b"[exited with code ";
+    let (output, code) = match output
+        .windows(TRAILER.len())
+        .rposition(|window| window == TRAILER)
+    {
+        Some(at) => {
+            let code = std::str::from_utf8(&output[at + TRAILER.len()..])
+                .ok()
+                .and_then(|rest| rest.split(']').next())
+                .and_then(|code| code.parse::<i64>().ok());
+            let output = &output[..at];
+            // Claude Code puts a blank line between the output and its exit.
+            (output.strip_suffix(b"\n").unwrap_or(output), code)
+        }
+        None => (output, None),
+    };
+    let code = code.or_else(|| {
+        let summary = notification["summary"].as_str()?;
+        let (_, rest) = summary.rsplit_once("(exit code ")?;
+        rest.split(')').next()?.parse().ok()
+    });
+    let mut exit = json!({});
+    if let Some(code) = code {
+        exit["exitCode"] = json!(code);
+    }
+    // An exit code is not always known, so how the shell ended is told too.
+    let mut ended = json!({ "status": notification["status"] });
+    if let Some(duration) = notification["duration_ms"].as_u64() {
+        ended["durationMs"] = json!(duration);
+    }
+    v2_update(
+        session.clone(),
+        json!({ "sessionUpdate": "terminal_update", "terminalId": task,
+            "output": { "data": base64::engine::general_purpose::STANDARD.encode(output) },
+            "exitStatus": exit, "_meta": { "acpAdapter": ended } }),
+    )
+}
+
+/// `meta` with what a task's end `report` says the subagent did: its
+/// summary and usage. The file its output went to is a local path, and is
+/// left out.
+fn reported(mut meta: Meta, report: &Value) -> Meta {
+    let Some(told) = meta.get_mut("acpAdapter") else {
+        return meta;
+    };
+    if let Some(summary) = report["summary"].as_str() {
+        told["summary"] = json!(summary);
+    }
+    let usage = &report["usage"];
+    let usage: serde_json::Map<String, Value> = [
+        ("totalTokens", "total_tokens"),
+        ("toolUses", "tool_uses"),
+        ("durationMs", "duration_ms"),
+    ]
+    .into_iter()
+    .filter_map(|(key, field)| Some((key.to_string(), json!(usage[field].as_u64()?))))
+    .collect();
+    if !usage.is_empty() {
+        told["usage"] = Value::Object(usage);
+    }
+    meta
+}
+
 fn timing(started: u64, ended: Option<u64>) -> Meta {
     let mut times = json!({ "startedAt": started });
     if let Some(ended) = ended {

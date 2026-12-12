@@ -415,6 +415,24 @@ fn a_background_subagent_ends_when_its_task_notification_comes() {
 }
 
 #[test]
+fn a_background_subagent_ends_when_claude_code_wrote_its_task_ended() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["written_at"] = json!("2026-12-12T09:59:56.876Z");
+    let ended = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&ended)[..] else {
+        panic!("the subagent's end: {ended:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"]["endedAt"],
+        1_797_069_596_876_u64
+    );
+}
+
+#[test]
 fn a_background_subagent_that_starts_again_runs_until_its_next_notification() {
     let mut claude = claude();
     claude.message(&agent_use("a1", true));
@@ -1896,7 +1914,7 @@ fn compacting_is_a_compaction_in_progress_and_its_boundary_the_same_compaction_c
     let mut claude = claude();
     let started = claude.message(&status(json!("compacting")));
     assert_eq!(
-        updates(&started),
+        untimed(&started),
         [compaction("st1", CompactionStatus::InProgress)]
     );
     // Claude Code repeats the status while it compacts.
@@ -1905,7 +1923,7 @@ fn compacting_is_a_compaction_in_progress_and_its_boundary_the_same_compaction_c
     assert!(claude.message(&again).is_empty());
     let finished = claude.message(&boundary("b1"));
     assert_eq!(
-        updates(&finished),
+        untimed(&finished),
         [compaction("st1", CompactionStatus::Completed)]
     );
 }
@@ -1915,7 +1933,7 @@ fn a_boundary_without_a_compaction_in_progress_is_a_compaction_completed() {
     let mut claude = claude();
     let events = claude.message(&boundary("b1"));
     assert_eq!(
-        updates(&events),
+        untimed(&events),
         [compaction("b1", CompactionStatus::Completed)]
     );
 }
@@ -1927,13 +1945,13 @@ fn a_compaction_claude_code_says_succeeded_is_completed_once_whatever_its_bounda
     let mut succeeded = status(Value::Null);
     succeeded["compact_result"] = json!("success");
     assert_eq!(
-        updates(&claude.message(&succeeded)),
+        untimed(&claude.message(&succeeded)),
         [compaction("st1", CompactionStatus::Completed)]
     );
     assert!(claude.message(&boundary("b1")).is_empty());
     let summary = claude.message(&compact_summary("u1", json!("The summary")));
     assert_eq!(
-        updates(&summary),
+        untimed(&summary),
         [(
             "s".into(),
             SessionUpdate::CompactionUpdate(
@@ -1952,7 +1970,7 @@ fn a_compaction_claude_code_says_failed_fails_with_its_error() {
     failed["compact_result"] = json!("failed");
     failed["compact_error"] = json!("Not enough messages to compact");
     assert_eq!(
-        updates(&claude.message(&failed)),
+        untimed(&claude.message(&failed)),
         [(
             "s".into(),
             SessionUpdate::CompactionUpdate(
@@ -1971,7 +1989,7 @@ fn a_compaction_aborted_is_cancelled() {
     aborted["compact_result"] = json!("failed");
     aborted["compact_error"] = json!("aborted");
     assert_eq!(
-        updates(&claude.message(&aborted)),
+        untimed(&claude.message(&aborted)),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
 }
@@ -1984,7 +2002,7 @@ fn a_status_that_does_not_say_how_compacting_ended_leaves_it_in_progress() {
     mode["permissionMode"] = json!("default");
     assert!(claude.message(&mode).is_empty());
     assert_eq!(
-        updates(&claude.message(&boundary("b1"))),
+        untimed(&claude.message(&boundary("b1"))),
         [compaction("st1", CompactionStatus::Completed)]
     );
 }
@@ -1998,14 +2016,14 @@ fn a_compaction_still_in_progress_when_the_turn_ends_is_cancelled() {
         "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
     }));
     assert_eq!(
-        updates(&ended),
+        untimed(&ended),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
     // The next compaction is a new one.
     let mut next = status(json!("compacting"));
     next["uuid"] = json!("st2");
     assert_eq!(
-        updates(&claude.message(&next)),
+        untimed(&claude.message(&next)),
         [compaction("st2", CompactionStatus::InProgress)]
     );
 }
@@ -2019,16 +2037,17 @@ fn the_summary_after_a_boundary_is_that_compaction_s_summary_not_the_user_s_word
         json!([{ "type": "text", "text": "This session is being continued" }]),
     ));
     assert_eq!(
-        summary,
-        [AgentEvent::Update {
-            session: SessionId::new("s"),
-            update: SessionUpdate::CompactionUpdate(
+        untimed(&summary),
+        [(
+            "s".into(),
+            SessionUpdate::CompactionUpdate(
                 CompactionUpdate::new("b1", CompactionStatus::Completed).summary(vec![
                     ContentBlock::from("This session is being continued".to_string())
                 ])
             ),
-        }]
+        )]
     );
+    assert_eq!(summary.len(), 1);
 }
 
 #[test]
@@ -2065,7 +2084,7 @@ fn a_compaction_in_progress_when_claude_code_ends_is_cancelled() {
     claude.message(&status(json!("compacting")));
     let ended = claude.exited();
     assert_eq!(
-        updates(&ended),
+        untimed(&ended),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
     assert_eq!(ended.last(), Some(&AgentEvent::Exited));
@@ -2560,4 +2579,465 @@ fn a_prompt_asked_back_from_a_claude_code_that_exits_is_left_to_the_session_s_ex
     recall(&mut claude, "p2");
     assert!(claude.ended().is_empty());
     assert_eq!(claude.exited(), [AgentEvent::Exited]);
+}
+
+/// The v2-only updates among `events`, as JSON.
+#[cfg(feature = "v2")]
+fn v2_updates(events: &[AgentEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::V2Update { update, .. } => serde_json::to_value(update).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_thought_says_when_claude_code_started_and_stopped_it() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let mut claude = Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || {
+        NOW.load(Ordering::SeqCst)
+    });
+    let stream = |claude: &mut Claude, now: u64, event: Value| {
+        NOW.store(now, Ordering::SeqCst);
+        claude.message(&json!({ "type": "stream_event", "api_message_id": "m1", "event": event }))
+    };
+    stream(
+        &mut claude,
+        1,
+        json!({ "type": "message_start", "message": { "id": "m1", "usage": {} } }),
+    );
+    let started = stream(
+        &mut claude,
+        10,
+        json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "thinking", "thinking": "" } }),
+    );
+    assert_eq!(v2_updates(&started), Vec::<Value>::new(), "no thought yet");
+    let thought = stream(
+        &mut claude,
+        11,
+        json!({ "type": "content_block_delta", "index": 0,
+        "delta": { "type": "thinking_delta", "thinking": "hmm" } }),
+    );
+    assert_eq!(
+        v2_updates(&thought),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "startedAt": 10 } } })
+        ]
+    );
+    let more = stream(
+        &mut claude,
+        12,
+        json!({ "type": "content_block_delta", "index": 0,
+        "delta": { "type": "thinking_delta", "thinking": " more" } }),
+    );
+    assert_eq!(v2_updates(&more), Vec::<Value>::new(), "told once");
+    let stopped = stream(
+        &mut claude,
+        20,
+        json!({ "type": "content_block_stop", "index": 0 }),
+    );
+    assert_eq!(
+        v2_updates(&stopped),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "startedAt": 10, "endedAt": 20 } } })
+        ]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_thought_without_text_says_no_time() {
+    let mut claude = claude();
+    let stream = |claude: &mut Claude, event: Value| {
+        claude.message(&json!({ "type": "stream_event", "api_message_id": "m1", "event": event }))
+    };
+    let mut events = stream(
+        &mut claude,
+        json!({ "type": "message_start", "message": { "id": "m1", "usage": {} } }),
+    );
+    events.extend(stream(
+        &mut claude,
+        json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "thinking", "thinking": "" } }),
+    ));
+    events.extend(stream(
+        &mut claude,
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ));
+    assert_eq!(v2_updates(&events), Vec::<Value>::new());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_recorded_thought_says_when_it_ended() {
+    let mut claude = claude();
+    let events = claude.message(&json!({ "type": "assistant", "timestamp": "2026-12-05T16:54:02.014Z",
+        "message": { "id": "m1", "role": "assistant", "content": [{ "type": "thinking", "thinking": "Off-by-one." }] } }));
+    assert_eq!(
+        v2_updates(&events),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "endedAt": millis("2026-12-05T16:54:02.014Z") } } })
+        ]
+    );
+}
+
+/// The updates among `events`, without the times compactions and subagents
+/// say they ran.
+fn untimed(events: &[AgentEvent]) -> Vec<(String, SessionUpdate)> {
+    updates(events)
+        .into_iter()
+        .map(|(session, mut update)| {
+            match &mut update {
+                SessionUpdate::CompactionUpdate(update) => {
+                    update.meta = crate::acp::schema::MaybeUndefined::Undefined
+                }
+                SessionUpdate::SubagentUpdate(update) => {
+                    update.meta = crate::acp::schema::MaybeUndefined::Undefined
+                }
+                _ => {}
+            }
+            (session, update)
+        })
+        .collect()
+}
+
+/// The times an update says it ran.
+fn times(events: &[AgentEvent]) -> Vec<Value> {
+    updates(events)
+        .into_iter()
+        .filter(|(_, update)| {
+            matches!(
+                update,
+                SessionUpdate::CompactionUpdate(_) | SessionUpdate::SubagentUpdate(_)
+            )
+        })
+        .map(|(_, update)| serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"].clone())
+        .collect()
+}
+
+#[test]
+fn a_compaction_says_when_it_ran() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let mut claude = Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || {
+        NOW.load(Ordering::SeqCst)
+    });
+    NOW.store(100, Ordering::SeqCst);
+    let started = claude.message(&status(json!("compacting")));
+    assert_eq!(times(&started), [json!({ "startedAt": 100 })]);
+    NOW.store(150, Ordering::SeqCst);
+    let mut succeeded = status(Value::Null);
+    succeeded["compact_result"] = json!("success");
+    let ended = claude.message(&succeeded);
+    assert_eq!(times(&ended), [json!({ "startedAt": 100, "endedAt": 150 })]);
+    NOW.store(160, Ordering::SeqCst);
+    claude.message(&boundary("b1"));
+    let summary = claude.message(&compact_summary("u1", json!("Summary")));
+    assert_eq!(
+        times(&summary),
+        [json!({ "startedAt": 100, "endedAt": 150 })],
+        "the summary repeats when it ran"
+    );
+}
+
+#[test]
+fn a_replayed_compaction_starts_its_recorded_duration_before_its_boundary() {
+    let mut claude = claude();
+    let recorded = json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": "b1",
+        "timestamp": "2026-12-05T16:54:07.500Z",
+        "compactMetadata": { "trigger": "auto", "preTokens": 180_000, "durationMs": 50_188 },
+    });
+    let end = millis("2026-12-05T16:54:07.500Z").unwrap();
+    assert_eq!(
+        times(&claude.message(&recorded)),
+        [json!({ "startedAt": end - 50_188, "endedAt": end })]
+    );
+    let mut unknown = recorded.clone();
+    unknown["uuid"] = json!("b2");
+    unknown["compactMetadata"] = json!({ "trigger": "manual", "preTokens": 24_000 });
+    assert_eq!(
+        times(&claude.message(&unknown)),
+        [json!({ "endedAt": end })],
+        "without its duration, when it started is unknown"
+    );
+}
+
+#[test]
+fn a_subagent_says_when_it_ran() {
+    let stamped = |mut message: Value, time: &str| {
+        message["timestamp"] = json!(time);
+        message
+    };
+    let at = |time: &str| millis(time).unwrap();
+    let mut claude = claude();
+    let started = claude.message(&stamped(agent_use("a1", false), "2026-12-05T16:54:00.000Z"));
+    assert_eq!(
+        times(&started),
+        [json!({ "startedAt": at("2026-12-05T16:54:00.000Z") })]
+    );
+    let ended = claude.message(&stamped(tool_result("a1"), "2026-12-05T16:54:09.000Z"));
+    assert_eq!(
+        times(&ended),
+        [
+            json!({ "startedAt": at("2026-12-05T16:54:00.000Z"), "endedAt": at("2026-12-05T16:54:09.000Z") })
+        ]
+    );
+
+    let mut claude = Claude::new(SessionId::new("s"), PathBuf::from("/work"));
+    claude.message(&stamped(agent_use("b1", true), "2026-12-05T17:00:00.000Z"));
+    claude.message(&stamped(launched("b1", "t1"), "2026-12-05T17:00:01.000Z"));
+    let ended = claude.message(&stamped(
+        task_notification("t1", Some("b1"), "completed"),
+        "2026-12-05T17:05:00.000Z",
+    ));
+    assert_eq!(
+        times(&ended),
+        [
+            json!({ "startedAt": at("2026-12-05T17:00:00.000Z"), "endedAt": at("2026-12-05T17:05:00.000Z") })
+        ],
+        "a background subagent ends when its task does"
+    );
+}
+
+#[test]
+fn usage_is_told_after_each_model_message_once_the_window_is_known() {
+    let mut claude = claude();
+    let usage = |events: &[AgentEvent]| -> Vec<(u64, u64, bool)> {
+        updates(events)
+            .into_iter()
+            .filter_map(|(_, update)| match update {
+                SessionUpdate::UsageUpdate(usage) => {
+                    Some((usage.used, usage.size, usage.cost.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let message = |claude: &mut Claude, id: &str, input: u64| {
+        claude.message(&json!({ "type": "stream_event", "api_message_id": id,
+            "event": { "type": "message_start", "message": { "id": id, "usage": { "input_tokens": input } } } }));
+        claude.message(&json!({ "type": "stream_event", "api_message_id": id,
+            "event": { "type": "message_delta", "usage": { "input_tokens": input, "output_tokens": 10 } } }))
+    };
+    assert_eq!(
+        usage(&message(&mut claude, "m1", 100)),
+        [],
+        "the window is not known yet"
+    );
+    claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
+        "modelUsage": { "claude-opus-5-5": { "contextWindow": 1000000 } },
+    }));
+    assert_eq!(
+        usage(&message(&mut claude, "m2", 200)),
+        [(210, 1_000_000, false)],
+        "told as it goes, its cost only at the turn's end"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_subagent_is_listed_as_its_child_session() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    let started = claude.message(&task_started("t1", "a1", true));
+    assert_eq!(
+        backgrounds(&started),
+        Some(json!([{ "type": "subagent", "sessionId": "s/a1" }]))
+    );
+}
+
+#[test]
+fn a_background_subagent_s_report_reaches_the_client_after_its_task_update_ended_it() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_updated", "task_id": "t1",
+        "patch": { "status": "completed" } }),
+    );
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["summary"] = json!("Said hello");
+    let reported = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&reported)[..] else {
+        panic!("the subagent's report: {reported:?}")
+    };
+    assert_eq!(
+        update.state,
+        crate::acp::schema::MaybeUndefined::Undefined,
+        "its end was told already"
+    );
+    assert_eq!(
+        serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"]["summary"],
+        "Said hello"
+    );
+    assert_eq!(
+        updates(&claude.message(&notification)),
+        [],
+        "a report is told once"
+    );
+}
+
+#[test]
+fn a_background_subagent_s_end_carries_its_summary_and_usage() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["summary"] = json!("Said hello");
+    notification["usage"] = json!({ "total_tokens": 1200, "tool_uses": 1, "duration_ms": 10000 });
+    notification["output_file"] = json!("/tmp/t1.output");
+    let ended = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&ended)[..] else {
+        panic!("the subagent's end: {ended:?}")
+    };
+    let told = &serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"];
+    assert_eq!(told["summary"], "Said hello");
+    assert_eq!(
+        told["usage"],
+        json!({ "totalTokens": 1200, "toolUses": 1, "durationMs": 10000 })
+    );
+    assert_eq!(told.get("outputFile"), None, "a local path stays local");
+}
+
+#[cfg(feature = "v2")]
+fn background_shell(claude: &mut Claude) -> Vec<AgentEvent> {
+    claude.message(&json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "content": [
+            { "type": "tool_use", "id": "b1", "name": "Bash",
+              "input": { "command": "sleep 4; echo DONE", "run_in_background": true } },
+        ] } }));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+        "tool_use_id": "b1", "is_backgrounded": true, "task_type": "local_bash" }),
+    )
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_is_shown_as_a_terminal_its_tool_call_points_to() {
+    let mut claude = claude();
+    let started = background_shell(&mut claude);
+    assert_eq!(
+        v2_updates(&started),
+        [
+            json!({ "sessionUpdate": "terminal_update", "terminalId": "bt1",
+            "command": "sleep 4; echo DONE", "cwd": "/work" })
+        ]
+    );
+    let result = claude.message(&json!({ "type": "user", "parent_tool_use_id": null,
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "b1", "content": "Command running in background with ID: bt1." },
+        ] } }));
+    let [pointed] = &v2_updates(&result)[..] else {
+        panic!("the tool call points to its terminal: {result:?}")
+    };
+    assert_eq!(pointed["sessionUpdate"], "tool_call_update");
+    assert_eq!(pointed["toolCallId"], "b1");
+    assert_eq!(
+        pointed["content"].as_array().unwrap().last(),
+        Some(&json!({ "type": "terminal", "terminalId": "bt1" }))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_is_listed_as_its_terminal_not_as_a_task() {
+    let mut claude = claude();
+    let started = background_shell(&mut claude);
+    assert_eq!(
+        backgrounds(&started),
+        Some(json!([{ "type": "terminal", "terminalId": "bt1" }]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_s_terminal_exits_when_its_task_notification_comes() {
+    use base64::Engine as _;
+    let mut claude = claude();
+    background_shell(&mut claude);
+    let updated = claude.message(
+        &json!({ "type": "system", "subtype": "task_updated", "task_id": "bt1",
+        "patch": { "status": "completed" } }),
+    );
+    assert_eq!(
+        backgrounds(&updated),
+        None,
+        "listed until its exit is told: {updated:?}"
+    );
+    let notification = json!({ "type": "system", "subtype": "task_notification", "task_id": "bt1",
+        "tool_use_id": "b1", "status": "completed", "output_file": "/tmp/bt1.output",
+        "duration_ms": 4115 });
+    assert_eq!(
+        claude.output_file(&notification),
+        Some(PathBuf::from("/tmp/bt1.output"))
+    );
+    claude.read_output(b"DONE\n\n[exited with code 0]\n".to_vec());
+    let ended = claude.message(&notification);
+    let exited = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::V2Update { .. }))
+        .expect("the terminal exits");
+    let listed = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::Background { .. }))
+        .expect("and leaves the list");
+    assert!(
+        exited < listed,
+        "its exit is told before it leaves the list"
+    );
+    assert_eq!(
+        v2_updates(&ended),
+        [
+            json!({ "sessionUpdate": "terminal_update", "terminalId": "bt1",
+            "output": { "data": base64::engine::general_purpose::STANDARD.encode("DONE\n") },
+            "exitStatus": { "exitCode": 0 },
+            "_meta": { "acpAdapter": { "status": "completed", "durationMs": 4115 } } })
+        ]
+    );
+    assert!(
+        !backgrounds(&ended).unwrap().to_string().contains("bt1"),
+        "and no longer listed"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_a_subagent_runs_exits_in_the_subagent_s_session() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", false));
+    claude.message(&json!({ "type": "assistant", "parent_tool_use_id": "a1",
+        "message": { "id": "m2", "content": [
+            { "type": "tool_use", "id": "b1", "name": "Bash",
+              "input": { "command": "sleep 4", "run_in_background": true } },
+        ] } }));
+    let started = claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+        "tool_use_id": "b1", "is_backgrounded": true, "task_type": "local_bash" }),
+    );
+    let sessions = |events: &[AgentEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::V2Update { session, .. } => Some(session.0.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(sessions(&started), ["s/a1"]);
+    let ended = claude.message(&json!({ "type": "system", "subtype": "task_notification",
+        "task_id": "bt1", "tool_use_id": "b1", "status": "completed" }));
+    assert_eq!(sessions(&ended), ["s/a1"]);
 }

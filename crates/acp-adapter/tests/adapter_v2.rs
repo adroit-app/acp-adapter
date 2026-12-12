@@ -404,6 +404,17 @@ impl Backend for Scripted {
                             ),
                         });
                     }
+                    if text == "timed" {
+                        let _ = events.send(AgentEvent::V2Update {
+                            session: session.clone(),
+                            update: serde_json::from_value(serde_json::json!({
+                                "sessionUpdate": "agent_message",
+                                "messageId": format!("reply-{id}"),
+                                "_meta": { "acpAdapter": { "at": 1 } },
+                            }))
+                            .unwrap(),
+                        });
+                    }
                     if text == "ask" {
                         let _ = events.send(AgentEvent::Asked {
                             ask: AskId("a1".into()),
@@ -524,7 +535,19 @@ async fn run(
     + Send
     + 'static,
 ) -> Vec<Value> {
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    run_seeing(backend, Seen::default(), body).await
+}
+
+/// [`run`], with the updates told so far in `seen` while `body` runs.
+async fn run_seeing(
+    backend: Scripted,
+    seen: Seen,
+    body: impl AsyncFnOnce(
+        acp_adapter::acp::v2::ConnectionTo<acp_adapter::acp::Agent>,
+    ) -> Result<(), acp_adapter::acp::Error>
+    + Send
+    + 'static,
+) -> Vec<Value> {
     let saw = seen.clone();
     let client = Client
         .v2()
@@ -2530,4 +2553,198 @@ async fn many_stale_initial_values_do_not_recurse_on_the_actors_stack() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_update_only_v2_carries_is_told_and_replayed() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "timed"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let timed: Vec<&Value> = seen
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_message")
+        .collect();
+    assert_eq!(timed.len(), 2, "told, then replayed: {seen:#?}");
+    assert!(
+        timed
+            .iter()
+            .all(|update| update["_meta"]["acpAdapter"]["at"] == 1),
+        "{seen:#?}"
+    );
+}
+
+/// Runs each of `prompts` in a new session, waits for their turns to end,
+/// resumes the session from the start, and gives what the replay told.
+async fn replay_after(backend: Scripted, prompts: &'static [&'static str]) -> Vec<Value> {
+    let live = Seen::default();
+    let told = Arc::new(Mutex::new(0));
+    let resumed = told.clone();
+    let seen = run_seeing(backend, live.clone(), async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        for text in prompts {
+            cx.send_request(prompt(&session.session_id, text))
+                .block_task()
+                .await?;
+        }
+        let idle = acp_adapter::adapter::ext::IdleRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(
+                session.session_id.0.to_string(),
+            ),
+        };
+        while !cx.send_request(idle.clone()).block_task().await?.idle {
+            tokio::task::yield_now().await;
+        }
+        *resumed.lock().unwrap() = live.lock().unwrap().len();
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let start = *told.lock().unwrap();
+    let end = start
+        + seen[start..]
+            .iter()
+            .position(|update| update["sessionUpdate"] == "replay_complete")
+            .expect("the replay completes");
+    seen[start..end].to_vec()
+}
+
+/// The `state_update`s among `updates`: each state and its stop reason.
+fn states(updates: &[Value]) -> Vec<(String, String)> {
+    updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update")
+        .map(|update| {
+            (
+                update["state"].as_str().unwrap_or_default().to_string(),
+                update["stopReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+fn state(state: &str, stop: &str) -> (String, String) {
+    (state.to_string(), stop.to_string())
+}
+
+#[tokio::test]
+async fn a_resumed_session_replays_where_each_turn_began_and_ended() {
+    let (backend, _) = scripted();
+    let replayed = replay_after(backend, &["hello", "again"]).await;
+    assert_eq!(
+        states(&replayed),
+        [
+            state("running", ""),
+            state("idle", "end_turn"),
+            state("running", ""),
+            state("idle", "end_turn"),
+        ],
+        "{replayed:#?}"
+    );
+    let first_echo = replayed
+        .iter()
+        .position(|update| update["content"]["text"] == "echo: hello")
+        .expect("the first answer is replayed");
+    assert_eq!(
+        replayed[..first_echo]
+            .iter()
+            .filter(|update| update["state"] == "running")
+            .count(),
+        1
+    );
+    for bound in replayed
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update")
+    {
+        assert!(bound["_meta"]["acpAdapter"]["at"].is_u64(), "{bound:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_state_update_carries_no_live_background() {
+    let (backend, _) = scripted();
+    let replayed = replay_after(backend, &["background", "background_done"]).await;
+    let bounds: Vec<&Value> = replayed
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update")
+        .collect();
+    assert_eq!(bounds.len(), 4, "{replayed:#?}");
+    assert!(
+        bounds.iter().all(|bound| bound.get("background").is_none()),
+        "{replayed:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_v2_client_is_told_the_adapter_replays_turns() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(initialized.meta.unwrap()["acpAdapter"]["turns"], 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_taken_prompt_says_when_it_was_taken() {
+    let (backend, _) = scripted();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "hi"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let after = now();
+    let inserted = seen
+        .iter()
+        .find(|update| update["sessionUpdate"] == "user_message")
+        .expect("the prompt is told as inserted");
+    let at = inserted["_meta"]["acpAdapter"]["at"]
+        .as_u64()
+        .expect("when it was taken");
+    assert!((before..=after).contains(&at), "{at} in {before}..={after}");
 }

@@ -59,6 +59,10 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::ConfigurationReady { ready } => json!({"configurationReady":ready}),
         #[cfg(feature = "v2")]
         AgentEvent::Background { work } => json!({"background": work}),
+        #[cfg(feature = "v2")]
+        AgentEvent::V2Update { session, update } => {
+            json!({ "session": session.0, "v2Update": update })
+        }
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }

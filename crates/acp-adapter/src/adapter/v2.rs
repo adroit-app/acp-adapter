@@ -34,8 +34,8 @@ use crate::adapter::ext::{
     TuiRequest, TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
-    Aborting, AgentLink, Backend, Done, GivenUp, Open, choice_elicitation, offered_auth_methods,
-    revision_meta, sign_in, spawn_open_with_permissions,
+    Aborting, AgentLink, Backend, Done, GivenUp, HistoryEntry, Open, choice_elicitation,
+    offered_auth_methods, revision_meta, sign_in, spawn_open_with_permissions,
 };
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
@@ -460,7 +460,37 @@ fn prompt_v1(prompt: &[v2::ContentBlock]) -> Vec<v1::ContentBlock> {
 
 /// The `state_update` for `activity`.
 pub fn state_update(activity: &Activity) -> Option<v2::SessionUpdate> {
-    let value = match activity {
+    convert::from_json(state_value(activity))
+}
+
+/// Whether a change from `from` to `to` begins or ends a turn: a wait for
+/// the user's answer does neither.
+fn turn_bound(from: &Activity, to: &Activity) -> bool {
+    matches!(from, Activity::Idle(_)) != matches!(to, Activity::Idle(_))
+}
+
+/// The `state_update` where a turn began or ended, as `activity` tells, at
+/// `at` milliseconds since the epoch when known. Without `activity`, a turn
+/// ended no one said how.
+fn bound_update(activity: Option<&Activity>, at: Option<u64>) -> Option<v2::SessionUpdate> {
+    let mut value = match activity {
+        Some(activity) => state_value(activity),
+        None => json!({ "sessionUpdate": "state_update", "state": "idle" }),
+    };
+    if let Some(at) = at {
+        value["_meta"] = json!({ "acpAdapter": { "at": at } });
+    }
+    convert::from_json(value)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn state_value(activity: &Activity) -> Value {
+    match activity {
         Activity::Running => json!({ "sessionUpdate": "state_update", "state": "running" }),
         Activity::RequiresAction => {
             json!({ "sessionUpdate": "state_update", "state": "requires_action" })
@@ -476,8 +506,7 @@ pub fn state_update(activity: &Activity) -> Option<v2::SessionUpdate> {
             "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
             "error": { "code": -32000, "message": "Authentication required", "data": error },
         }),
-    };
-    convert::from_json(value)
+    }
 }
 
 impl<B: Backend> State<B> {
@@ -837,6 +866,10 @@ impl<B: Backend> State<B> {
             .as_object_mut()
             .expect("revision metadata")
             .insert("idle".into(), json!(1));
+        meta["acpAdapter"]
+            .as_object_mut()
+            .expect("revision metadata")
+            .insert("turns".into(), json!(1));
         if self.backend.supports_tui() && self.backend.checkpoint_scope().is_some() {
             meta["acpAdapter"]
                 .as_object_mut()
@@ -1168,9 +1201,27 @@ impl<B: Backend> State<B> {
             }
         });
         let mut history = Vec::new();
-        for (session, update) in &opened.history {
-            if let Some(update) = convert::update(update) {
-                retain(&mut history, session.clone(), update);
+        for entry in opened.history {
+            match entry {
+                HistoryEntry::Update { session, update } => {
+                    if let Some(update) = convert::update(&update) {
+                        retain(&mut history, session, update);
+                    }
+                }
+                HistoryEntry::V2Update { session, update } => {
+                    retain(&mut history, session, *update)
+                }
+                HistoryEntry::TurnBegan { at } => {
+                    if let Some(update) = bound_update(Some(&Activity::Running), at) {
+                        retain(&mut history, id.clone(), update);
+                    }
+                }
+                HistoryEntry::TurnEnded { ending, at } => {
+                    let ended = ending.map(Activity::Idle);
+                    if let Some(update) = bound_update(ended.as_ref(), at) {
+                        retain(&mut history, id.clone(), update);
+                    }
+                }
             }
         }
         self.sessions.insert(
@@ -1374,6 +1425,12 @@ impl<B: Backend> State<B> {
                 _ => {}
             }
         }
+        self.notify(session, update)
+    }
+
+    /// Sends `update` as it is: a `state_update` without the session's
+    /// background work.
+    fn notify(&self, session: &v1::SessionId, update: v2::SessionUpdate) -> crate::acp::Result<()> {
         self.cx
             .send_notification(v2::UpdateSessionNotification::new(
                 v2_session(session),
@@ -1395,10 +1452,11 @@ impl<B: Backend> State<B> {
     }
 
     /// Replays what session `id` retains, then says the replay is complete.
+    /// Its background work is the session's as it is now, told after.
     fn replay(&self, id: &v1::SessionId) -> crate::acp::Result<()> {
         if let Some(live) = self.sessions.get(id) {
             for (session, update) in &live.history {
-                self.send(session, update.clone())?;
+                self.notify(session, update.clone())?;
             }
         }
         self.send(
@@ -1446,6 +1504,7 @@ impl<B: Backend> State<B> {
                     .collect();
                 match convert::from_json(json!({
                     "sessionUpdate": "user_message", "messageId": message.0, "content": content,
+                    "_meta": { "acpAdapter": { "at": now() } },
                 })) {
                     Some(update) => self.said(id, id.clone(), update),
                     None => Ok(()),
@@ -1490,10 +1549,21 @@ impl<B: Backend> State<B> {
                 self.tell(id, activity)
             }
             Effect::State(activity) => {
-                if let Some(live) = self.sessions.get_mut(id) {
-                    live.activity = activity.clone();
+                let Some(live) = self.sessions.get_mut(id) else {
+                    return self.tell(id, activity);
+                };
+                let bound = turn_bound(&live.activity, &activity);
+                live.activity = activity.clone();
+                match bound
+                    .then(|| bound_update(Some(&activity), Some(now())))
+                    .flatten()
+                {
+                    Some(update) => {
+                        live.history.push((id.clone(), update.clone()));
+                        self.send(id, update)
+                    }
+                    None => self.tell(id, activity),
                 }
-                self.tell(id, activity)
             }
             Effect::Update {
                 session: _,
@@ -1503,6 +1573,7 @@ impl<B: Backend> State<B> {
                 Some(update) => self.said(id, session, update),
                 None => Ok(()),
             },
+            Effect::V2Update { session, update } => self.said(id, session, update),
             Effect::Agent(command) => {
                 if let Some(live) = self.sessions.get(id) {
                     let _ = live.commands.send(command);
@@ -1612,6 +1683,19 @@ fn retain(
     {
         text.text.push_str(&more.text);
         return;
+    }
+    // Usage told as a turn goes on stands for the usage before it: a resume
+    // replays only the latest of each turn.
+    if let v2::SessionUpdate::UsageUpdate(_) = &update
+        && let Some(earlier) = history
+            .iter()
+            .rposition(|(told, earlier)| {
+                matches!(earlier, v2::SessionUpdate::StateUpdate(_))
+                    || (*told == session && matches!(earlier, v2::SessionUpdate::UsageUpdate(_)))
+            })
+            .filter(|&at| matches!(history[at].1, v2::SessionUpdate::UsageUpdate(_)))
+    {
+        history.remove(earlier);
     }
     history.push((session, update));
 }
@@ -1786,6 +1870,66 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_s_history_keeps_only_the_latest_usage_of_a_turn() {
+        let session = v1::SessionId::new("s");
+        let usage = |used: u64| -> v2::SessionUpdate {
+            convert::from_json(
+                json!({ "sessionUpdate": "usage_update", "used": used, "size": 1000 }),
+            )
+            .unwrap()
+        };
+        let bound = |state: &str| -> v2::SessionUpdate {
+            convert::from_json(json!({ "sessionUpdate": "state_update", "state": state })).unwrap()
+        };
+        let mut history = Vec::new();
+        for update in [
+            bound("running"),
+            usage(10),
+            usage(20),
+            bound("idle"),
+            bound("running"),
+            usage(30),
+            usage(40),
+        ] {
+            retain(&mut history, session.clone(), update);
+        }
+        let told: Vec<Value> = history
+            .iter()
+            .map(|(_, update)| {
+                let value = serde_json::to_value(update).unwrap();
+                value.get("used").cloned().unwrap_or(value["state"].clone())
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                json!("running"),
+                json!(20),
+                json!("idle"),
+                json!("running"),
+                json!(40)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wait_for_the_user_is_not_kept_as_a_turn_boundary() {
+        let stopped = Activity::Idle(Ending::Stopped(v1::StopReason::EndTurn));
+        let failed = Activity::Idle(Ending::Failed("boom".into()));
+        for (from, to, bound) in [
+            (&stopped, &Activity::Running, true),
+            (&Activity::Running, &stopped, true),
+            (&Activity::RequiresAction, &failed, true),
+            (&Activity::Running, &Activity::RequiresAction, false),
+            (&Activity::RequiresAction, &Activity::Running, false),
+            (&stopped, &failed, false),
+            (&Activity::Running, &Activity::Running, false),
+        ] {
+            assert_eq!(turn_bound(from, to), bound, "{from:?} to {to:?}");
+        }
+    }
 
     #[test]
     fn a_server_with_its_lists_left_empty_reaches_the_backend() {
