@@ -1620,6 +1620,8 @@ impl Claude {
             self.thinking_tokens = thinking;
         }
         events.extend(self.usage_update(message["total_cost_usd"].as_f64()));
+        #[cfg(feature = "turn-usage")]
+        events.extend(turn_usage(&message["usage"]));
         self.streamed.clear();
         #[cfg(feature = "v2")]
         self.thinking.clear();
@@ -1715,6 +1717,24 @@ fn span(started: Option<u64>, ended: Option<u64>) -> Option<Meta> {
     let mut meta = Meta::new();
     meta.insert("acpAdapter".into(), Value::Object(times));
     Some(meta)
+}
+
+/// What a turn spent, from the usage its result counts: the tokens read
+/// from and written to the cache are input too.
+#[cfg(feature = "turn-usage")]
+fn turn_usage(usage: &Value) -> Option<AgentEvent> {
+    let count = |key: &str| usage[key].as_u64();
+    let output = count("output_tokens")?;
+    let read = count("cache_read_input_tokens");
+    let written = count("cache_creation_input_tokens");
+    let input = count("input_tokens")? + read.unwrap_or(0) + written.unwrap_or(0);
+    let usage = serde_json::from_value(json!({
+        "totalTokens": input + output, "inputTokens": input, "outputTokens": output,
+        "thoughtTokens": usage["output_tokens_details"]["thinking_tokens"],
+        "cachedReadTokens": read, "cachedWriteTokens": written,
+    }))
+    .ok()?;
+    Some(AgentEvent::TurnUsage { usage })
 }
 
 /// A v2-only update of the session `session`, from its JSON.

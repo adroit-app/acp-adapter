@@ -1736,3 +1736,73 @@ fn usage_is_told_each_time_codex_counts_tokens() {
     assert_eq!(counted(&mut codex, 1_000), [(1_000, 258_400)]);
     assert_eq!(counted(&mut codex, 2_500), [(2_500, 258_400)]);
 }
+
+#[cfg(feature = "turn-usage")]
+#[test]
+fn a_turn_s_token_usage_is_what_codex_counted_during_it() {
+    let mut codex = running();
+    let counted = |codex: &mut Codex, total: u64, last: u64| {
+        let tokens = |n: u64| {
+            json!({ "totalTokens": n, "inputTokens": n * 8 / 10,
+            "cachedInputTokens": n / 2, "cacheWriteInputTokens": n / 20, "outputTokens": n / 5,
+            "reasoningOutputTokens": n / 10 })
+        };
+        codex.message(&json!({ "method": "thread/tokenUsage/updated", "params": { "threadId": "thr-1", "turnId": "t1",
+            "tokenUsage": { "total": tokens(total), "last": tokens(last), "modelContextWindow": 258_400 } } }));
+    };
+    // The thread had spent tokens before this turn: only its first request
+    // counts, then what the total grows by.
+    counted(&mut codex, 10_000, 1_000);
+    counted(&mut codex, 12_000, 2_000);
+    let ended = completed(&mut codex, "t1");
+    let usage = ended
+        .events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::TurnUsage { usage } => Some(serde_json::to_value(usage).unwrap()),
+            _ => None,
+        })
+        .expect("the turn's usage is told");
+    assert_eq!(
+        usage,
+        json!({ "totalTokens": 3_000, "inputTokens": 2_400, "outputTokens": 600,
+            "thoughtTokens": 300, "cachedReadTokens": 1_500, "cachedWriteTokens": 150 })
+    );
+    assert!(
+        matches!(ended.events.last(), Some(AgentEvent::TurnEnded { .. })),
+        "told before the turn ends"
+    );
+}
+
+#[cfg(feature = "turn-usage")]
+#[test]
+fn a_full_context_window_is_not_counted_as_tokens_the_turn_spent() {
+    let mut codex = running();
+    let counted = |codex: &mut Codex, total: Value, last: Value| {
+        codex.message(&json!({ "method": "thread/tokenUsage/updated", "params": { "threadId": "thr-1", "turnId": "t1",
+            "tokenUsage": { "total": total, "last": last, "modelContextWindow": 258_400 } } }));
+    };
+    let tokens = |total: u64, input: u64, output: u64| {
+        json!({ "totalTokens": total, "inputTokens": input, "cachedInputTokens": 0,
+            "outputTokens": output, "reasoningOutputTokens": 0 })
+    };
+    counted(&mut codex, tokens(1_000, 900, 100), tokens(1_000, 900, 100));
+    // Codex fills the total to the window when the context overflows,
+    // which no request spent.
+    counted(&mut codex, tokens(258_400, 0, 0), tokens(257_400, 0, 0));
+    counted(&mut codex, tokens(258_900, 450, 50), tokens(500, 450, 50));
+    let ended = completed(&mut codex, "t1");
+    let usage = ended
+        .events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::TurnUsage { usage } => Some(serde_json::to_value(usage).unwrap()),
+            _ => None,
+        })
+        .expect("the turn's usage is told");
+    assert_eq!(
+        usage,
+        json!({ "totalTokens": 1_500, "inputTokens": 1_350, "outputTokens": 150,
+            "thoughtTokens": 0, "cachedReadTokens": 0 })
+    );
+}

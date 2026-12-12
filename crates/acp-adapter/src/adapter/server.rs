@@ -1291,6 +1291,8 @@ impl<B: Backend> State<B> {
             Effect::Inserted { .. } | Effect::State(_) => Ok(()),
             #[cfg(feature = "v2")]
             Effect::Background | Effect::V2Update { .. } => Ok(()),
+            #[cfg(feature = "turn-usage")]
+            Effect::TurnUsage(_) => Ok(()),
             Effect::Update { session, update } => self
                 .cx
                 .send_notification(SessionNotification::new(session, update)),

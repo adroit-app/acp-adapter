@@ -204,6 +204,10 @@ pub struct Codex {
     usage: Option<Value>,
     /// The tokens the turn in flight spent reasoning so far.
     reasoning: u64,
+    /// The tokens of each kind the turn in flight spent so far, by Codex's
+    /// name for the kind.
+    #[cfg(feature = "turn-usage")]
+    spent: HashMap<&'static str, u64>,
     /// The time, in milliseconds since the epoch, for an item Codex did not
     /// stamp.
     clock: fn() -> u64,
@@ -330,6 +334,8 @@ impl Codex {
             child_started: HashMap::new(),
             usage: None,
             reasoning: 0,
+            #[cfg(feature = "turn-usage")]
+            spent: HashMap::new(),
             clock,
             asks: HashMap::new(),
             skills: Vec::new(),
@@ -1148,6 +1154,8 @@ impl Codex {
             self.in_turn = true;
             self.steerable = self.sending_steerable;
             self.reasoning = 0;
+            #[cfg(feature = "turn-usage")]
+            self.spent.clear();
             if !self.unreported {
                 step.events.push(AgentEvent::Taken { id });
             }
@@ -1229,15 +1237,37 @@ impl Codex {
                 let usage = &params["tokenUsage"];
                 // The thread's total grows by what each request spent; the
                 // first update known counts its own request.
-                let spent = match &self.usage {
-                    Some(before) => {
-                        reasoning_tokens(Some(usage)).saturating_sub(reasoning_tokens(Some(before)))
+                let grown = |key: &str| {
+                    let count = |usage: &Value, of: &str| usage[of][key].as_u64().unwrap_or(0);
+                    match &self.usage {
+                        Some(before) => {
+                            count(usage, "total").saturating_sub(count(before, "total"))
+                        }
+                        None => count(usage, "last"),
                     }
-                    None => usage["last"]["reasoningOutputTokens"].as_u64().unwrap_or(0),
                 };
                 let in_turn = self.in_turn || self.sending.is_some();
                 if in_turn {
-                    self.reasoning += spent;
+                    self.reasoning += grown("reasoningOutputTokens");
+                    // Codex fills the total to the window when the context
+                    // overflows: no request spent that.
+                    #[cfg(feature = "turn-usage")]
+                    if usage["total"]["inputTokens"] != 0 || usage["total"]["outputTokens"] != 0 {
+                        for kind in [
+                            "totalTokens",
+                            "inputTokens",
+                            "cachedInputTokens",
+                            "cacheWriteInputTokens",
+                            "outputTokens",
+                            "reasoningOutputTokens",
+                        ]
+                        .into_iter()
+                        .filter(|kind| usage["last"][kind].is_u64())
+                        {
+                            let grown = grown(kind);
+                            *self.spent.entry(kind).or_default() += grown;
+                        }
+                    }
                 }
                 self.usage = Some(usage.clone());
                 if in_turn {
@@ -1585,6 +1615,26 @@ impl Codex {
         ))
     }
 
+    /// What the turn spent, when Codex counted it: its input includes what
+    /// was read from and written to the cache, and its output what was spent
+    /// reasoning. A kind an older Codex does not count is not told.
+    #[cfg(feature = "turn-usage")]
+    fn turn_usage(&mut self) -> Option<AgentEvent> {
+        if self.spent.is_empty() {
+            return None;
+        }
+        let spent = std::mem::take(&mut self.spent);
+        let usage = serde_json::from_value(json!({
+            "totalTokens": spent.get("totalTokens"), "inputTokens": spent.get("inputTokens"),
+            "outputTokens": spent.get("outputTokens"),
+            "thoughtTokens": spent.get("reasoningOutputTokens"),
+            "cachedReadTokens": spent.get("cachedInputTokens"),
+            "cachedWriteTokens": spent.get("cacheWriteInputTokens"),
+        }))
+        .ok()?;
+        Some(AgentEvent::TurnUsage { usage })
+    }
+
     fn turn_completed(&mut self, turn: &Value, step: &mut Step) {
         // A turn the session did not start, such as one Codex runs on its
         // own, ends nothing the session waits on.
@@ -1627,6 +1677,8 @@ impl Codex {
         }
         self.by_itself = None;
         step.events.extend(self.usage());
+        #[cfg(feature = "turn-usage")]
+        step.events.extend(self.turn_usage());
         let event = match ending(turn) {
             Ending::Stopped(stop) => AgentEvent::TurnEnded { stop },
             Ending::Failed(error) => AgentEvent::TurnFailed { error },
@@ -1703,12 +1755,6 @@ fn reasoning_text(item: &Value) -> String {
 }
 
 /// The reasoning tokens a thread's usage counts so far.
-fn reasoning_tokens(usage: Option<&Value>) -> u64 {
-    usage
-        .and_then(|usage| usage["total"]["reasoningOutputTokens"].as_u64())
-        .unwrap_or(0)
-}
-
 /// `_meta` saying when a tool call started and, once it has, ended.
 fn timing(started: u64, ended: Option<u64>) -> Meta {
     let mut times = json!({ "startedAt": started });

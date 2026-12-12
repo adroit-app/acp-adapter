@@ -48,6 +48,8 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::V2Update { session, update } => {
             json!({ "session": session.0, "v2Update": update })
         }
+        #[cfg(feature = "turn-usage")]
+        AgentEvent::TurnUsage { usage } => json!({ "turnUsage": usage }),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }
