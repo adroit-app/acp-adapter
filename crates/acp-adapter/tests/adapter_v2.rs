@@ -441,6 +441,15 @@ impl Backend for Scripted {
                     if text == "hold" {
                         continue;
                     }
+                    #[cfg(feature = "turn-usage")]
+                    if text == "usage" {
+                        let _ = events.send(AgentEvent::TurnUsage {
+                            usage: serde_json::from_value(serde_json::json!({
+                                "totalTokens": 150, "inputTokens": 100, "outputTokens": 50,
+                            }))
+                            .unwrap(),
+                        });
+                    }
                     if text == "wait" {
                         let _ = finished.recv().await;
                     }
@@ -965,6 +974,47 @@ async fn a_prompt_is_answered_with_its_message_and_the_turn_runs_then_goes_idle(
             .any(|update| update["sessionUpdate"] == "agent_message_chunk")
     );
     assert_eq!(kinds.last().unwrap(), "state_update:idle");
+}
+
+#[cfg(feature = "turn-usage")]
+#[tokio::test]
+async fn a_turn_s_token_usage_is_told_as_it_goes_idle() {
+    let (backend, _) = scripted();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        for text in ["usage", "hi"] {
+            cx.send_request(prompt(&session.session_id, text))
+                .block_task()
+                .await?;
+        }
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let ends: Vec<&Value> = seen
+        .iter()
+        .filter(|update| {
+            update["state"] == "idle" && update["_meta"]["acpAdapter"].get("at").is_some()
+        })
+        .collect();
+    let [counted, uncounted] = &ends[..] else {
+        panic!("two turns end: {ends:?}")
+    };
+    assert_eq!(
+        counted["usage"],
+        serde_json::json!({ "totalTokens": 150, "inputTokens": 100, "outputTokens": 50 })
+    );
+    assert_eq!(
+        uncounted.get("usage"),
+        None,
+        "a turn the agent did not count says no usage"
+    );
 }
 
 #[tokio::test]

@@ -159,6 +159,8 @@ impl Ledger {
                 Effect::State(_) => self.foreground = true,
                 #[cfg(feature = "v2")]
                 Effect::Background | Effect::V2Update { .. } => {}
+                #[cfg(feature = "turn-usage")]
+                Effect::TurnUsage(_) => {}
             }
         }
     }

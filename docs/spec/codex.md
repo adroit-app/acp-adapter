@@ -80,7 +80,10 @@ they came. Codex gives back no prompt it was sent.
   for a client that advertises `subagents`; otherwise its tool calls show
   on the session.
 - The context used and the window's size each time Codex counts the
-  turn's tokens.
+  turn's tokens. On v2, the `state_update` that ends a turn carries the
+  tokens the turn spent, as Codex counted them during it: input with what
+  was read from and written to the cache, output with what was spent reasoning, and
+  reasoning.
 - The thread's name as the session's title, when it opens and whenever Codex
   renames it. A title the client sets becomes the thread's name.
 - As the session's available commands: `compact`, `review`,

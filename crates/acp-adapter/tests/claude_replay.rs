@@ -20,7 +20,7 @@ fn fixture(name: &str) -> PathBuf {
 /// Whether `record` is told with the v2 feature and without it: what only v2
 /// carries is left out of the golden records, which hold either way.
 fn told_either_way(record: &Value) -> bool {
-    record.get("v2Update").is_none()
+    record.get("v2Update").is_none() && record.get("turnUsage").is_none()
 }
 
 /// An event as a line of the golden record.
@@ -52,6 +52,8 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::V2Update { session, update } => {
             json!({ "session": session.0, "v2Update": update })
         }
+        #[cfg(feature = "turn-usage")]
+        AgentEvent::TurnUsage { usage } => json!({ "turnUsage": usage }),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
     }
 }

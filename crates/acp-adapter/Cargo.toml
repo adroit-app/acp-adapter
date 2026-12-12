@@ -30,6 +30,10 @@ session-title = ["agent-client-protocol/unstable_session_set_title"]
 # `session/fork`, which the SDK serves only behind its `unstable_session_fork`,
 # whose API may change in any minor release.
 session-fork = ["agent-client-protocol/unstable_session_fork"]
+# A turn's token usage on the v2 `state_update` that tells it ended, which the
+# SDK carries only behind its `unstable_end_turn_token_usage`, whose API may
+# change in any minor release.
+turn-usage = ["v2", "agent-client-protocol/unstable_end_turn_token_usage"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -75,7 +75,10 @@ or delivered otherwise; one it already took in stays.
   Its end carries the [summary and usage](acp-extensions.md#subagent-reports)
   Claude Code reports for it.
 - Context usage as the turn goes on, after each message of the model's once
-  the context's size is known, and the turn's cost when it ends.
+  the context's size is known, and the turn's cost when it ends. On v2, the
+  `state_update` that ends a turn carries the tokens the turn spent, as its
+  result counts them: input with what was read from and written to the
+  cache, output, and thinking.
 - On v2, a loaded or forked conversation's
   [turns](acp-extensions.md#turns-on-replay-v2), as Claude Code recorded
   them: each begins at the prompt that started it, and ends where the

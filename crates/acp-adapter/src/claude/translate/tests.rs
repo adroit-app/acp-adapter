@@ -3041,3 +3041,32 @@ fn a_background_shell_a_subagent_runs_exits_in_the_subagent_s_session() {
         "task_id": "bt1", "tool_use_id": "b1", "status": "completed" }));
     assert_eq!(sessions(&ended), ["s/a1"]);
 }
+
+#[cfg(feature = "turn-usage")]
+#[test]
+fn a_turn_s_token_usage_is_what_its_result_counts() {
+    let mut claude = claude();
+    let ended = claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
+        "usage": { "input_tokens": 4, "cache_creation_input_tokens": 45718,
+            "cache_read_input_tokens": 62419, "output_tokens": 240,
+            "output_tokens_details": { "thinking_tokens": 84 } },
+    }));
+    let usage = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::TurnUsage { .. }))
+        .expect("the turn's usage is told");
+    let end = ended
+        .iter()
+        .position(|event| matches!(event, AgentEvent::TurnEnded { .. }))
+        .expect("the turn ends");
+    assert!(usage < end, "before the turn ends");
+    let AgentEvent::TurnUsage { usage } = &ended[usage] else {
+        unreachable!()
+    };
+    assert_eq!(
+        serde_json::to_value(usage).unwrap(),
+        json!({ "totalTokens": 108_381, "inputTokens": 108_141, "outputTokens": 240,
+            "thoughtTokens": 84, "cachedReadTokens": 62_419, "cachedWriteTokens": 45_718 })
+    );
+}

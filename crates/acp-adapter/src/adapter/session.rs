@@ -121,6 +121,10 @@ pub enum Effect {
         session: SessionId,
         update: agent_client_protocol::v2::schema::SessionUpdate,
     },
+    /// v2: the tokens the turn in flight spent, for the update that tells
+    /// it ended.
+    #[cfg(feature = "turn-usage")]
+    TurnUsage(agent_client_protocol::v2::schema::Usage),
     /// Ask the client a question the agent waits on.
     Ask { ask: AskId, question: Question },
     /// Withdraw a question asked of the client that nothing waits on any
@@ -1051,6 +1055,12 @@ impl Session {
             AgentEvent::V2Update { session, update } => {
                 if self.v2() {
                     effects.push(Effect::V2Update { session, update });
+                }
+            }
+            #[cfg(feature = "turn-usage")]
+            AgentEvent::TurnUsage { usage } => {
+                if self.v2() {
+                    effects.push(Effect::TurnUsage(usage));
                 }
             }
             AgentEvent::TurnEnded { stop } => {
