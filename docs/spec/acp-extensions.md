@@ -13,6 +13,7 @@ use.
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
+| `_meta.acpAdapter.summary`, `usage` on a subagent's end | served | served |
 | `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
@@ -291,6 +292,16 @@ left out, as when a replayed thought shows only when it ended.
 
 ```json
 { "sessionUpdate": "agent_thought", "messageId": "…", "_meta": { "acpAdapter": { "startedAt": 1796489629100, "endedAt": 1796489629400 } } }
+```
+
+## Subagent reports
+
+When an agent reports what a subagent did as it ends, the subagent's final
+`subagent_update` carries it: a short summary and, as far as the agent counts
+them, the tokens it used, the tools it called and how long it ran.
+
+```json
+{ "_meta": { "acpAdapter": { "summary": "Said hello", "usage": { "totalTokens": 1200, "toolUses": 1, "durationMs": 10000 } } } }
 ```
 
 ## Usage limits

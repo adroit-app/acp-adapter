@@ -8,5 +8,6 @@
 {"session":"s1/toolu_agent","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_bash","status":"completed","content":[{"type":"content","content":{"type":"text","text":"```console\nHELLO\n```"}}],"rawOutput":"HELLO","_meta":{"acpAdapter":{"startedAt":1797069585411,"endedAt":1797069595471}}}}
 {"session":"s1/toolu_agent","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"HELLO"},"messageId":"msg_4"}}
 {"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_agent","state":{"state":"idle","stopReason":"end_turn"},"_meta":{"acpAdapter":{"startedAt":1797069584434,"endedAt":1797069596876}}}}
+{"session":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"s1/toolu_agent","_meta":{"acpAdapter":{"startedAt":1797069584434,"endedAt":1797069596876,"summary":"HELLO","usage":{"totalTokens":12014,"toolUses":1,"durationMs":12439}}}}}
 {"session":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"FINISHED"},"messageId":"msg_5"}}
 {"turnEnded":"end_turn"}

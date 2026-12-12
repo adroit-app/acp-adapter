@@ -2843,3 +2843,70 @@ fn usage_is_told_after_each_model_message_once_the_window_is_known() {
         "told as it goes, its cost only at the turn's end"
     );
 }
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_subagent_is_listed_as_its_child_session() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    let started = claude.message(&task_started("t1", "a1", true));
+    assert_eq!(
+        backgrounds(&started),
+        Some(json!([{ "type": "subagent", "sessionId": "s/a1" }]))
+    );
+}
+
+#[test]
+fn a_background_subagent_s_report_reaches_the_client_after_its_task_update_ended_it() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_updated", "task_id": "t1",
+        "patch": { "status": "completed" } }),
+    );
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["summary"] = json!("Said hello");
+    let reported = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&reported)[..] else {
+        panic!("the subagent's report: {reported:?}")
+    };
+    assert_eq!(
+        update.state,
+        crate::acp::schema::MaybeUndefined::Undefined,
+        "its end was told already"
+    );
+    assert_eq!(
+        serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"]["summary"],
+        "Said hello"
+    );
+    assert_eq!(
+        updates(&claude.message(&notification)),
+        [],
+        "a report is told once"
+    );
+}
+
+#[test]
+fn a_background_subagent_s_end_carries_its_summary_and_usage() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["summary"] = json!("Said hello");
+    notification["usage"] = json!({ "total_tokens": 1200, "tool_uses": 1, "duration_ms": 10000 });
+    notification["output_file"] = json!("/tmp/t1.output");
+    let ended = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&ended)[..] else {
+        panic!("the subagent's end: {ended:?}")
+    };
+    let told = &serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"];
+    assert_eq!(told["summary"], "Said hello");
+    assert_eq!(
+        told["usage"],
+        json!({ "totalTokens": 1200, "toolUses": 1, "durationMs": 10000 })
+    );
+    assert_eq!(told.get("outputFile"), None, "a local path stays local");
+}

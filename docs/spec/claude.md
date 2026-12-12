@@ -70,7 +70,10 @@ or delivered otherwise; one it already took in stays.
   advertises `subagents`; otherwise its tool calls show on the session.
   A subagent running in the background stays running past the call that
   launched it, until it ends; one still running when Claude Code ends, or
-  when a loaded conversation's record stops, ends with it, cancelled.
+  when a loaded conversation's record stops, ends with it, cancelled. On
+  v2 it is listed in the session's background work as its child session.
+  Its end carries the [summary and usage](acp-extensions.md#subagent-reports)
+  Claude Code reports for it.
 - Context usage as the turn goes on, after each message of the model's once
   the context's size is known, and the turn's cost when it ends.
 - On v2, a loaded or forked conversation's

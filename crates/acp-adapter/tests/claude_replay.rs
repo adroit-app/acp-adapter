@@ -189,7 +189,10 @@ fn a_background_subagent_runs_past_its_turn_until_its_task_ends() {
     let states: Vec<(usize, &Value)> = records
         .iter()
         .enumerate()
-        .filter(|(_, record)| record["update"]["sessionUpdate"] == "subagent_update")
+        .filter(|(_, record)| {
+            record["update"]["sessionUpdate"] == "subagent_update"
+                && record["update"].get("state").is_some()
+        })
         .map(|(at, record)| (at, &record["update"]["state"]))
         .collect();
     let [(_, running), (ended_at, idle)] = &states[..] else {

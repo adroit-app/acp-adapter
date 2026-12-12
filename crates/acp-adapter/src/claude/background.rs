@@ -1,6 +1,6 @@
 //! Native task membership and lifecycle together guard work outside the prompt.
 
-use crate::acp::v2::schema::{BackgroundWork, OtherBackgroundWork};
+use crate::acp::v2::schema::{BackgroundSubagent, BackgroundWork, OtherBackgroundWork};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -35,7 +35,10 @@ impl Task {
             paused: value["status"] == "paused",
         }
     }
-    fn work(&self, id: &str) -> BackgroundWork {
+    fn work(&self, id: &str, child: Option<&str>) -> BackgroundWork {
+        if let Some(child) = child {
+            return BackgroundWork::Subagent(BackgroundSubagent::new(child.to_string()));
+        }
         let mut fields = vec![("taskId".into(), json!(id))];
         if let Some(run) = &self.run {
             fields.push(("runId".into(), json!(run)));
@@ -71,6 +74,8 @@ enum Evidence {
 #[derive(Debug, Default)]
 pub(super) struct Background {
     lifecycle: BTreeMap<String, Task>,
+    /// The child session of each task that is a subagent's.
+    children: BTreeMap<String, String>,
     runs: BTreeMap<String, (Option<String>, End)>,
     known: bool,
     observed: bool,
@@ -109,6 +114,13 @@ fn supported(version: &str) -> bool {
 }
 
 impl Background {
+    /// The task `task` is the subagent whose child session is `child`.
+    pub(super) fn subagent(&mut self, task: &str, child: &str) {
+        if self.children.len() < MAX_TASKS {
+            self.children.insert(task.to_string(), child.to_string());
+        }
+    }
+
     pub(super) fn reported(&self) -> bool {
         self.reported.is_some()
     }
@@ -353,7 +365,10 @@ impl Background {
                 tasks.insert(id.clone(), task.clone());
             }
         }
-        let mut work: Vec<_> = tasks.iter().map(|(id, task)| task.work(id)).collect();
+        let mut work: Vec<_> = tasks
+            .iter()
+            .map(|(id, task)| task.work(id, self.children.get(id).map(String::as_str)))
+            .collect();
         if self.uncertain || self.native_running && !foreground {
             work.push(crate::adapter::session::unknown_background());
         }

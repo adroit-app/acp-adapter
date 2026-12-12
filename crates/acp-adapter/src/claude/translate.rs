@@ -86,6 +86,10 @@ struct Detached {
     /// The task's latest run, when Claude Code named one. A resumed task
     /// keeps its id and opens a run that sorts after the ones before.
     run: Option<String>,
+    /// Whether the run's report, its summary and usage, was told.
+    reported: bool,
+    /// When the run ended, once it has and the time is known.
+    ended: Option<u64>,
 }
 
 /// One Claude Code session's translation.
@@ -330,6 +334,7 @@ impl Claude {
                 // Ended with Claude Code or the record of it, at no time
                 // either says.
                 None,
+                &Value::Null,
                 &mut events,
             );
         }
@@ -941,6 +946,8 @@ impl Claude {
                 self.detached.entry(id.to_string()).or_insert(Detached {
                     running: true,
                     run: None,
+                    reported: false,
+                    ended: None,
                 });
                 if let Some(task) = launch["agentId"].as_str() {
                     self.subagent_tasks.insert(task.to_string(), id.to_string());
@@ -1208,6 +1215,8 @@ impl Claude {
         };
         if let Some(task) = message["task_id"].as_str() {
             self.subagent_tasks.insert(task.to_string(), id.to_string());
+            #[cfg(feature = "v2")]
+            self.background.subagent(task, &self.subagents[id].0);
         }
         if message["is_backgrounded"] == true {
             self.detach(id, message["run_id"].as_str(), events);
@@ -1230,7 +1239,7 @@ impl Claude {
         }
         if let Some(reason) = stop_reason(&patch["status"]) {
             let ended = self.at(message);
-            self.end_detached(&id, run, reason, Some(ended), events);
+            self.end_detached(&id, run, reason, Some(ended), &Value::Null, events);
         }
     }
 
@@ -1259,8 +1268,12 @@ impl Claude {
         let detached = self.detached.entry(id.to_string()).or_insert(Detached {
             running: true,
             run: None,
+            reported: false,
+            ended: None,
         });
         detached.running = true;
+        detached.reported = false;
+        detached.ended = None;
         if let Some(run) = run {
             detached.run = Some(run.to_string());
         }
@@ -1296,7 +1309,14 @@ impl Claude {
         };
         if let Some(reason) = stop_reason(&message["status"]) {
             let ended = self.at(message);
-            self.end_detached(&id, message["run_id"].as_str(), reason, Some(ended), events);
+            self.end_detached(
+                &id,
+                message["run_id"].as_str(),
+                reason,
+                Some(ended),
+                message,
+                events,
+            );
         }
     }
 
@@ -1308,31 +1328,46 @@ impl Claude {
         run: Option<&str>,
         reason: Option<crate::acp::v1::schema::IdleStopReason>,
         ended: Option<u64>,
+        report: &Value,
         events: &mut Vec<AgentEvent>,
     ) {
         if self.late(id, run) {
             return;
         }
-        let Some(detached) = self.detached.get_mut(id).filter(|d| d.running) else {
+        let reports = report["summary"].is_string() || report["usage"].is_object();
+        let Some(detached) = self.detached.get_mut(id) else {
             return;
         };
+        // Claude Code ends a task with its update before the notification
+        // that reports what it did, so a run that ended still takes its
+        // report once.
+        if !detached.running
+            && (!reports
+                || detached.reported
+                || run.is_some() && detached.run.is_some() && detached.run.as_deref() != run)
+        {
+            return;
+        }
+        // A late report tells only what the run did: its end was told.
+        let late = !detached.running;
+        if !late {
+            detached.ended = ended;
+        }
+        let ended = detached.ended;
         detached.running = false;
+        detached.reported |= reports;
         if let Some(run) = run {
             detached.run = Some(run.to_string());
         }
         if let (Some(child), Some(tool)) = (self.subagents.get(id), self.tools.get(id)) {
-            events.push(
-                self.update(
-                    tool.session.clone(),
-                    SessionUpdate::SubagentUpdate(
-                        SubagentUpdate::new(child.clone())
-                            .state(StateUpdate::Idle(
-                                IdleStateUpdate::new().stop_reason(reason),
-                            ))
-                            .meta(timing(tool.started, ended)),
-                    ),
-                ),
-            );
+            let mut update = SubagentUpdate::new(child.clone())
+                .meta(reported(timing(tool.started, ended), report));
+            if !late {
+                update = update.state(StateUpdate::Idle(
+                    IdleStateUpdate::new().stop_reason(reason),
+                ));
+            }
+            events.push(self.update(tool.session.clone(), SessionUpdate::SubagentUpdate(update)));
         }
     }
 
@@ -1593,6 +1628,31 @@ fn span(started: Option<u64>, ended: Option<u64>) -> Option<Meta> {
     let mut meta = Meta::new();
     meta.insert("acpAdapter".into(), Value::Object(times));
     Some(meta)
+}
+
+/// `meta` with what a task's end `report` says the subagent did: its
+/// summary and usage. The file its output went to is a local path, and is
+/// left out.
+fn reported(mut meta: Meta, report: &Value) -> Meta {
+    let Some(told) = meta.get_mut("acpAdapter") else {
+        return meta;
+    };
+    if let Some(summary) = report["summary"].as_str() {
+        told["summary"] = json!(summary);
+    }
+    let usage = &report["usage"];
+    let usage: serde_json::Map<String, Value> = [
+        ("totalTokens", "total_tokens"),
+        ("toolUses", "tool_uses"),
+        ("durationMs", "duration_ms"),
+    ]
+    .into_iter()
+    .filter_map(|(key, field)| Some((key.to_string(), json!(usage[field].as_u64()?))))
+    .collect();
+    if !usage.is_empty() {
+        told["usage"] = Value::Object(usage);
+    }
+    meta
 }
 
 fn timing(started: u64, ended: Option<u64>) -> Meta {
