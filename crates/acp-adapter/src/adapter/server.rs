@@ -34,7 +34,9 @@ use crate::adapter::ext::{
     QueueDeliverResponse, QueueListRequest, QueueListResponse, QueueRemoveRequest,
     QueueRemoveResponse, UsageLimitsChangedNotification,
 };
-use crate::adapter::session::{ClientView, Effect, Outcome, Protocol, RequestId, Session, Submit};
+use crate::adapter::session::{
+    ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
+};
 
 /// What the adapter tells the client about the agent behind it.
 #[derive(Clone, Debug, PartialEq)]
@@ -155,19 +157,31 @@ pub enum HistoryEntry {
     /// An update on the session or on one of its subagents' sessions.
     Update {
         session: SessionId,
-        update: SessionUpdate,
+        update: Box<SessionUpdate>,
     },
     /// v2: an update only ACP v2 carries; a v1 client is not told.
     #[cfg(feature = "v2")]
     V2Update {
         session: SessionId,
-        update: agent_client_protocol::v2::schema::SessionUpdate,
+        update: Box<agent_client_protocol::v2::schema::SessionUpdate>,
+    },
+    /// A turn began, `at` milliseconds since the epoch when known. A v1
+    /// client is not told.
+    TurnBegan { at: Option<u64> },
+    /// The turn begun last ended: how, when known, and `at` milliseconds
+    /// since the epoch when known. A v1 client is not told.
+    TurnEnded {
+        ending: Option<Ending>,
+        at: Option<u64>,
     },
 }
 
 impl From<(SessionId, SessionUpdate)> for HistoryEntry {
     fn from((session, update): (SessionId, SessionUpdate)) -> Self {
-        Self::Update { session, update }
+        Self::Update {
+            session,
+            update: Box::new(update),
+        }
     }
 }
 
@@ -1072,9 +1086,13 @@ impl<B: Backend> State<B> {
         let mut history = Vec::new();
         for entry in opened.history {
             let event = match entry {
-                HistoryEntry::Update { session, update } => AgentEvent::Update { session, update },
+                HistoryEntry::Update { session, update } => AgentEvent::Update {
+                    session,
+                    update: *update,
+                },
                 #[cfg(feature = "v2")]
                 HistoryEntry::V2Update { .. } => continue,
+                HistoryEntry::TurnBegan { .. } | HistoryEntry::TurnEnded { .. } => continue,
             };
             // History goes through the same routing as live updates.
             for effect in session.agent(event) {

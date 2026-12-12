@@ -15,6 +15,7 @@ use.
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
+| `_meta.acpAdapter.turns`, turns on replay | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
 | `_meta.acpAdapter.permissions` on setup | not served | optional |
@@ -118,6 +119,23 @@ stop reason; a prompt dropped before it ran is answered with
 those given to the agent included. A turn that ends because the agent needs
 a sign-in takes the prompts given to it back too: they are held again, and
 with every held prompt wait for the next prompt the client sends.
+
+## Turns on replay (v2)
+
+The ACP v2 front advertises `_meta.acpAdapter.turns: 1` in `initialize`. A
+replayed session tells its turns as the live session told them: a
+`state_update` `running` where a turn began, and `idle` where it ended, with
+its stop reason when the agent recorded one. A wait for the user's answer is
+no turn boundary and is not replayed. Each boundary says when it happened,
+in milliseconds since the epoch, live and replayed alike, when known:
+
+```json
+{ "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn", "_meta": { "acpAdapter": { "at": 1796489631500 } } }
+```
+
+A replayed `state_update` carries no background work; the state told after
+the replay does. A session replays the turns it ran while open, and those
+its agent's records hold, as each agent's page says.
 
 ## `_acp-adapter/session/idle`
 

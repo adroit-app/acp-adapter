@@ -47,8 +47,9 @@ The library states the same through `acp_adapter::acp_revision()`.
   `replayFrom: start`, the history is replayed first and ends with
   `replay_complete`; a session already open on the connection replays what
   it said since it opened, with the chunks of each message joined. Any
-  other cursor is refused with `-32602`. The session is then told its
-  current state, as its last turn ended.
+  other cursor is refused with `-32602`. The replay tells where each turn
+  began and ended (see [Turns on replay](acp-extensions.md#turns-on-replay-v2)).
+  The session is then told its current state, as its last turn ended.
 - `session/list` lists the sessions open on this connection, with their
   titles, and, for an agent that keeps its own sessions, the sessions it
   has a history of after them.
