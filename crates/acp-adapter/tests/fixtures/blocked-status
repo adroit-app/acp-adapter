@@ -1,0 +1,6 @@
+#!/usr/bin/env perl
+# A status check that never answers: it writes its pid to STATUS_PID and waits.
+open my $out, '>', $ENV{STATUS_PID} or die $!;
+print $out $$;
+close $out;
+select undef, undef, undef, 3600;

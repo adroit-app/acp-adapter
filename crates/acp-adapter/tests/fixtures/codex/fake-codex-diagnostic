@@ -1,0 +1,5 @@
+#!/usr/bin/env perl
+# A Codex that writes a credential diagnostic to stderr, then runs the Codex
+# named in AUTH_FIXTURE.
+print STDERR "SYNTHETIC_NATIVE_CREDENTIAL_DIAGNOSTIC\n";
+exec { $ENV{AUTH_FIXTURE} } $ENV{AUTH_FIXTURE}, @ARGV or die $!;

@@ -1,0 +1,6 @@
+#!/usr/bin/env perl
+# A Claude Code that is signed out only when given the settings named in
+# AUTH_SETTINGS as its first arguments.
+use JSON::PP;
+my $selected = @ARGV > 1 && $ARGV[0] eq '--settings' && $ARGV[1] eq $ENV{AUTH_SETTINGS};
+print encode_json({ loggedIn => $selected ? JSON::PP::false : JSON::PP::true, apiProvider => 'firstParty' }), "\n";

@@ -1,0 +1,3 @@
+#!/bin/sh
+# A Goose that records each start in FAKE_ENV_LOG: its arguments and ACCOUNT.
+printf '%s\tACCOUNT=%s\n' "$*" "$ACCOUNT" >> "$FAKE_ENV_LOG"

@@ -12,23 +12,12 @@ fn fixture(provider: &str, name: &str) -> PathBuf {
         .join(name)
 }
 
-fn executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
 #[tokio::test]
 async fn claude_status_uses_the_same_global_settings_arguments_as_its_session() {
     let dir = tempfile::tempdir().unwrap();
-    let program = dir.path().join("configured-auth");
-    executable(
-        &program,
-        "#!/usr/bin/env perl\nuse JSON::PP; my $selected=@ARGV>1 && $ARGV[0] eq '--settings' && $ARGV[1] eq $ENV{AUTH_SETTINGS}; print encode_json({loggedIn=>$selected?JSON::PP::false:JSON::PP::true,apiProvider=>'firstParty'}),qq(\\n);\n",
-    );
     let settings = dir.path().join("settings.json");
     let mut config = ClaudeConfig::new(vec![]);
-    config.program = program;
+    config.program = fixture("claude", "fake-claude-settings");
     config.args = vec!["--settings".into(), settings.clone().into()];
     config.env = vec![("AUTH_SETTINGS".into(), settings.into())];
     assert_eq!(config.auth_status().await, SignIn::SignedOut);
@@ -60,15 +49,10 @@ async fn codex_status_never_records_native_credential_diagnostics() {
         fn exit(&self, _: &tracing::span::Id) {}
     }
     let dir = tempfile::tempdir().unwrap();
-    let program = dir.path().join("credential-diagnostic");
-    executable(
-        &program,
-        "#!/usr/bin/env perl\nprint STDERR qq(SYNTHETIC_NATIVE_CREDENTIAL_DIAGNOSTIC\\n); exec {$ENV{AUTH_FIXTURE}} $ENV{AUTH_FIXTURE},@ARGV or die $!;\n",
-    );
     let messages = Arc::new(Mutex::new(Vec::new()));
     let _guard = tracing::subscriber::set_default(Capture(messages.clone()));
     let mut config = CodexConfig::new();
-    config.program = program;
+    config.program = fixture("codex", "fake-codex-diagnostic");
     config.home = Some(dir.path().to_path_buf());
     config.env = vec![("AUTH_FIXTURE".into(), fixture("codex", "fake-codex").into())];
     assert_eq!(config.auth_status().await, SignIn::SignedIn);
@@ -149,13 +133,10 @@ async fn codex_reads_the_selected_account_without_a_thread_or_usage_query() {
 
 #[tokio::test]
 async fn cancelling_a_status_check_stops_the_native_program() {
-    use std::os::unix::fs::PermissionsExt;
     for provider in ["claude", "codex"] {
         let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("blocked-status");
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocked-status");
         let pid_file = dir.path().join("pid");
-        std::fs::write(&program,"#!/usr/bin/env perl\nopen my $out,'>',$ENV{STATUS_PID} or die $!; print $out $$; close $out; select undef,undef,undef,3600;\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let env = vec![("STATUS_PID".into(), pid_file.clone().into())];
         let task = if provider == "claude" {
             let mut config = ClaudeConfig::new(vec![]);
