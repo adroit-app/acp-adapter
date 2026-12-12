@@ -1663,3 +1663,54 @@ fn a_reasoning_item_without_text_says_no_time() {
             .any(|event| matches!(event, AgentEvent::V2Update { .. }))
     );
 }
+
+/// The times the compaction and subagent updates among `events` say.
+fn ran(events: &[AgentEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Update {
+                update: update @ (SessionUpdate::CompactionUpdate(_) | SessionUpdate::SubagentUpdate(_)),
+                ..
+            } => Some(serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"].clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_compaction_item_says_when_it_ran() {
+    let (mut codex, _) = opened(start());
+    let started = codex.message(
+        &json!({ "method": "item/started", "params": { "threadId": "thr-1", "startedAtMs": 5,
+        "item": { "type": "contextCompaction", "id": "c1" } } }),
+    );
+    assert_eq!(ran(&started.events), [json!({ "startedAt": 5 })]);
+    let completed = codex.message(
+        &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "completedAtMs": 9,
+        "item": { "type": "contextCompaction", "id": "c1" } } }),
+    );
+    assert_eq!(
+        ran(&completed.events),
+        [json!({ "startedAt": 5, "endedAt": 9 })]
+    );
+}
+
+#[test]
+fn a_subagent_says_when_it_ran() {
+    let (mut codex, _) = opened(start());
+    let item = json!({ "type": "subAgentActivity", "id": "child-start", "kind": "started", "agentThreadId": "child", "agentPath": "/root/review" });
+    let started = codex.message(&json!({ "method": "item/completed", "params": { "threadId": "thr-1", "completedAtMs": 10, "item": item } }));
+    assert_eq!(
+        ran(&started.events).last(),
+        Some(&json!({ "startedAt": 10 }))
+    );
+    let ended = codex.message(
+        &json!({ "method": "turn/completed", "params": { "threadId": "child",
+        "turn": { "id": "ct1", "status": "completed", "completedAt": 20 } } }),
+    );
+    assert_eq!(
+        ran(&ended.events),
+        [json!({ "startedAt": 10, "endedAt": 20_000 })]
+    );
+}

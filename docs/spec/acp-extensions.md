@@ -12,7 +12,7 @@ use.
 | `_meta.acpAdapter.delivery` | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
-| `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
+| `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
 | `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
@@ -264,15 +264,18 @@ carries the count, whether or not the agent said what it thought:
 
 ## Times
 
-A tool call says when it started, and its final update when it ended, in
-milliseconds since the epoch. The times are the agent's own where it records
-them, so a replayed session shows the same durations as the live one.
+A tool call, a compaction and a subagent say when they started, and their
+final update when they ended, in milliseconds since the epoch. The times are
+the agent's own where it records them, so a replayed session shows the same
+durations as the live one.
 
 ```json
 { "_meta": { "acpAdapter": { "startedAt": 1796489629033, "endedAt": 1796489631500 } } }
 ```
 
-The final update repeats `startedAt`, as v2 replaces `_meta` keys whole.
+The final update repeats `startedAt`, as v2 replaces `_meta` keys whole. A
+time the agent did not record is left out, as when a replayed compaction
+does not say how long it ran, or a subagent ends with its agent.
 
 On v2, each message of the user's says when the agent took it, on its
 `user_message`, live and replayed, wherever the agent recorded when:

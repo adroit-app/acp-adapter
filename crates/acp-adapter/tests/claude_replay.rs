@@ -75,7 +75,12 @@ fn compare(name: &str, records: Vec<Value>) {
 
 /// Sends the prompt `p1`, then feeds the recorded output of `name`.
 fn replay(name: &str) -> Vec<Value> {
-    let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
+    let mut claude = Claude::with_clock(
+        SessionId::new("s1"),
+        PathBuf::from("/work"),
+        // What Claude Code does not stamp is stamped with a time of its own.
+        || 1_796_489_700_000,
+    );
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],

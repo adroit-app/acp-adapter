@@ -415,6 +415,24 @@ fn a_background_subagent_ends_when_its_task_notification_comes() {
 }
 
 #[test]
+fn a_background_subagent_ends_when_claude_code_wrote_its_task_ended() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&task_started("t1", "a1", true));
+    claude.message(&launched("a1", "t1"));
+    let mut notification = task_notification("t1", Some("a1"), "completed");
+    notification["written_at"] = json!("2026-12-12T09:59:56.876Z");
+    let ended = claude.message(&notification);
+    let [(_, SessionUpdate::SubagentUpdate(update))] = &updates(&ended)[..] else {
+        panic!("the subagent's end: {ended:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"]["endedAt"],
+        1_797_069_596_876_u64
+    );
+}
+
+#[test]
 fn a_background_subagent_that_starts_again_runs_until_its_next_notification() {
     let mut claude = claude();
     claude.message(&agent_use("a1", true));
@@ -1896,7 +1914,7 @@ fn compacting_is_a_compaction_in_progress_and_its_boundary_the_same_compaction_c
     let mut claude = claude();
     let started = claude.message(&status(json!("compacting")));
     assert_eq!(
-        updates(&started),
+        untimed(&started),
         [compaction("st1", CompactionStatus::InProgress)]
     );
     // Claude Code repeats the status while it compacts.
@@ -1905,7 +1923,7 @@ fn compacting_is_a_compaction_in_progress_and_its_boundary_the_same_compaction_c
     assert!(claude.message(&again).is_empty());
     let finished = claude.message(&boundary("b1"));
     assert_eq!(
-        updates(&finished),
+        untimed(&finished),
         [compaction("st1", CompactionStatus::Completed)]
     );
 }
@@ -1915,7 +1933,7 @@ fn a_boundary_without_a_compaction_in_progress_is_a_compaction_completed() {
     let mut claude = claude();
     let events = claude.message(&boundary("b1"));
     assert_eq!(
-        updates(&events),
+        untimed(&events),
         [compaction("b1", CompactionStatus::Completed)]
     );
 }
@@ -1927,13 +1945,13 @@ fn a_compaction_claude_code_says_succeeded_is_completed_once_whatever_its_bounda
     let mut succeeded = status(Value::Null);
     succeeded["compact_result"] = json!("success");
     assert_eq!(
-        updates(&claude.message(&succeeded)),
+        untimed(&claude.message(&succeeded)),
         [compaction("st1", CompactionStatus::Completed)]
     );
     assert!(claude.message(&boundary("b1")).is_empty());
     let summary = claude.message(&compact_summary("u1", json!("The summary")));
     assert_eq!(
-        updates(&summary),
+        untimed(&summary),
         [(
             "s".into(),
             SessionUpdate::CompactionUpdate(
@@ -1952,7 +1970,7 @@ fn a_compaction_claude_code_says_failed_fails_with_its_error() {
     failed["compact_result"] = json!("failed");
     failed["compact_error"] = json!("Not enough messages to compact");
     assert_eq!(
-        updates(&claude.message(&failed)),
+        untimed(&claude.message(&failed)),
         [(
             "s".into(),
             SessionUpdate::CompactionUpdate(
@@ -1971,7 +1989,7 @@ fn a_compaction_aborted_is_cancelled() {
     aborted["compact_result"] = json!("failed");
     aborted["compact_error"] = json!("aborted");
     assert_eq!(
-        updates(&claude.message(&aborted)),
+        untimed(&claude.message(&aborted)),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
 }
@@ -1984,7 +2002,7 @@ fn a_status_that_does_not_say_how_compacting_ended_leaves_it_in_progress() {
     mode["permissionMode"] = json!("default");
     assert!(claude.message(&mode).is_empty());
     assert_eq!(
-        updates(&claude.message(&boundary("b1"))),
+        untimed(&claude.message(&boundary("b1"))),
         [compaction("st1", CompactionStatus::Completed)]
     );
 }
@@ -1998,14 +2016,14 @@ fn a_compaction_still_in_progress_when_the_turn_ends_is_cancelled() {
         "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
     }));
     assert_eq!(
-        updates(&ended),
+        untimed(&ended),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
     // The next compaction is a new one.
     let mut next = status(json!("compacting"));
     next["uuid"] = json!("st2");
     assert_eq!(
-        updates(&claude.message(&next)),
+        untimed(&claude.message(&next)),
         [compaction("st2", CompactionStatus::InProgress)]
     );
 }
@@ -2019,16 +2037,17 @@ fn the_summary_after_a_boundary_is_that_compaction_s_summary_not_the_user_s_word
         json!([{ "type": "text", "text": "This session is being continued" }]),
     ));
     assert_eq!(
-        summary,
-        [AgentEvent::Update {
-            session: SessionId::new("s"),
-            update: SessionUpdate::CompactionUpdate(
+        untimed(&summary),
+        [(
+            "s".into(),
+            SessionUpdate::CompactionUpdate(
                 CompactionUpdate::new("b1", CompactionStatus::Completed).summary(vec![
                     ContentBlock::from("This session is being continued".to_string())
                 ])
             ),
-        }]
+        )]
     );
+    assert_eq!(summary.len(), 1);
 }
 
 #[test]
@@ -2065,7 +2084,7 @@ fn a_compaction_in_progress_when_claude_code_ends_is_cancelled() {
     claude.message(&status(json!("compacting")));
     let ended = claude.exited();
     assert_eq!(
-        updates(&ended),
+        untimed(&ended),
         [compaction("st1", CompactionStatus::Cancelled)]
     );
     assert_eq!(ended.last(), Some(&AgentEvent::Exited));
@@ -2667,5 +2686,124 @@ fn a_recorded_thought_says_when_it_ended() {
             json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
             "_meta": { "acpAdapter": { "endedAt": millis("2026-12-05T16:54:02.014Z") } } })
         ]
+    );
+}
+
+/// The updates among `events`, without the times compactions and subagents
+/// say they ran.
+fn untimed(events: &[AgentEvent]) -> Vec<(String, SessionUpdate)> {
+    updates(events)
+        .into_iter()
+        .map(|(session, mut update)| {
+            match &mut update {
+                SessionUpdate::CompactionUpdate(update) => {
+                    update.meta = crate::acp::schema::MaybeUndefined::Undefined
+                }
+                SessionUpdate::SubagentUpdate(update) => {
+                    update.meta = crate::acp::schema::MaybeUndefined::Undefined
+                }
+                _ => {}
+            }
+            (session, update)
+        })
+        .collect()
+}
+
+/// The times an update says it ran.
+fn times(events: &[AgentEvent]) -> Vec<Value> {
+    updates(events)
+        .into_iter()
+        .filter(|(_, update)| {
+            matches!(
+                update,
+                SessionUpdate::CompactionUpdate(_) | SessionUpdate::SubagentUpdate(_)
+            )
+        })
+        .map(|(_, update)| serde_json::to_value(update).unwrap()["_meta"]["acpAdapter"].clone())
+        .collect()
+}
+
+#[test]
+fn a_compaction_says_when_it_ran() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let mut claude = Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || {
+        NOW.load(Ordering::SeqCst)
+    });
+    NOW.store(100, Ordering::SeqCst);
+    let started = claude.message(&status(json!("compacting")));
+    assert_eq!(times(&started), [json!({ "startedAt": 100 })]);
+    NOW.store(150, Ordering::SeqCst);
+    let mut succeeded = status(Value::Null);
+    succeeded["compact_result"] = json!("success");
+    let ended = claude.message(&succeeded);
+    assert_eq!(times(&ended), [json!({ "startedAt": 100, "endedAt": 150 })]);
+    NOW.store(160, Ordering::SeqCst);
+    claude.message(&boundary("b1"));
+    let summary = claude.message(&compact_summary("u1", json!("Summary")));
+    assert_eq!(
+        times(&summary),
+        [json!({ "startedAt": 100, "endedAt": 150 })],
+        "the summary repeats when it ran"
+    );
+}
+
+#[test]
+fn a_replayed_compaction_starts_its_recorded_duration_before_its_boundary() {
+    let mut claude = claude();
+    let recorded = json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": "b1",
+        "timestamp": "2026-12-05T16:54:07.500Z",
+        "compactMetadata": { "trigger": "auto", "preTokens": 180_000, "durationMs": 50_188 },
+    });
+    let end = millis("2026-12-05T16:54:07.500Z").unwrap();
+    assert_eq!(
+        times(&claude.message(&recorded)),
+        [json!({ "startedAt": end - 50_188, "endedAt": end })]
+    );
+    let mut unknown = recorded.clone();
+    unknown["uuid"] = json!("b2");
+    unknown["compactMetadata"] = json!({ "trigger": "manual", "preTokens": 24_000 });
+    assert_eq!(
+        times(&claude.message(&unknown)),
+        [json!({ "endedAt": end })],
+        "without its duration, when it started is unknown"
+    );
+}
+
+#[test]
+fn a_subagent_says_when_it_ran() {
+    let stamped = |mut message: Value, time: &str| {
+        message["timestamp"] = json!(time);
+        message
+    };
+    let at = |time: &str| millis(time).unwrap();
+    let mut claude = claude();
+    let started = claude.message(&stamped(agent_use("a1", false), "2026-12-05T16:54:00.000Z"));
+    assert_eq!(
+        times(&started),
+        [json!({ "startedAt": at("2026-12-05T16:54:00.000Z") })]
+    );
+    let ended = claude.message(&stamped(tool_result("a1"), "2026-12-05T16:54:09.000Z"));
+    assert_eq!(
+        times(&ended),
+        [
+            json!({ "startedAt": at("2026-12-05T16:54:00.000Z"), "endedAt": at("2026-12-05T16:54:09.000Z") })
+        ]
+    );
+
+    let mut claude = Claude::new(SessionId::new("s"), PathBuf::from("/work"));
+    claude.message(&stamped(agent_use("b1", true), "2026-12-05T17:00:00.000Z"));
+    claude.message(&stamped(launched("b1", "t1"), "2026-12-05T17:00:01.000Z"));
+    let ended = claude.message(&stamped(
+        task_notification("t1", Some("b1"), "completed"),
+        "2026-12-05T17:05:00.000Z",
+    ));
+    assert_eq!(
+        times(&ended),
+        [
+            json!({ "startedAt": at("2026-12-05T17:00:00.000Z"), "endedAt": at("2026-12-05T17:05:00.000Z") })
+        ],
+        "a background subagent ends when its task does"
     );
 }

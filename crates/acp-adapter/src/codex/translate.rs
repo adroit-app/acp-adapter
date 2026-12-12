@@ -195,9 +195,11 @@ pub struct Codex {
     #[cfg(feature = "v2")]
     reasoning_started: HashMap<String, u64>,
     tools: HashMap<String, Tool>,
-    compactions: HashMap<String, SessionId>,
+    compactions: HashMap<String, (SessionId, u64)>,
     /// The subagents' threads, with the state each was last told in.
     children: HashMap<String, Option<SubagentState>>,
+    /// When each subagent started running.
+    child_started: HashMap<String, u64>,
     /// The thread's latest token usage, told when the turn ends.
     usage: Option<Value>,
     /// The tokens the turn in flight spent reasoning so far.
@@ -325,6 +327,7 @@ impl Codex {
             tools: HashMap::new(),
             compactions: HashMap::new(),
             children: HashMap::new(),
+            child_started: HashMap::new(),
             usage: None,
             reasoning: 0,
             clock,
@@ -656,13 +659,14 @@ impl Codex {
         }
         let ended_something = self.phase == Phase::Open || self.in_turn || self.sending.is_some();
         self.phase = Phase::Gone;
-        for (id, session) in self.compactions.drain() {
+        let now = (self.clock)();
+        for (id, (session, started)) in self.compactions.drain() {
             step.events.push(update(
                 session,
-                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                    id,
-                    CompactionStatus::Cancelled,
-                )),
+                SessionUpdate::CompactionUpdate(
+                    CompactionUpdate::new(id, CompactionStatus::Cancelled)
+                        .meta(timing(started, Some(now))),
+                ),
             ));
         }
         self.calls.clear();
@@ -1198,13 +1202,17 @@ impl Codex {
                 }
             }
             "turn/completed" if own => self.turn_completed(&params["turn"], step),
-            "turn/started" => self.subagent(session.0.as_ref(), SubagentState::Running, step),
+            "turn/started" => {
+                let at = turn_time(&params["turn"]["startedAt"]).unwrap_or_else(self.clock);
+                self.subagent(session.0.as_ref(), SubagentState::Running, at, step);
+            }
             "turn/completed" => {
                 let state = match params["turn"]["status"].as_str() {
                     Some("completed") => SubagentState::Done,
                     _ => SubagentState::Stopped,
                 };
-                self.subagent(session.0.as_ref(), state, step);
+                let at = turn_time(&params["turn"]["completedAt"]).unwrap_or_else(self.clock);
+                self.subagent(session.0.as_ref(), state, at, step);
             }
             "thread/name/updated" if own => {
                 if let Some(name) = params["threadName"]
@@ -1322,17 +1330,15 @@ impl Codex {
             self.reasoning_started.insert(id.to_string(), at);
         }
         if item["type"] == "contextCompaction" {
-            if self
-                .compactions
-                .insert(id.to_string(), session.clone())
-                .is_none()
-            {
+            if !self.compactions.contains_key(id) {
+                self.compactions
+                    .insert(id.to_string(), (session.clone(), at));
                 step.events.push(update(
                     session,
-                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                        id.to_string(),
-                        CompactionStatus::InProgress,
-                    )),
+                    SessionUpdate::CompactionUpdate(
+                        CompactionUpdate::new(id.to_string(), CompactionStatus::InProgress)
+                            .meta(timing(at, None)),
+                    ),
                 ));
             }
             return;
@@ -1382,16 +1388,19 @@ impl Codex {
                     Some("interrupted") => SubagentState::Stopped,
                     _ => SubagentState::Running,
                 };
-                self.subagent(thread, state, step);
+                self.subagent(thread, state, at, step);
             }
             Some("contextCompaction") => {
-                self.compactions.remove(id);
+                let started = self
+                    .compactions
+                    .remove(id)
+                    .map_or(at, |(_, started)| started);
                 step.events.push(update(
                     session,
-                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                        id.to_string(),
-                        CompactionStatus::Completed,
-                    )),
+                    SessionUpdate::CompactionUpdate(
+                        CompactionUpdate::new(id.to_string(), CompactionStatus::Completed)
+                            .meta(timing(started, Some(at))),
+                    ),
                 ));
             }
             Some("agentMessage") => {
@@ -1478,7 +1487,7 @@ impl Codex {
                     }
                 }
                 if item["type"] == "collabAgentToolCall" {
-                    self.subagents(&session, item, step);
+                    self.subagents(&session, item, at, step);
                 }
             }
             _ => {}
@@ -1487,7 +1496,7 @@ impl Codex {
 
     /// The subagents a collaboration call names: new ones get a child
     /// session, and each is told the state Codex says it is in.
-    fn subagents(&mut self, parent: &SessionId, item: &Value, step: &mut Step) {
+    fn subagents(&mut self, parent: &SessionId, item: &Value, at: u64, step: &mut Step) {
         let receivers: Vec<&str> = item["receiverThreadIds"]
             .as_array()
             .into_iter()
@@ -1510,7 +1519,7 @@ impl Codex {
                 }
                 step.events
                     .push(update(parent.clone(), SessionUpdate::SubagentUpdate(child)));
-                self.subagent(thread, SubagentState::Running, step);
+                self.subagent(thread, SubagentState::Running, at, step);
             }
         }
         for (thread, state) in item["agentsStates"].as_object().into_iter().flatten() {
@@ -1519,12 +1528,12 @@ impl Codex {
                 Some("completed") => SubagentState::Done,
                 _ => SubagentState::Stopped,
             };
-            self.subagent(thread, state, step);
+            self.subagent(thread, state, at, step);
         }
     }
 
     /// Tells a subagent's state, when it changed.
-    fn subagent(&mut self, thread: &str, state: SubagentState, step: &mut Step) {
+    fn subagent(&mut self, thread: &str, state: SubagentState, at: u64, step: &mut Step) {
         let Some(told) = self.children.get_mut(thread) else {
             return;
         };
@@ -1532,6 +1541,11 @@ impl Codex {
             return;
         }
         *told = Some(state);
+        let started = *self.child_started.entry(thread.to_string()).or_insert(at);
+        let times = match state {
+            SubagentState::Running => timing(started, None),
+            SubagentState::Done | SubagentState::Stopped => timing(started, Some(at)),
+        };
         let state = match state {
             SubagentState::Running => StateUpdate::Running(RunningStateUpdate::new()),
             SubagentState::Done => {
@@ -1539,7 +1553,9 @@ impl Codex {
             }
             SubagentState::Stopped => StateUpdate::Idle(IdleStateUpdate::new()),
         };
-        let child = SubagentUpdate::new(SessionId::new(thread)).state(state);
+        let child = SubagentUpdate::new(SessionId::new(thread))
+            .state(state)
+            .meta(times);
         step.events.push(update(
             self.session.clone(),
             SessionUpdate::SubagentUpdate(child),
@@ -1580,12 +1596,15 @@ impl Codex {
         let session = self.session.clone();
         let ended: Vec<_> = self
             .compactions
-            .extract_if(|_, owner| *owner == session)
+            .extract_if(|_, (owner, _)| *owner == session)
             .collect();
-        for (id, owner) in ended {
+        let at = turn_time(&turn["completedAt"]).unwrap_or_else(self.clock);
+        for (id, (owner, started)) in ended {
             step.events.push(update(
                 owner,
-                SessionUpdate::CompactionUpdate(CompactionUpdate::new(id, status.clone())),
+                SessionUpdate::CompactionUpdate(
+                    CompactionUpdate::new(id, status.clone()).meta(timing(started, Some(at))),
+                ),
             ));
         }
         self.turn = None;
@@ -1728,6 +1747,11 @@ fn ending(turn: &Value) -> Ending {
         Some("failed") => Ending::Failed(error("the turn failed")),
         _ => Ending::Stopped(StopReason::EndTurn),
     }
+}
+
+/// A turn's time, which Codex stamps in seconds, in milliseconds.
+fn turn_time(seconds: &Value) -> Option<u64> {
+    seconds.as_u64().map(|seconds| seconds * 1000)
 }
 
 fn message_chunk(item: &str, text: &str) -> SessionUpdate {
