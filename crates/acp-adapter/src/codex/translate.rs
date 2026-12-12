@@ -152,7 +152,8 @@ pub struct Codex {
     sending_steerable: bool,
     /// Whether the turn in flight can be steered.
     steerable: bool,
-    /// Whether the session was told the turn in flight takes prompts in.
+    /// Whether the turn in flight takes the prompts handed to it: Codex
+    /// took it and named it.
     receptive: bool,
     /// The prompts handed to the turn in flight that Codex has not taken,
     /// in the order they were handed.
@@ -504,9 +505,7 @@ impl Codex {
     pub fn command(&mut self, command: AgentCommand) -> Step {
         let mut step = Step::default();
         match command {
-            AgentCommand::Prompt { id, prompt }
-            // Delivered only once its backend says it honours a delivery.
-            | AgentCommand::Deliver { id, prompt, .. } => {
+            AgentCommand::Prompt { id, prompt } | AgentCommand::Deliver { id, prompt, .. } => {
                 if self.phase == Phase::Gone {
                     step.events.push(AgentEvent::TurnFailed {
                         error: "Codex's app server has ended".into(),
@@ -538,6 +537,16 @@ impl Codex {
             // A prompt already steered stays with Codex, which takes no steer
             // back; its turn being stopped, Codex runs it no further.
             AgentCommand::Withdraw { ids } => {
+                for id in &ids {
+                    let recalled = self
+                        .handed
+                        .iter()
+                        .any(|handed| handed.id == *id && !handed.steering);
+                    step.events.push(AgentEvent::Recalled {
+                        id: id.clone(),
+                        recalled,
+                    });
+                }
                 self.handed.retain(|handed| !ids.contains(&handed.id));
                 // Started as the next turn before the withdrawal came: the
                 // session no longer waits on it, so it is stopped and nothing
@@ -733,8 +742,8 @@ impl Codex {
         }
     }
 
-    /// Tells the session the turn in flight takes prompts in, once Codex took
-    /// it and named it, and steers it with those already handed.
+    /// Steers the turn in flight with the prompts already handed to it, once
+    /// Codex took it and named it.
     fn open(&mut self, step: &mut Step) {
         if self.receptive
             || self.unreported

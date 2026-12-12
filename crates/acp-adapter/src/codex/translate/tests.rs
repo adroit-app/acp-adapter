@@ -1316,14 +1316,21 @@ fn a_built_in_command_handed_during_a_turn_runs_once_the_turn_ends() {
 }
 
 #[test]
-fn a_withdrawn_prompt_is_not_run() {
+fn a_withdrawn_prompt_codex_was_not_steered_with_is_given_back_and_not_run() {
     let mut codex = running();
     prompt(&mut codex, "p2", "second");
     codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
     let step = codex.command(AgentCommand::Withdraw {
         ids: vec![PromptId("p2".into())],
     });
-    assert!(step.send.is_empty() && step.events.is_empty());
+    assert!(step.send.is_empty(), "{:?}", step.send);
+    assert_eq!(
+        step.events,
+        [AgentEvent::Recalled {
+            id: PromptId("p2".into()),
+            recalled: true,
+        }]
+    );
     let ended = completed(&mut codex, "t1");
     assert!(ended.send.is_empty(), "{:?}", ended.send);
 }
@@ -1332,9 +1339,17 @@ fn a_withdrawn_prompt_is_not_run() {
 fn a_prompt_withdrawn_while_steering_is_not_run_when_the_steer_is_refused() {
     let mut codex = running();
     prompt(&mut codex, "p2", "second");
-    codex.command(AgentCommand::Withdraw {
+    let withdrawn = codex.command(AgentCommand::Withdraw {
         ids: vec![PromptId("p2".into())],
     });
+    assert_eq!(
+        withdrawn.events,
+        [AgentEvent::Recalled {
+            id: PromptId("p2".into()),
+            recalled: false,
+        }],
+        "a steer is not taken back"
+    );
     completed(&mut codex, "t1");
     let refused = codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
     assert!(refused.send.is_empty() && refused.events.is_empty());
@@ -1422,7 +1437,14 @@ fn a_turn_started_for_a_prompt_the_session_then_withdrew_is_stopped_unreported()
     let withdrawn = codex.command(AgentCommand::Withdraw {
         ids: vec![PromptId("p2".into())],
     });
-    assert!(withdrawn.events.is_empty() && withdrawn.send.is_empty());
+    assert!(withdrawn.send.is_empty(), "{:?}", withdrawn.send);
+    assert_eq!(
+        withdrawn.events,
+        [AgentEvent::Recalled {
+            id: PromptId("p2".into()),
+            recalled: false,
+        }]
+    );
     let answered = codex.message(&json!({ "id": ended.send[0]["id"], "result": {} }));
     assert!(answered.events.is_empty(), "{:?}", answered.events);
     let started = codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t2" } } }));
