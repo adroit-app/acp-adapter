@@ -235,10 +235,18 @@ async fn unable(
     events: mpsc::UnboundedSender<AgentEvent>,
 ) {
     while let Some(command) = commands.recv().await {
-        if let AgentCommand::Prompt { .. } = command {
-            let _ = events.send(AgentEvent::TurnFailed {
-                error: error.clone(),
-            });
+        match command {
+            AgentCommand::Prompt { .. } => {
+                let _ = events.send(AgentEvent::TurnFailed {
+                    error: error.clone(),
+                });
+            }
+            AgentCommand::Withdraw { ids } => {
+                for id in ids {
+                    let _ = events.send(AgentEvent::Recalled { id, recalled: true });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -274,6 +282,10 @@ pub async fn drive(
             command = commands.recv() => match command {
                 Some(command) => {
                     for out in claude.command(command) {
+                        if let ToClaude::Kept(id) = out {
+                            let _ = events.send(AgentEvent::Recalled { id, recalled: false });
+                            continue;
+                        }
                         let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
                         if failed {
                             // Nothing was written; the prompt fails, or the
@@ -507,6 +519,8 @@ async fn carry_out(
                 let _ = permission::write_reply(write, &reply).await;
             }
         }
+        // Nothing is asked of Claude Code: `drive` tells the session.
+        ToClaude::Kept(_) => {}
     }
     false
 }

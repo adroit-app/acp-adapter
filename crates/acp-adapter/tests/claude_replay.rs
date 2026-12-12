@@ -78,20 +78,21 @@ fn replay(name: &str) -> Vec<Value> {
         .collect()
 }
 
-#[test]
-fn a_next_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
+/// Sends the prompt `p1`, feeds the recorded output of `name`, and delivers
+/// `p2` as `delivery` while the turn's first tool runs, as the recording
+/// delivered it. Gives where `p1` and `p2` were taken, where turns ended,
+/// and the translation.
+fn delivered(name: &str, delivery: Delivery) -> (usize, usize, Vec<usize>, Claude) {
     let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
-        prompt: vec![ContentBlock::from("Run three commands".to_string())],
+        prompt: vec![ContentBlock::from("Run two commands".to_string())],
     });
-    let output = std::fs::read_to_string(fixture("taken-mid-turn.jsonl")).unwrap();
+    let output = std::fs::read_to_string(fixture(&format!("{name}.jsonl"))).unwrap();
     let mut events = Vec::new();
     let mut written = false;
     for line in output.lines() {
         for event in claude.message(&serde_json::from_str(line).unwrap()) {
-            // Written while the turn's first tool runs, as the recording
-            // wrote it.
             let tool = matches!(
                 &event,
                 AgentEvent::Update {
@@ -102,7 +103,7 @@ fn a_next_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
             if tool && !written {
                 written = true;
                 claude.command(AgentCommand::Deliver {
-                    delivery: Delivery::Next,
+                    delivery,
                     id: PromptId("p2".into()),
                     prompt: vec![ContentBlock::from("Also say BANANA".to_string())],
                 });
@@ -121,15 +122,33 @@ fn a_next_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
             })
             .unwrap_or_else(|| panic!("{id} is taken"))
     };
-    let ends: Vec<usize> = events
+    let ends = events
         .iter()
         .enumerate()
         .filter(|(_, event)| matches!(event, AgentEvent::TurnEnded { .. }))
         .map(|(at, _)| at)
         .collect();
-    assert_eq!(ends.len(), 1, "one turn holds both prompts");
-    assert!(taken("p1") < taken("p2"));
-    assert!(taken("p2") < ends[0], "taken before the turn ends");
+    (taken("p1"), taken("p2"), ends, claude)
+}
+
+#[test]
+fn a_next_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
+    for name in ["taken-mid-turn", "delivered-next"] {
+        let (first, second, ends, claude) = delivered(name, Delivery::Next);
+        assert_eq!(ends.len(), 1, "{name}: one turn holds both prompts");
+        assert!(first < second, "{name}");
+        assert!(second < ends[0], "{name}: taken before the turn ends");
+        assert!(!claude.between_turns_untaken(), "{name}");
+    }
+}
+
+#[test]
+fn a_now_prompt_written_while_a_tool_runs_ends_the_turn_and_starts_its_own() {
+    let (first, second, ends, claude) = delivered("delivered-now", Delivery::Now);
+    assert_eq!(ends.len(), 2, "the turn ends, and the prompt's own follows");
+    assert!(first < ends[0]);
+    assert!(ends[0] < second, "taken once the first turn ended");
+    assert!(second < ends[1]);
     assert!(!claude.between_turns_untaken());
 }
 

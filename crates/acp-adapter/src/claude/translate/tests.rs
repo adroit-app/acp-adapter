@@ -484,22 +484,102 @@ fn a_prompt_claude_code_never_took_is_written_again_to_the_next_claude_code() {
     assert!(claude.restarted().is_empty());
 }
 
+/// The control request asking Claude Code to give back `id`, written for a
+/// withdrawal.
+fn recall(claude: &mut Claude, id: &str) -> Value {
+    let written = claude.command(AgentCommand::Withdraw {
+        ids: vec![PromptId(id.into())],
+    });
+    let [ToClaude::Write(request)] = written.as_slice() else {
+        panic!("one request: {written:?}")
+    };
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "cancel_async_message", "message_uuid": id })
+    );
+    request.clone()
+}
+
+fn recall_answer(request: &Value, answer: Value) -> Value {
+    json!({ "type": "control_response", "response": {
+        "subtype": "success", "request_id": request["request_id"], "response": answer,
+    } })
+}
+
 #[test]
-fn a_withdrawn_prompt_is_not_written_to_the_next_claude_code() {
+fn a_prompt_delivered_during_a_turn_is_written_with_its_priority() {
+    let mut claude = claude();
+    for (delivery, priority) in [(Delivery::Now, "now"), (Delivery::Next, "next")] {
+        let written = claude.command(AgentCommand::Deliver {
+            id: PromptId(priority.into()),
+            prompt: vec![ContentBlock::from("also".to_string())],
+            delivery,
+        });
+        let [ToClaude::Write(message)] = written.as_slice() else {
+            panic!("written")
+        };
+        assert_eq!(message["priority"], priority);
+        assert_eq!(message["uuid"], priority);
+    }
+}
+
+#[test]
+fn a_withdrawn_prompt_claude_code_gives_back_is_not_written_to_the_next_claude_code() {
     let mut claude = claude();
     prompt(&mut claude, "p1", "hi");
     claude
         .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
     prompt(&mut claude, "p2", "also");
     let written = prompt(&mut claude, "p3", "and");
-    assert!(
-        claude
-            .command(AgentCommand::Withdraw {
-                ids: vec![PromptId("p2".into())]
-            })
-            .is_empty()
+    let request = recall(&mut claude, "p2");
+    assert_eq!(
+        claude.message(&recall_answer(&request, json!({ "cancelled": true }))),
+        [AgentEvent::Recalled {
+            id: PromptId("p2".into()),
+            recalled: true,
+        }]
     );
     assert_eq!(claude.restarted(), written);
+}
+
+#[test]
+fn a_withdrawn_prompt_claude_code_keeps_or_refuses_is_not_given_back() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    let kept = recall(&mut claude, "p1");
+    let refused = recall(&mut claude, "p1");
+    assert_eq!(
+        claude.message(&recall_answer(&kept, json!({ "cancelled": false }))),
+        [AgentEvent::Recalled {
+            id: PromptId("p1".into()),
+            recalled: false,
+        }]
+    );
+    let error = json!({ "type": "control_response", "response": {
+        "subtype": "error", "request_id": refused["request_id"], "error": "busy",
+    } });
+    assert_eq!(
+        claude.message(&error),
+        [AgentEvent::Recalled {
+            id: PromptId("p1".into()),
+            recalled: false,
+        }]
+    );
+    assert!(claude.between_turns_untaken(), "still Claude Code's");
+}
+
+#[test]
+fn a_withdrawn_prompt_claude_code_already_took_is_not_given_back_without_asking() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude
+        .message(&json!({ "type": "command_lifecycle", "command_uuid": "p1", "state": "started" }));
+    assert_eq!(
+        claude.command(AgentCommand::Withdraw {
+            ids: vec![PromptId("p1".into())]
+        }),
+        [ToClaude::Kept(PromptId("p1".into()))]
+    );
 }
 
 #[test]
