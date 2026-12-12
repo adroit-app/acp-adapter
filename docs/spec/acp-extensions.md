@@ -255,8 +255,9 @@ with the same `prompts` list as `_acp-adapter/queue/list`.
 ## Thinking tokens
 
 An `agent_thought_chunk` carries only text the agent wrote. When an agent
-reports how many tokens a turn spent thinking, the turn's `usage_update`
-carries the count, whether or not the agent said what it thought:
+reports how many tokens a turn spent thinking, each of the turn's
+`usage_update`s carries the count so far, whether or not the agent said what
+it thought. A v2 resume replays only the latest `usage_update` of each turn.
 
 ```json
 { "_meta": { "acpAdapter": { "thinkingTokens": 12 } } }

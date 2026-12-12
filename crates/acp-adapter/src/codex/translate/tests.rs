@@ -1714,3 +1714,25 @@ fn a_subagent_says_when_it_ran() {
         [json!({ "startedAt": 10, "endedAt": 20_000 })]
     );
 }
+
+#[test]
+fn usage_is_told_each_time_codex_counts_tokens() {
+    let mut codex = running();
+    let counted = |codex: &mut Codex, total: u64| {
+        let step = codex.message(&json!({ "method": "thread/tokenUsage/updated", "params": { "threadId": "thr-1", "turnId": "t1",
+            "tokenUsage": { "total": { "totalTokens": total, "reasoningOutputTokens": 0 },
+                "last": { "totalTokens": total, "reasoningOutputTokens": 0 }, "modelContextWindow": 258_400 } } }));
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Update {
+                    update: SessionUpdate::UsageUpdate(usage),
+                    ..
+                } => Some((usage.used, usage.size)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counted(&mut codex, 1_000), [(1_000, 258_400)]);
+    assert_eq!(counted(&mut codex, 2_500), [(2_500, 258_400)]);
+}

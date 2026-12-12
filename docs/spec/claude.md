@@ -71,7 +71,8 @@ or delivered otherwise; one it already took in stays.
   A subagent running in the background stays running past the call that
   launched it, until it ends; one still running when Claude Code ends, or
   when a loaded conversation's record stops, ends with it, cancelled.
-- Context usage and cost after each turn.
+- Context usage as the turn goes on, after each message of the model's once
+  the context's size is known, and the turn's cost when it ends.
 - On v2, a loaded or forked conversation's
   [turns](acp-extensions.md#turns-on-replay-v2), as Claude Code recorded
   them: each begins at the prompt that started it, and ends where the

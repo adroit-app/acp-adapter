@@ -1235,10 +1235,14 @@ impl Codex {
                     }
                     None => usage["last"]["reasoningOutputTokens"].as_u64().unwrap_or(0),
                 };
-                if self.in_turn || self.sending.is_some() {
+                let in_turn = self.in_turn || self.sending.is_some();
+                if in_turn {
                     self.reasoning += spent;
                 }
                 self.usage = Some(usage.clone());
+                if in_turn {
+                    step.events.extend(self.usage());
+                }
             }
             "turn/plan/updated" => {
                 let plan = Plan::new(items::plan(&params["plan"]));

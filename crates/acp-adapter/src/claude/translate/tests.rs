@@ -2807,3 +2807,39 @@ fn a_subagent_says_when_it_ran() {
         "a background subagent ends when its task does"
     );
 }
+
+#[test]
+fn usage_is_told_after_each_model_message_once_the_window_is_known() {
+    let mut claude = claude();
+    let usage = |events: &[AgentEvent]| -> Vec<(u64, u64, bool)> {
+        updates(events)
+            .into_iter()
+            .filter_map(|(_, update)| match update {
+                SessionUpdate::UsageUpdate(usage) => {
+                    Some((usage.used, usage.size, usage.cost.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let message = |claude: &mut Claude, id: &str, input: u64| {
+        claude.message(&json!({ "type": "stream_event", "api_message_id": id,
+            "event": { "type": "message_start", "message": { "id": id, "usage": { "input_tokens": input } } } }));
+        claude.message(&json!({ "type": "stream_event", "api_message_id": id,
+            "event": { "type": "message_delta", "usage": { "input_tokens": input, "output_tokens": 10 } } }))
+    };
+    assert_eq!(
+        usage(&message(&mut claude, "m1", 100)),
+        [],
+        "the window is not known yet"
+    );
+    claude.message(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
+        "modelUsage": { "claude-opus-5-5": { "contextWindow": 1000000 } },
+    }));
+    assert_eq!(
+        usage(&message(&mut claude, "m2", 200)),
+        [(210, 1_000_000, false)],
+        "told as it goes, its cost only at the turn's end"
+    );
+}

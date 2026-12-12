@@ -79,7 +79,8 @@ they came. Codex gives back no prompt it was sent.
 - A subagent Codex spawns as a child session of its own, with its state,
   for a client that advertises `subagents`; otherwise its tool calls show
   on the session.
-- The context used and the window's size after each turn.
+- The context used and the window's size each time Codex counts the
+  turn's tokens.
 - The thread's name as the session's title, when it opens and whenever Codex
   renames it. A title the client sets becomes the thread's name.
 - As the session's available commands: `compact`, `review`,

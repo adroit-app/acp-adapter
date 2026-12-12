@@ -1684,6 +1684,19 @@ fn retain(
         text.text.push_str(&more.text);
         return;
     }
+    // Usage told as a turn goes on stands for the usage before it: a resume
+    // replays only the latest of each turn.
+    if let v2::SessionUpdate::UsageUpdate(_) = &update
+        && let Some(earlier) = history
+            .iter()
+            .rposition(|(told, earlier)| {
+                matches!(earlier, v2::SessionUpdate::StateUpdate(_))
+                    || (*told == session && matches!(earlier, v2::SessionUpdate::UsageUpdate(_)))
+            })
+            .filter(|&at| matches!(history[at].1, v2::SessionUpdate::UsageUpdate(_)))
+    {
+        history.remove(earlier);
+    }
     history.push((session, update));
 }
 
@@ -1857,6 +1870,49 @@ async fn ask_client(cx: &ConnectionTo<Client>, question: Question, elicitation: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_s_history_keeps_only_the_latest_usage_of_a_turn() {
+        let session = v1::SessionId::new("s");
+        let usage = |used: u64| -> v2::SessionUpdate {
+            convert::from_json(
+                json!({ "sessionUpdate": "usage_update", "used": used, "size": 1000 }),
+            )
+            .unwrap()
+        };
+        let bound = |state: &str| -> v2::SessionUpdate {
+            convert::from_json(json!({ "sessionUpdate": "state_update", "state": state })).unwrap()
+        };
+        let mut history = Vec::new();
+        for update in [
+            bound("running"),
+            usage(10),
+            usage(20),
+            bound("idle"),
+            bound("running"),
+            usage(30),
+            usage(40),
+        ] {
+            retain(&mut history, session.clone(), update);
+        }
+        let told: Vec<Value> = history
+            .iter()
+            .map(|(_, update)| {
+                let value = serde_json::to_value(update).unwrap();
+                value.get("used").cloned().unwrap_or(value["state"].clone())
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                json!("running"),
+                json!(20),
+                json!("idle"),
+                json!("running"),
+                json!(40)
+            ]
+        );
+    }
 
     #[test]
     fn a_wait_for_the_user_is_not_kept_as_a_turn_boundary() {

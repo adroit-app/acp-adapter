@@ -1051,9 +1051,33 @@ impl Claude {
                 self.thinking_tokens += usage["output_tokens_details"]["thinking_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                // A subagent's messages fill its own context, not the
+                // session's.
+                if session == self.session {
+                    events.extend(self.usage_update(None));
+                }
             }
             _ => {}
         }
+    }
+
+    /// The context the session uses as it now stands, once its size is
+    /// known, with what the turn cost when it ended.
+    fn usage_update(&self, cost: Option<f64>) -> Option<AgentEvent> {
+        let size = self.context_size?;
+        let mut usage = UsageUpdate::new(self.context_used, size);
+        if let Some(cost) = cost {
+            usage = usage.cost(Cost::new(cost, "USD"));
+        }
+        if self.thinking_tokens > 0 {
+            let mut meta = Meta::new();
+            meta.insert(
+                "acpAdapter".into(),
+                json!({ "thinkingTokens": self.thinking_tokens }),
+            );
+            usage = usage.meta(meta);
+        }
+        Some(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)))
     }
 
     fn track_usage(&mut self, usage: &Value) {
@@ -1468,21 +1492,12 @@ impl Claude {
         }) {
             self.context_size = Some(size);
         }
-        if let Some(size) = self.context_size {
-            let mut usage = UsageUpdate::new(self.context_used, size);
-            if let Some(cost) = message["total_cost_usd"].as_f64() {
-                usage = usage.cost(Cost::new(cost, "USD"));
-            }
-            let thinking = message["usage"]["output_tokens_details"]["thinking_tokens"]
-                .as_u64()
-                .unwrap_or(self.thinking_tokens);
-            if thinking > 0 {
-                let mut meta = Meta::new();
-                meta.insert("acpAdapter".into(), json!({ "thinkingTokens": thinking }));
-                usage = usage.meta(meta);
-            }
-            events.push(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)));
+        if let Some(thinking) =
+            message["usage"]["output_tokens_details"]["thinking_tokens"].as_u64()
+        {
+            self.thinking_tokens = thinking;
         }
+        events.extend(self.usage_update(message["total_cost_usd"].as_f64()));
         self.streamed.clear();
         #[cfg(feature = "v2")]
         self.thinking.clear();
