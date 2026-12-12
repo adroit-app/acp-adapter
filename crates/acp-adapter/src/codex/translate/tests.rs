@@ -1575,3 +1575,91 @@ fn a_replayed_prompt_says_when_it_was_taken() {
         })]
     );
 }
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_reasoning_item_says_when_it_ran() {
+    let (mut codex, _) = opened(start());
+    let thought_times = |events: &[AgentEvent]| -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::V2Update { update, .. } => serde_json::to_value(update).ok(),
+                _ => None,
+            })
+            .collect()
+    };
+    let item = json!({ "type": "reasoning", "id": "rs-1", "summary": [], "content": [] });
+    let started = codex.message(&json!({ "method": "item/started", "params": { "threadId": "thr-1", "startedAtMs": 10, "item": item } }));
+    assert_eq!(
+        thought_times(&started.events),
+        Vec::<Value>::new(),
+        "no thought yet"
+    );
+    let delta = codex.message(&json!({ "method": "item/reasoning/summaryTextDelta", "params": { "threadId": "thr-1", "itemId": "rs-1", "summaryIndex": 0, "delta": "Looking" } }));
+    assert_eq!(
+        thought_times(&delta.events),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "rs-1",
+            "_meta": { "acpAdapter": { "startedAt": 10 } } })
+        ]
+    );
+    let completed = codex.message(
+        &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "completedAtMs": 20,
+        "item": { "type": "reasoning", "id": "rs-1", "summary": ["Looking"], "content": [] } } }),
+    );
+    assert_eq!(
+        thought_times(&completed.events),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "rs-1",
+            "_meta": { "acpAdapter": { "startedAt": 10, "endedAt": 20 } } })
+        ]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_replayed_reasoning_item_says_when_it_ran() {
+    let mut codex = Codex::new(start());
+    codex.replay(
+        &json!({ "type": "reasoning", "id": "rs-1", "summary": ["Off by one."], "content": [] }),
+        Some(5),
+        Some(9),
+    );
+    let times: Vec<Value> = codex
+        .history
+        .history
+        .iter()
+        .filter_map(|entry| match entry {
+            HistoryEntry::V2Update { update, .. } => serde_json::to_value(update).ok(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        times,
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "rs-1",
+            "_meta": { "acpAdapter": { "startedAt": 5, "endedAt": 9 } } })
+        ]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_reasoning_item_without_text_says_no_time() {
+    let (mut codex, _) = opened(start());
+    codex.message(
+        &json!({ "method": "item/started", "params": { "threadId": "thr-1", "startedAtMs": 10,
+        "item": { "type": "reasoning", "id": "rs-1", "summary": [], "content": [] } } }),
+    );
+    let completed = codex.message(
+        &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "completedAtMs": 20,
+        "item": { "type": "reasoning", "id": "rs-1", "summary": [], "content": [] } } }),
+    );
+    assert!(
+        !completed
+            .events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::V2Update { .. }))
+    );
+}

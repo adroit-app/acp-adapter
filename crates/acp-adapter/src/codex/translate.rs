@@ -191,6 +191,9 @@ pub struct Codex {
     /// Reasoning items whose text came as deltas, with the summary part the
     /// last delta belonged to.
     thoughts: HashMap<String, Option<u64>>,
+    /// v2: when each reasoning item running started.
+    #[cfg(feature = "v2")]
+    reasoning_started: HashMap<String, u64>,
     tools: HashMap<String, Tool>,
     compactions: HashMap<String, SessionId>,
     /// The subagents' threads, with the state each was last told in.
@@ -317,6 +320,8 @@ impl Codex {
             interrupting: false,
             streamed: HashSet::new(),
             thoughts: HashMap::new(),
+            #[cfg(feature = "v2")]
+            reasoning_started: HashMap::new(),
             tools: HashMap::new(),
             compactions: HashMap::new(),
             children: HashMap::new(),
@@ -406,6 +411,8 @@ impl Codex {
         self.tools.clear();
         self.streamed.clear();
         self.thoughts.clear();
+        #[cfg(feature = "v2")]
+        self.reasoning_started.clear();
         step.opened = Some(Ok(Thread { id, ..history }));
         let skills = self.skills_request(false);
         step.send.push(skills);
@@ -483,8 +490,16 @@ impl Codex {
             self.item_completed(session, item, ended.unwrap_or(started), &mut step);
         }
         for event in step.events {
-            if let AgentEvent::Update { session, update } = event {
-                self.history.said(session, update);
+            match event {
+                AgentEvent::Update { session, update } => self.history.said(session, update),
+                #[cfg(feature = "v2")]
+                AgentEvent::V2Update { session, update } => {
+                    self.history.history.push(HistoryEntry::V2Update {
+                        session,
+                        update: Box::new(update),
+                    });
+                }
+                _ => {}
             }
         }
     }
@@ -1258,6 +1273,16 @@ impl Codex {
                 let part = params["summaryIndex"]
                     .as_u64()
                     .or(params["contentIndex"].as_u64());
+                #[cfg(feature = "v2")]
+                if !self.thoughts.contains_key(item) {
+                    let started = self.reasoning_started.get(item).copied();
+                    step.events.push(AgentEvent::thought_times(
+                        session.clone(),
+                        item,
+                        started,
+                        None,
+                    ));
+                }
                 // A new summary part is a new paragraph.
                 let text = match self.thoughts.insert(item.to_string(), part) {
                     Some(previous) if previous != part => format!("\n\n{delta}"),
@@ -1292,6 +1317,10 @@ impl Codex {
         let Some(id) = item["id"].as_str() else {
             return;
         };
+        #[cfg(feature = "v2")]
+        if item["type"] == "reasoning" {
+            self.reasoning_started.insert(id.to_string(), at);
+        }
         if item["type"] == "contextCompaction" {
             if self
                 .compactions
@@ -1389,10 +1418,22 @@ impl Codex {
                 }
             }
             Some("reasoning") => {
-                if self.thoughts.remove(id).is_none() {
-                    let text = reasoning_text(item);
-                    if !text.is_empty() {
-                        step.events.push(update(session, thought_chunk(id, &text)));
+                let streamed = self.thoughts.remove(id).is_some();
+                let text = if streamed {
+                    String::new()
+                } else {
+                    reasoning_text(item)
+                };
+                if !text.is_empty() {
+                    step.events
+                        .push(update(session.clone(), thought_chunk(id, &text)));
+                }
+                #[cfg(feature = "v2")]
+                {
+                    let started = self.reasoning_started.remove(id);
+                    if streamed || !text.is_empty() {
+                        step.events
+                            .push(AgentEvent::thought_times(session, id, started, Some(at)));
                     }
                 }
             }
@@ -1554,6 +1595,8 @@ impl Codex {
         self.interrupting = false;
         self.streamed.clear();
         self.thoughts.clear();
+        #[cfg(feature = "v2")]
+        self.reasoning_started.clear();
         if std::mem::take(&mut self.unreported) {
             self.by_itself = None;
             self.next_turn(step);

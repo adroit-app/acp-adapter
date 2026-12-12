@@ -322,8 +322,18 @@ fn model_stop(reason: &Value) -> Option<StopReason> {
 
 fn collect(history: &mut History, events: Vec<AgentEvent>) {
     for event in events {
-        if let AgentEvent::Update { session, update } = event {
-            history.entries.push(HistoryEntry::from((session, update)));
+        match event {
+            AgentEvent::Update { session, update } => {
+                history.entries.push(HistoryEntry::from((session, update)));
+            }
+            #[cfg(feature = "v2")]
+            AgentEvent::V2Update { session, update } => {
+                history.entries.push(HistoryEntry::V2Update {
+                    session,
+                    update: Box::new(update),
+                });
+            }
+            _ => {}
         }
     }
 }

@@ -17,6 +17,12 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Whether `record` is told with the v2 feature and without it: what only v2
+/// carries is left out of the golden records, which hold either way.
+fn told_either_way(record: &Value) -> bool {
+    record.get("v2Update").is_none()
+}
+
 /// An event as a line of the golden record.
 fn record(event: &AgentEvent) -> Value {
     match event {
@@ -79,6 +85,7 @@ fn replay(name: &str) -> Vec<Value> {
         .lines()
         .flat_map(|line| claude.message(&serde_json::from_str(line).unwrap()))
         .map(|event| record(&event))
+        .filter(told_either_way)
         .collect()
 }
 

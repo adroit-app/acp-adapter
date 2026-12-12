@@ -117,6 +117,9 @@ pub struct Claude {
     /// Messages whose text came as stream events, so the whole message does
     /// not repeat it.
     streamed: HashSet<String>,
+    /// v2: the thoughts streaming, by the id of their message.
+    #[cfg(feature = "v2")]
+    thinking: HashMap<String, Thinking>,
     /// The thinking tokens the turn's messages counted so far.
     thinking_tokens: u64,
     /// The tokens the context holds after the latest message.
@@ -229,6 +232,8 @@ impl Claude {
             subagent_tasks: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
+            #[cfg(feature = "v2")]
+            thinking: HashMap::new(),
             thinking_tokens: 0,
             context_used: 0,
             context_size: None,
@@ -711,6 +716,8 @@ impl Claude {
         }
         self.asks.clear();
         self.streamed.clear();
+        #[cfg(feature = "v2")]
+        self.thinking.clear();
         self.thinking_tokens = 0;
         self.usage_asked = false;
     }
@@ -965,6 +972,31 @@ impl Claude {
                 self.streamed.insert(id);
                 self.track_usage(&event["message"]["usage"]);
             }
+            #[cfg(feature = "v2")]
+            Some("content_block_start") if event["content_block"]["type"] == "thinking" => {
+                let now = (self.clock)();
+                let thinking = self.thinking.entry(id).or_insert(Thinking {
+                    started: now,
+                    told: false,
+                    blocks: HashSet::new(),
+                });
+                thinking.blocks.extend(event["index"].as_u64());
+            }
+            #[cfg(feature = "v2")]
+            Some("content_block_stop") => {
+                let index = event["index"].as_u64();
+                if let Some(thinking) = self.thinking.get_mut(&id)
+                    && index.is_some_and(|index| thinking.blocks.remove(&index))
+                    && thinking.told
+                {
+                    events.push(AgentEvent::thought_times(
+                        session,
+                        &format!("{id}/thinking"),
+                        Some(thinking.started),
+                        Some((self.clock)()),
+                    ));
+                }
+            }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
                 match delta["type"].as_str() {
@@ -977,7 +1009,18 @@ impl Claude {
                         if let Some(text) =
                             delta["thinking"].as_str().filter(|text| !text.is_empty())
                         {
-                            events.push(self.update(session, thought_chunk(&id, text)));
+                            events.push(self.update(session.clone(), thought_chunk(&id, text)));
+                            #[cfg(feature = "v2")]
+                            if let Some(thinking) = self.thinking.get_mut(&id)
+                                && !std::mem::replace(&mut thinking.told, true)
+                            {
+                                events.push(AgentEvent::thought_times(
+                                    session,
+                                    &format!("{id}/thinking"),
+                                    Some(thinking.started),
+                                    None,
+                                ));
+                            }
                         }
                     }
                     _ => {}
@@ -1037,6 +1080,15 @@ impl Claude {
                 Some("thinking") if !streamed => {
                     if let Some(text) = block["thinking"].as_str().filter(|text| !text.is_empty()) {
                         events.push(self.update(session.clone(), thought_chunk(&id, text)));
+                        // A recorded thought is stamped when it was written
+                        // out, after it ended; when it started is unknown.
+                        #[cfg(feature = "v2")]
+                        events.push(AgentEvent::thought_times(
+                            session.clone(),
+                            &format!("{id}/thinking"),
+                            None,
+                            Some(at),
+                        ));
                     }
                 }
                 Some("tool_use") => self.tool_use(block, &session, at, events),
@@ -1384,6 +1436,8 @@ impl Claude {
             events.push(self.update(self.session.clone(), SessionUpdate::UsageUpdate(usage)));
         }
         self.streamed.clear();
+        #[cfg(feature = "v2")]
+        self.thinking.clear();
         self.thinking_tokens = 0;
         let sign_in = self.sign_in.take();
         if let Some(error) = auth::sign_in_result(message).or(sign_in) {
@@ -1430,6 +1484,17 @@ fn message_chunk(id: &str, text: &str) -> SessionUpdate {
 
 /// A chunk of the thinking of the model message `id`, which is a message of
 /// its own beside the text.
+/// v2: a thought streaming.
+#[cfg(feature = "v2")]
+#[derive(Debug)]
+struct Thinking {
+    started: u64,
+    /// Whether the client was told it started: once it had text.
+    told: bool,
+    /// The indexes of its blocks still streaming.
+    blocks: HashSet<u64>,
+}
+
 fn thought_chunk(id: &str, text: &str) -> SessionUpdate {
     SessionUpdate::AgentThoughtChunk(
         ContentChunk::new(text.to_string().into())

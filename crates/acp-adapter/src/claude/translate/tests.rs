@@ -2561,3 +2561,111 @@ fn a_prompt_asked_back_from_a_claude_code_that_exits_is_left_to_the_session_s_ex
     assert!(claude.ended().is_empty());
     assert_eq!(claude.exited(), [AgentEvent::Exited]);
 }
+
+/// The v2-only updates among `events`, as JSON.
+#[cfg(feature = "v2")]
+fn v2_updates(events: &[AgentEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::V2Update { update, .. } => serde_json::to_value(update).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_thought_says_when_claude_code_started_and_stopped_it() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let mut claude = Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || {
+        NOW.load(Ordering::SeqCst)
+    });
+    let stream = |claude: &mut Claude, now: u64, event: Value| {
+        NOW.store(now, Ordering::SeqCst);
+        claude.message(&json!({ "type": "stream_event", "api_message_id": "m1", "event": event }))
+    };
+    stream(
+        &mut claude,
+        1,
+        json!({ "type": "message_start", "message": { "id": "m1", "usage": {} } }),
+    );
+    let started = stream(
+        &mut claude,
+        10,
+        json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "thinking", "thinking": "" } }),
+    );
+    assert_eq!(v2_updates(&started), Vec::<Value>::new(), "no thought yet");
+    let thought = stream(
+        &mut claude,
+        11,
+        json!({ "type": "content_block_delta", "index": 0,
+        "delta": { "type": "thinking_delta", "thinking": "hmm" } }),
+    );
+    assert_eq!(
+        v2_updates(&thought),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "startedAt": 10 } } })
+        ]
+    );
+    let more = stream(
+        &mut claude,
+        12,
+        json!({ "type": "content_block_delta", "index": 0,
+        "delta": { "type": "thinking_delta", "thinking": " more" } }),
+    );
+    assert_eq!(v2_updates(&more), Vec::<Value>::new(), "told once");
+    let stopped = stream(
+        &mut claude,
+        20,
+        json!({ "type": "content_block_stop", "index": 0 }),
+    );
+    assert_eq!(
+        v2_updates(&stopped),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "startedAt": 10, "endedAt": 20 } } })
+        ]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_thought_without_text_says_no_time() {
+    let mut claude = claude();
+    let stream = |claude: &mut Claude, event: Value| {
+        claude.message(&json!({ "type": "stream_event", "api_message_id": "m1", "event": event }))
+    };
+    let mut events = stream(
+        &mut claude,
+        json!({ "type": "message_start", "message": { "id": "m1", "usage": {} } }),
+    );
+    events.extend(stream(
+        &mut claude,
+        json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "thinking", "thinking": "" } }),
+    ));
+    events.extend(stream(
+        &mut claude,
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ));
+    assert_eq!(v2_updates(&events), Vec::<Value>::new());
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_recorded_thought_says_when_it_ended() {
+    let mut claude = claude();
+    let events = claude.message(&json!({ "type": "assistant", "timestamp": "2026-12-05T16:54:02.014Z",
+        "message": { "id": "m1", "role": "assistant", "content": [{ "type": "thinking", "thinking": "Off-by-one." }] } }));
+    assert_eq!(
+        v2_updates(&events),
+        [
+            json!({ "sessionUpdate": "agent_thought", "messageId": "m1/thinking",
+            "_meta": { "acpAdapter": { "endedAt": millis("2026-12-05T16:54:02.014Z") } } })
+        ]
+    );
+}

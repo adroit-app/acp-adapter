@@ -191,6 +191,32 @@ pub enum AgentEvent {
     UsageLimits(AccountUsage),
 }
 
+impl AgentEvent {
+    /// v2: when the thought of message `message` started and ended, in
+    /// milliseconds since the epoch, as far as known.
+    #[cfg(feature = "v2")]
+    pub fn thought_times(
+        session: SessionId,
+        message: &str,
+        started: Option<u64>,
+        ended: Option<u64>,
+    ) -> Self {
+        let mut times = serde_json::Map::new();
+        if let Some(started) = started {
+            times.insert("startedAt".into(), started.into());
+        }
+        if let Some(ended) = ended {
+            times.insert("endedAt".into(), ended.into());
+        }
+        let update = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "agent_thought", "messageId": message,
+            "_meta": { "acpAdapter": times },
+        }))
+        .expect("an agent_thought upsert");
+        Self::V2Update { session, update }
+    }
+}
+
 /// A question the agent waits on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Question {

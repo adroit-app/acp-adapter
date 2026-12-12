@@ -14,6 +14,7 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
 | `_meta.acpAdapter.at` on user messages | not served | served |
+| `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
 | `_meta.acpAdapter.turns`, turns on replay | not served | served |
@@ -278,6 +279,14 @@ On v2, each message of the user's says when the agent took it, on its
 
 ```json
 { "sessionUpdate": "user_message", "messageId": "…", "_meta": { "acpAdapter": { "at": 1796489629010 } } }
+```
+
+On v2, a thought says when it started once it has text, and when it ended,
+on its `agent_thought`, live and replayed. A time the agent did not record is
+left out, as when a replayed thought shows only when it ended.
+
+```json
+{ "sessionUpdate": "agent_thought", "messageId": "…", "_meta": { "acpAdapter": { "startedAt": 1796489629100, "endedAt": 1796489629400 } } }
 ```
 
 ## Usage limits
