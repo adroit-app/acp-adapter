@@ -111,6 +111,9 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
             Some("user") if entry["isCompactSummary"] == true => {
                 collect(&mut history, claude.message(&entry));
             }
+            Some("user") if let Some(notification) = task_notification(&entry) => {
+                collect(&mut history, claude.message(&notification));
+            }
             Some("user") => {
                 let content = &entry["message"]["content"];
                 let mut chunks = Vec::new();
@@ -164,7 +167,43 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
             _ => {}
         }
     }
+    // A subagent the transcript never recorded the end of is not running in
+    // the history.
+    collect(&mut history, claude.ended());
     history
+}
+
+/// The task notification a transcript records as a user message, as the
+/// `task_notification` Claude Code prints live.
+fn task_notification(entry: &Value) -> Option<Value> {
+    // The text alone could be a prompt the user pasted; the origin is
+    // Claude Code's own.
+    let origin = &entry["origin"];
+    if origin["kind"] != "task-notification" {
+        return None;
+    }
+    let content = &entry["message"]["content"];
+    let text = content
+        .as_str()
+        .or_else(|| content[0]["text"].as_str())?
+        .trim_start();
+    if !text.starts_with("<task-notification>") {
+        return None;
+    }
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let start = text.find(&open)? + open.len();
+        let end = start + text[start..].find(&format!("</{name}>"))?;
+        Some(text[start..end].trim().to_string())
+    };
+    Some(serde_json::json!({
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": tag("task-id"),
+        "tool_use_id": tag("tool-use-id"),
+        "status": tag("status"),
+        "run_id": origin["runId"],
+    }))
 }
 
 fn collect(history: &mut History, events: Vec<AgentEvent>) {
@@ -624,6 +663,135 @@ mod tests {
                     if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "u2")
             )),
             "the summary is not the user's message"
+        );
+    }
+
+    const BACKGROUND_AGENT: [&str; 3] = [
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Say hello in the background"}}"#,
+        r#"{"type":"assistant","uuid":"e1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Say hello","prompt":"echo HELLO","subagent_type":"general-purpose","run_in_background":true}}]}}"#,
+        r#"{"type":"user","uuid":"e2","message":{"role":"user","content":[{"tool_use_id":"a1","type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"t1"}}"#,
+    ];
+
+    fn notification(tool_use: &str, status: &str) -> String {
+        let content = format!(
+            "<task-notification>\n<task-id>t1</task-id>\n{tool_use}<status>{status}</status>\n<summary>Agent \"Say hello\" finished</summary>\n</task-notification>"
+        );
+        serde_json::json!({
+            "type": "user", "uuid": "n1",
+            "origin": { "kind": "task-notification", "producer": "session-task", "runId": "r1" },
+            "message": { "role": "user", "content": content },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_recorded_task_notification_tells_the_run_it_ended() {
+        let entry: Value = serde_json::from_str(&notification(
+            "<tool-use-id>a1</tool-use-id>\n",
+            "completed",
+        ))
+        .unwrap();
+        assert_eq!(
+            task_notification(&entry).map(|frame| frame["run_id"].clone()),
+            Some(serde_json::json!("r1"))
+        );
+    }
+
+    #[test]
+    fn a_user_prompt_that_reads_like_a_task_notification_stays_the_users_prompt() {
+        let mut pasted: Value = serde_json::from_str(&notification(
+            "<tool-use-id>a1</tool-use-id>\n",
+            "completed",
+        ))
+        .unwrap();
+        pasted.as_object_mut().unwrap().remove("origin");
+        pasted["uuid"] = serde_json::json!("u2");
+        let jsonl = [BACKGROUND_AGENT.join("\n"), pasted.to_string()].join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            history.prompts,
+            [PromptId("u1".into()), PromptId("u2".into())]
+        );
+        assert_eq!(
+            subagent_states(&history),
+            [
+                serde_json::json!({ "state": "running" }),
+                serde_json::json!({ "state": "idle", "stopReason": "cancelled" }),
+            ],
+            "it ends no subagent"
+        );
+    }
+
+    /// The state each subagent update tells, in order.
+    fn subagent_states(history: &History) -> Vec<Value> {
+        history
+            .updates
+            .iter()
+            .filter_map(|(_, update)| match update {
+                SessionUpdate::SubagentUpdate(update) => {
+                    Some(serde_json::to_value(update).unwrap()["state"].clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_background_subagent_is_replayed_running_until_its_task_notification() {
+        let jsonl = [
+            BACKGROUND_AGENT.join("\n"),
+            r#"{"type":"assistant","uuid":"e3","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"LAUNCHED"}]}}"#.into(),
+            notification("<tool-use-id>a1</tool-use-id>\n", "completed"),
+        ]
+        .join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            subagent_states(&history),
+            [
+                serde_json::json!({ "state": "running" }),
+                serde_json::json!({ "state": "idle", "stopReason": "end_turn" }),
+            ]
+        );
+        assert!(
+            matches!(
+                history.updates.last(),
+                Some((_, SessionUpdate::SubagentUpdate(_)))
+            ),
+            "it ends after the turn that launched it went on"
+        );
+        assert_eq!(
+            history.prompts,
+            [PromptId("u1".into())],
+            "the notification is not the user's prompt"
+        );
+    }
+
+    #[test]
+    fn a_task_notification_without_its_tool_use_ends_the_subagent_its_task_names() {
+        let jsonl = [BACKGROUND_AGENT.join("\n"), notification("", "stopped")].join("\n");
+        let history = read(&SessionId::new("s"), Path::new("/work"), &jsonl);
+        assert_eq!(
+            subagent_states(&history),
+            [
+                serde_json::json!({ "state": "running" }),
+                serde_json::json!({ "state": "idle", "stopReason": "cancelled" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_background_subagent_whose_end_the_transcript_never_recorded_is_cancelled_at_its_end() {
+        let history = read(
+            &SessionId::new("s"),
+            Path::new("/work"),
+            &BACKGROUND_AGENT.join("\n"),
+        );
+        assert_eq!(
+            subagent_states(&history),
+            [
+                serde_json::json!({ "state": "running" }),
+                serde_json::json!({ "state": "idle", "stopReason": "cancelled" }),
+            ]
         );
     }
 
