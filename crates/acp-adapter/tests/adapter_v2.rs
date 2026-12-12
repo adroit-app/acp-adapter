@@ -2712,3 +2712,39 @@ async fn a_v2_client_is_told_the_adapter_replays_turns() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_taken_prompt_says_when_it_was_taken() {
+    let (backend, _) = scripted();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "hi"))
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(session.session_id))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let after = now();
+    let inserted = seen
+        .iter()
+        .find(|update| update["sessionUpdate"] == "user_message")
+        .expect("the prompt is told as inserted");
+    let at = inserted["_meta"]["acpAdapter"]["at"]
+        .as_u64()
+        .expect("when it was taken");
+    assert!((before..=after).contains(&at), "{at} in {before}..={after}");
+}

@@ -185,6 +185,23 @@ impl From<(SessionId, SessionUpdate)> for HistoryEntry {
     }
 }
 
+impl HistoryEntry {
+    /// v2: that the user's message `message` was taken `at` milliseconds
+    /// since the epoch.
+    #[cfg(feature = "v2")]
+    pub fn user_message_taken(session: SessionId, message: &str, at: u64) -> Self {
+        let update = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "user_message", "messageId": message,
+            "_meta": { "acpAdapter": { "at": at } },
+        }))
+        .expect("a user_message upsert");
+        Self::V2Update {
+            session,
+            update: Box::new(update),
+        }
+    }
+}
+
 /// An agent behind the adapter.
 pub trait Backend: Send + Sync + 'static {
     fn info(&self) -> AgentInfo;

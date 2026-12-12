@@ -469,6 +469,12 @@ impl Codex {
                         .said(session.clone(), SessionUpdate::UserMessageChunk(chunk));
                 }
             }
+            #[cfg(feature = "v2")]
+            if let Some(at) = started {
+                self.history
+                    .history
+                    .push(HistoryEntry::user_message_taken(session, &id, at));
+            }
             return;
         }
         let started = started.unwrap_or_else(self.clock);

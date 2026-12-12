@@ -221,20 +221,20 @@ fn a_thread_s_history_replays_its_items_page_by_page_with_the_prompts_it_was_sen
     let mut records: Vec<Value> = thread
         .history
         .iter()
-        .map(|entry| match entry {
+        // What only v2 carries is left out, so the record is the same with
+        // the feature or without it.
+        .flat_map(|entry| match entry {
             HistoryEntry::Update { session, update } => {
-                json!({ "session": session.0, "update": update })
+                Some(json!({ "session": session.0, "update": update }))
             }
             #[cfg(feature = "v2")]
-            HistoryEntry::V2Update { session, update } => {
-                json!({ "session": session.0, "v2": update })
-            }
-            HistoryEntry::TurnBegan { at } => json!({ "turn": "began", "at": at }),
-            HistoryEntry::TurnEnded { ending, at } => json!({
+            HistoryEntry::V2Update { .. } => None,
+            HistoryEntry::TurnBegan { at } => Some(json!({ "turn": "began", "at": at })),
+            HistoryEntry::TurnEnded { ending, at } => Some(json!({
                 "turn": "ended",
                 "ending": ending.as_ref().map(|ending| format!("{ending:?}")),
                 "at": at,
-            }),
+            })),
         })
         .collect();
     records.push(

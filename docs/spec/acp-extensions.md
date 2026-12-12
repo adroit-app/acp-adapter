@@ -13,6 +13,7 @@ use.
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
+| `_meta.acpAdapter.at` on user messages | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
 | `_meta.acpAdapter.turns`, turns on replay | not served | served |
@@ -260,7 +261,7 @@ carries the count, whether or not the agent said what it thought:
 { "_meta": { "acpAdapter": { "thinkingTokens": 12 } } }
 ```
 
-## Tool call times
+## Times
 
 A tool call says when it started, and its final update when it ended, in
 milliseconds since the epoch. The times are the agent's own where it records
@@ -271,6 +272,13 @@ them, so a replayed session shows the same durations as the live one.
 ```
 
 The final update repeats `startedAt`, as v2 replaces `_meta` keys whole.
+
+On v2, each message of the user's says when the agent took it, on its
+`user_message`, live and replayed, wherever the agent recorded when:
+
+```json
+{ "sessionUpdate": "user_message", "messageId": "…", "_meta": { "acpAdapter": { "at": 1796489629010 } } }
+```
 
 ## Usage limits
 

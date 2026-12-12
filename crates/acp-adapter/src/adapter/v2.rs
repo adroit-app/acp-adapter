@@ -1504,6 +1504,7 @@ impl<B: Backend> State<B> {
                     .collect();
                 match convert::from_json(json!({
                     "sessionUpdate": "user_message", "messageId": message.0, "content": content,
+                    "_meta": { "acpAdapter": { "at": now() } },
                 })) {
                     Some(update) => self.said(id, id.clone(), update),
                     None => Ok(()),

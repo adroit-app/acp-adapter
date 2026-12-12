@@ -226,7 +226,8 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
                     turn.end(&mut history);
                 }
                 let id = entry["uuid"].as_str().map(str::to_string);
-                if !chunks.is_empty() {
+                let taken = !chunks.is_empty();
+                if taken {
                     turn.begin(&mut history, at);
                     if let Some(id) = &id {
                         history.prompts.push(PromptId(id.clone()));
@@ -239,6 +240,12 @@ pub fn read(session: &SessionId, cwd: &Path, jsonl: &str) -> History {
                             ContentChunk::new(chunk).message_id(id.clone().map(MessageId::new)),
                         ),
                     )));
+                }
+                #[cfg(feature = "v2")]
+                if taken && let (Some(id), Some(at)) = (&id, at) {
+                    history
+                        .entries
+                        .push(HistoryEntry::user_message_taken(session.clone(), id, at));
                 }
                 collect(&mut history, claude.message(&entry));
             }
@@ -1055,5 +1062,27 @@ mod tests {
             )]
         );
         assert_eq!(history.updates().count(), 1);
+    }
+
+    #[cfg(feature = "v2")]
+    #[test]
+    fn a_replayed_prompt_says_when_it_was_taken() {
+        let jsonl = r#"{"type":"user","uuid":"u1","timestamp":"2026-12-12T14:09:30.526Z","message":{"role":"user","content":"run it"}}"#;
+        let history = read(&SessionId::new("s"), Path::new("/work"), jsonl);
+        let taken: Vec<Value> = history
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                HistoryEntry::V2Update { update, .. } => serde_json::to_value(update).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            taken,
+            [serde_json::json!({
+                "sessionUpdate": "user_message", "messageId": "u1",
+                "_meta": { "acpAdapter": { "at": at("2026-12-12T14:09:30.526Z") } },
+            })]
+        );
     }
 }

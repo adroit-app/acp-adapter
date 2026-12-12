@@ -1548,3 +1548,30 @@ fn a_read_thread_s_turns_end_as_their_status_says() {
         ]
     );
 }
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_replayed_prompt_says_when_it_was_taken() {
+    let mut codex = Codex::new(start());
+    codex.replay(
+        &json!({ "type": "userMessage", "id": "u1", "clientId": "p1", "content": [{ "type": "text", "text": "hi" }] }),
+        Some(42),
+        Some(42),
+    );
+    let taken: Vec<Value> = codex
+        .history
+        .history
+        .iter()
+        .filter_map(|entry| match entry {
+            HistoryEntry::V2Update { update, .. } => serde_json::to_value(update).ok(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        taken,
+        [json!({
+            "sessionUpdate": "user_message", "messageId": "p1",
+            "_meta": { "acpAdapter": { "at": 42 } },
+        })]
+    );
+}
