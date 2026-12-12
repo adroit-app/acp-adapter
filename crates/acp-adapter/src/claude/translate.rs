@@ -41,9 +41,10 @@ pub enum ToClaude {
     /// Answer the permission prompt tool's call `ask` with `reply`, the
     /// tool's result.
     Reply { ask: AskId, reply: Value },
-    /// Tell the session Claude Code keeps this prompt, without asking it:
-    /// it was not written, or Claude Code already took it in.
-    Kept(PromptId),
+    /// Tell the session whether Claude Code gave back this prompt, without
+    /// asking it: one not written, or already taken in, is kept; one a
+    /// Claude Code that ended had not taken in is given back.
+    Recalled { id: PromptId, recalled: bool },
 }
 
 /// A call of the permission prompt tool, as the tool received it.
@@ -91,6 +92,9 @@ pub struct Claude {
     /// Prompts written that Claude Code has not said it took, with the
     /// message each was written as.
     pending: VecDeque<(PromptId, Value)>,
+    /// Prompts written that Claude Code was asked to give back and has not
+    /// answered for.
+    recalling: HashSet<PromptId>,
     tools: HashMap<String, Tool>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
@@ -203,6 +207,7 @@ impl Claude {
             session,
             cwd,
             pending: VecDeque::new(),
+            recalling: HashSet::new(),
             tools: HashMap::new(),
             subagents: HashMap::new(),
             asks: HashMap::new(),
@@ -360,6 +365,7 @@ impl Claude {
         let change = match (control, error) {
             // Claude Code that cannot give it back may have taken it in.
             (Control::Recall { id }, error) => {
+                self.recalling.remove(&id);
                 let recalled =
                     error.is_none() && answer["cancelled"] == true && self.forget_pending(&id);
                 events.push(AgentEvent::Recalled { id, recalled });
@@ -462,13 +468,17 @@ impl Claude {
                 .into_iter()
                 .map(|id| {
                     if self.pending.iter().any(|(pending, _)| *pending == id) {
+                        self.recalling.insert(id.clone());
                         let request = self.control(
                             Control::Recall { id: id.clone() },
                             json!({ "subtype": "cancel_async_message", "message_uuid": id.0 }),
                         );
                         ToClaude::Write(request)
                     } else {
-                        ToClaude::Kept(id)
+                        ToClaude::Recalled {
+                            id,
+                            recalled: false,
+                        }
                     }
                 })
                 .collect(),
@@ -621,6 +631,7 @@ impl Claude {
         let had_configuration = self.initializing || self.configured;
         self.forget_process();
         self.pending.clear();
+        self.recalling.clear();
         self.in_turn = false;
         let mut events = Vec::new();
         self.abandon_compaction(&mut events);
@@ -639,14 +650,22 @@ impl Claude {
     }
 
     /// Claude Code's process ended before it took the prompts written to it,
-    /// and a new one is started: the prompts are written again. Nothing
-    /// changes for the session, as no turn ran.
+    /// and a new one is started: the prompts are written again, but for
+    /// those it was asked to give back, which it gave back by ending. No
+    /// turn ran.
     pub fn restarted(&mut self) -> Vec<ToClaude> {
         self.forget_process();
-        self.pending
-            .iter()
-            .map(|(_, message)| ToClaude::Write(message.clone()))
-            .collect()
+        let mut told: Vec<ToClaude> = std::mem::take(&mut self.recalling)
+            .into_iter()
+            .filter(|id| self.forget_pending(id))
+            .map(|id| ToClaude::Recalled { id, recalled: true })
+            .collect();
+        told.extend(
+            self.pending
+                .iter()
+                .map(|(_, message)| ToClaude::Write(message.clone())),
+        );
+        told
     }
 
     fn forget_process(&mut self) {
