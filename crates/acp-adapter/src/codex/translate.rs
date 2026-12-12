@@ -504,7 +504,9 @@ impl Codex {
     pub fn command(&mut self, command: AgentCommand) -> Step {
         let mut step = Step::default();
         match command {
-            AgentCommand::Prompt { id, prompt } => {
+            AgentCommand::Prompt { id, prompt }
+            // Delivered only once its backend says it honours a delivery.
+            | AgentCommand::Deliver { id, prompt, .. } => {
                 if self.phase == Phase::Gone {
                     step.events.push(AgentEvent::TurnFailed {
                         error: "Codex's app server has ended".into(),
@@ -743,7 +745,6 @@ impl Codex {
             return;
         }
         self.receptive = true;
-        step.events.push(AgentEvent::Receptive(true));
         self.steer(step);
     }
 
@@ -912,10 +913,7 @@ impl Codex {
                     handed.steering = false;
                     // What else is handed waits with it, in order.
                     self.steerable = false;
-                    if self.receptive {
-                        self.receptive = false;
-                        step.events.push(AgentEvent::Receptive(false));
-                    }
+                    self.receptive = false;
                     self.next_turn(step);
                 }
             },

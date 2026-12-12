@@ -32,8 +32,8 @@ Qwen Code does not advertise `logout`, so acp-adapter does not either.
 What the shared session gives every agent and Qwen Code's ACP does not
 carry:
 
-- Prompts held while a turn runs, steering, and permission requests that
-  always close.
+- Prompts held while a turn runs, and permission requests that always
+  close.
 - A message id on every chunk of text and thought.
 - A title from the first prompt until Qwen Code titles the session itself.
 - Qwen Code's terminal sign-in offered to the client, below.

@@ -517,47 +517,57 @@ async fn a_permission_request_the_agent_cancels_is_withdrawn_from_the_client() {
 }
 
 #[tokio::test]
-async fn a_steering_prompt_cancels_the_agent_s_turn_and_runs_next() {
-    let agent = adapter().await;
-    let seen: Seen = Arc::default();
-    let updates = seen.clone();
-    run(Client
-        .v1()
-        .on_receive_notification(
-            async move |notification: SessionNotification, _cx| {
-                updates.lock().unwrap().push(notification);
-                Ok(())
-            },
-            acp_adapter::acp::on_receive_notification!(),
-        )
-        .connect_with(agent, async |cx| {
-            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let session = cx
-                .send_request(NewSessionRequest::new("/work"))
-                .block_task()
-                .await?;
-            let waiting = cx
-                .send_request(PromptRequest::new(
-                    session.session_id.clone(),
-                    vec!["wait".into()],
-                ))
-                .block_task();
-            let steer: PromptRequest = serde_json::from_value(json!({
-                "sessionId": session.session_id.0,
-                "prompt": [{ "type": "text", "text": "instead" }],
-                "_meta": { "acpAdapter": { "steer": true } },
-            }))
-            .unwrap();
-            let steering = cx.send_request(steer).block_task();
-            let (waited, steered) = futures::join!(waiting, steering);
-            assert_eq!(waited?.stop_reason, StopReason::Cancelled);
-            assert_eq!(steered?.stop_reason, StopReason::EndTurn);
-            Ok(())
+async fn a_prompt_asked_to_arrive_now_is_held_and_interrupts_nothing() {
+    use acp_adapter::acp::v1::schema::CancelNotification;
+    use acp_adapter::adapter::agent::Delivery;
+    use acp_adapter::adapter::ext::QueueListRequest;
+    let (agent, heard) = hearing().await;
+    run(Client.v1().connect_with(agent, async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/work"))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        let waiting = cx
+            .send_request(PromptRequest::new(id.clone(), vec!["wait".into()]))
+            .block_task();
+        let now: PromptRequest = serde_json::from_value(json!({
+            "sessionId": id.0,
+            "prompt": [{ "type": "text", "text": "instead" }],
+            "_meta": { "acpAdapter": { "delivery": "now" } },
         }))
+        .unwrap();
+        let held = cx.send_request(now).block_task();
+        let listed = loop {
+            let listed = cx
+                .send_request(QueueListRequest {
+                    session_id: id.clone(),
+                })
+                .block_task()
+                .await?;
+            if !listed.prompts.is_empty() {
+                break listed;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(listed.prompts.len(), 1);
+        assert_eq!(listed.prompts[0].delivery, Delivery::Later);
+        cx.send_notification(CancelNotification::new(id))?;
+        let (waited, held) = futures::join!(waiting, held);
+        assert_eq!(waited?.stop_reason, StopReason::Cancelled);
+        assert_eq!(held?.stop_reason, StopReason::Cancelled);
+        Ok(())
+    }))
     .await;
-    assert_eq!(texts(&seen), ["echo: instead"]);
+    let heard = heard.lock().unwrap();
+    let prompts = heard
+        .iter()
+        .filter(|method| *method == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1, "the held prompt never reached the agent");
 }
 
 #[tokio::test]

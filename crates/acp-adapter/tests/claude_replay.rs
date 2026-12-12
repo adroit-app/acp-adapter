@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use acp_adapter::acp::v1::schema::{ContentBlock, SessionId};
-use acp_adapter::adapter::{AgentCommand, AgentEvent, PromptId};
+use acp_adapter::acp::v1::schema::{ContentBlock, SessionId, SessionUpdate};
+use acp_adapter::adapter::{AgentCommand, AgentEvent, Delivery, PromptId};
 use acp_adapter::claude::transcript;
 use acp_adapter::claude::translate::Claude;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ fn fixture(name: &str) -> PathBuf {
 fn record(event: &AgentEvent) -> Value {
     match event {
         AgentEvent::Taken { id } => json!({ "taken": id.0 }),
-        AgentEvent::Receptive(open) => json!({ "receptive": open }),
+        AgentEvent::Recalled { id, recalled } => json!({ "recalled": id.0, "given": recalled }),
         AgentEvent::Update { session, update } => {
             json!({ "session": session.0, "update": update })
         }
@@ -79,7 +79,7 @@ fn replay(name: &str) -> Vec<Value> {
 }
 
 #[test]
-fn a_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
+fn a_next_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
     let mut claude = Claude::new(SessionId::new("s1"), PathBuf::from("/work"));
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
@@ -90,11 +90,19 @@ fn a_prompt_written_while_a_tool_runs_is_taken_into_the_turn() {
     let mut written = false;
     for line in output.lines() {
         for event in claude.message(&serde_json::from_str(line).unwrap()) {
-            // Written at the first moment the turn takes it in, as the
-            // recording wrote it.
-            if event == AgentEvent::Receptive(true) && !written {
+            // Written while the turn's first tool runs, as the recording
+            // wrote it.
+            let tool = matches!(
+                &event,
+                AgentEvent::Update {
+                    update: SessionUpdate::ToolCall(_),
+                    ..
+                }
+            );
+            if tool && !written {
                 written = true;
-                claude.command(AgentCommand::Prompt {
+                claude.command(AgentCommand::Deliver {
+                    delivery: Delivery::Next,
                     id: PromptId("p2".into()),
                     prompt: vec![ContentBlock::from("Also say BANANA".to_string())],
                 });

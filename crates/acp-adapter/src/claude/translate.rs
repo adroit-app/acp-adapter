@@ -89,9 +89,6 @@ pub struct Claude {
     /// message each was written as.
     pending: VecDeque<(PromptId, Value)>,
     tools: HashMap<String, Tool>,
-    /// The turn's own tool uses still running: while there is one, Claude
-    /// Code takes a message written to it into the turn with their results.
-    running: HashSet<String>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
     asks: HashMap<AskId, PermissionCall>,
@@ -202,7 +199,6 @@ impl Claude {
             cwd,
             pending: VecDeque::new(),
             tools: HashMap::new(),
-            running: HashSet::new(),
             subagents: HashMap::new(),
             asks: HashMap::new(),
             streamed: HashSet::new(),
@@ -443,7 +439,9 @@ impl Claude {
     /// What to tell Claude Code for `command`.
     pub fn command(&mut self, command: AgentCommand) -> Vec<ToClaude> {
         match command {
-            AgentCommand::Prompt { id, prompt } => {
+            AgentCommand::Prompt { id, prompt }
+            // Delivered only once its backend says it honours a delivery.
+            | AgentCommand::Deliver { id, prompt, .. } => {
                 let message = json!({
                     "type": "user",
                     "message": { "role": "user", "content": user_content(&prompt) },
@@ -610,7 +608,6 @@ impl Claude {
     }
 
     fn forget_process(&mut self) {
-        self.running.clear();
         #[cfg(feature = "v2")]
         {
             self.background.lost_process(self.in_turn);
@@ -774,20 +771,6 @@ impl Claude {
             self.taken(id, events);
             return;
         }
-        if !self.running.is_empty() {
-            for block in message["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if let Some(id) = block["tool_use_id"].as_str() {
-                    self.running.remove(id);
-                }
-            }
-            if self.running.is_empty() {
-                events.push(AgentEvent::Receptive(false));
-            }
-        }
         let ended = self.at(message);
         for block in message["message"]["content"]
             .as_array()
@@ -938,23 +921,6 @@ impl Claude {
                 }
                 Some("tool_use") => self.tool_use(block, &session, at, events),
                 _ => {}
-            }
-        }
-        // A message written after the turn's own tools returned waits for its
-        // next tool or its end, so only their run counts; a subagent's tools
-        // return to the subagent.
-        if message["parent_tool_use_id"].is_null() {
-            let was = !self.running.is_empty();
-            self.running.extend(
-                message["message"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block["type"] == "tool_use")
-                    .filter_map(|block| block["id"].as_str().map(str::to_string)),
-            );
-            if !was && !self.running.is_empty() {
-                events.push(AgentEvent::Receptive(true));
             }
         }
     }
@@ -1145,8 +1111,6 @@ impl Claude {
 
     fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
         self.in_turn = false;
-        // A tool the turn was stopped in never returns.
-        self.running.clear();
         self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
             models

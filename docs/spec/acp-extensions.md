@@ -9,7 +9,7 @@ use.
 | --- | --- | --- |
 | Prompts held during a turn | served | v2's own held prompts |
 | `_meta.idempotencyKey` | served | v2's own `idempotencyKey` |
-| `_meta.acpAdapter.steer` | served | served |
+| `_meta.acpAdapter.delivery` | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls | served | served |
@@ -84,23 +84,40 @@ conversation, adding history, connecting MCP servers or changing defaults.
 
 ## Prompts during a turn
 
-A client may send `session/prompt` while a turn runs. acp-adapter holds the
-prompt and gives it to the agent in the order prompts came: into the turn in
-flight, at the agent's next step, for an agent that takes prompts in during
-a turn, and otherwise when the turn ends. A held prompt's request is
-answered when the turn it ran in ends, with that turn's stop reason; a
-prompt dropped before it ran is answered with `stopReason: "cancelled"`.
+A client may send `session/prompt` while a turn runs. The prompt says how it
+reaches the agent, in `_meta.acpAdapter.delivery`:
 
-A prompt handed to an agent during a turn stays listed as held until the
-agent takes it, and can no longer be withdrawn. One the turn did not take
-runs as the agent's next turn, ahead of the prompts still held.
+- `later`, the default: acp-adapter holds it until the turn ends, and then
+  runs it in the order prompts came.
+- `next`: the agent is given it at once and takes it into the turn in
+  flight at its next step.
+- `now`: the agent is given it at once; the turn in flight ends at its next
+  step, and a new turn starts with it.
 
-`session/cancel` stops the turn in flight and drops every held prompt, those
-handed to the agent included. A steering prompt runs ahead of the prompts
-handed to the agent, which are held again behind it. A turn that ends
-because the agent needs a sign-in takes the prompts handed to it back too:
-they are held again, and with every held prompt wait for the next prompt
-the client sends.
+Neither `next` nor `now` interrupts the turn: a tool that runs finishes.
+Not every agent honours `next` and `now`: one that does not is given such a
+prompt as the delivery it does honour, at worst `later`. `initialize` tells
+what each is delivered as, in `_meta.acpAdapter.delivery`:
+
+```json
+{ "_meta": { "acpAdapter": { "delivery": { "now": "next", "next": "next", "recall": false } } } }
+```
+
+`now` and `next` say what a prompt asking for each is delivered as.
+`recall` says whether the agent gives back a prompt it was given and has not
+taken in yet.
+
+A prompt is given to the agent once the agent took in the turn's own prompt.
+It stays queued until the agent takes it in, and one the turn did not take
+runs as the agent's next turn, ahead of the prompts still held. A queued
+prompt's request is answered when the turn it ran in ends, with that turn's
+stop reason; a prompt dropped before it ran is answered with
+`stopReason: "cancelled"`.
+
+`session/cancel` stops the turn in flight and drops every queued prompt,
+those given to the agent included. A turn that ends because the agent needs
+a sign-in takes the prompts given to it back too: they are held again, and
+with every held prompt wait for the next prompt the client sends.
 
 ## `_acp-adapter/session/idle`
 
@@ -133,7 +150,7 @@ again when their work is still waiting.
 {
   "_meta": {
     "idempotencyKey": "0b6f3c1e-8d2a-4c57-9a41-5e2f7d90c3ab",
-    "acpAdapter": { "steer": true }
+    "acpAdapter": { "delivery": "next" }
   }
 }
 ```
@@ -146,25 +163,28 @@ again when their work is still waiting.
   `-32602`. A prompt dropped or failed before the agent took it leaves its
   key unused. Keys are recognised across restarts of acp-adapter for agents
   whose history records the prompt, such as Claude Code.
-- `acpAdapter.steer`: `true` stops the turn in flight and runs this prompt
-  next, ahead of the held prompts. The interrupted turn is answered with
-  `stopReason: "cancelled"`. On an idle session it is an ordinary prompt.
+- `acpAdapter.delivery`: how the prompt reaches the agent when a turn runs,
+  as [Prompts during a turn](#prompts-during-a-turn) says: `"now"`,
+  `"next"` or `"later"`. Absent or null means `"later"`; any other value is
+  rejected with `-32602`. On an idle session every prompt runs at once.
 
 ## `_acp-adapter/queue/list`
 
-Lists the prompts a session holds, in the order they will run.
+Lists the prompts a session queues, in the order they will run: those given
+to the agent first, then those held. Each says the delivery the agent
+honours for it.
 
 ```json
 { "method": "_acp-adapter/queue/list", "params": { "sessionId": "…" } }
 ```
 
 ```json
-{ "prompts": [{ "promptId": "…", "prompt": [{ "type": "text", "text": "…" }] }] }
+{ "prompts": [{ "promptId": "…", "prompt": [{ "type": "text", "text": "…" }], "delivery": "later" }] }
 ```
 
 ## `_acp-adapter/queue/remove`
 
-Withdraws a held prompt. Its `session/prompt` request is answered with
+Withdraws a queued prompt. Its `session/prompt` request is answered with
 `stopReason: "cancelled"`.
 
 ```json
@@ -175,12 +195,37 @@ Withdraws a held prompt. Its `session/prompt` request is answered with
 { "removed": true }
 ```
 
-`removed` is `false` when no held prompt has that id, as when the agent
-already took it, or when the prompt was handed to the agent during a turn.
+`removed` is `false` when no queued prompt has that id, as when the agent
+already took it in. A prompt given to the agent is taken back from it, and
+answered once the agent gave it back; one the agent cannot give back, as
+`recall` says, or kept, stays queued and is answered `false`.
+
+## `_acp-adapter/queue/deliver`
+
+Changes how a queued prompt reaches the agent.
+
+```json
+{ "method": "_acp-adapter/queue/deliver", "params": { "sessionId": "…", "promptId": "…", "delivery": "now" } }
+```
+
+```json
+{ "status": "changed" }
+```
+
+The delivery is honoured as for `session/prompt`. A held prompt changes at
+once, and is given to the agent if it now asks to be and the turn can take
+it. A prompt given to the agent is taken back from it and queued again as
+asked, answered once the agent gave it back.
+
+- `changed`: the prompt is now delivered as asked.
+- `taken`: the agent already took it in, or took it before giving it back.
+- `kept`: it was given to an agent that cannot give it back, and stays as it
+  was.
+- `absent`: no queued prompt has that id.
 
 ## `_acp-adapter/queue/changed`
 
-A notification acp-adapter sends whenever a session's held prompts change,
+A notification acp-adapter sends whenever a session's queued prompts change,
 with the same `prompts` list as `_acp-adapter/queue/list`.
 
 ```json
