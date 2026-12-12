@@ -46,11 +46,14 @@ struct Ledger {
     on_client: HashSet<AskId>,
     in_flight: Option<PromptId>,
     /// Prompts delivered to the agent during a turn that it has not taken
-    /// in, in the order it runs them: `now` ones first.
-    handed: VecDeque<(PromptId, Delivery)>,
+    /// in, in the order it runs them: `now` ones first, each in the order
+    /// it was delivered.
+    handed: VecDeque<(PromptId, Delivery, u64)>,
+    /// How many prompts were delivered.
+    deliveries: u64,
     /// Prompts the agent was asked to give back and has not answered for,
     /// and whether the client cancelled since: the agent gives those back.
-    recalling: Vec<(PromptId, Delivery, bool)>,
+    recalling: Vec<(PromptId, Delivery, u64, bool)>,
     turns_started: u32,
     turns_ended: u32,
     /// v2: whether the session said its foreground work runs.
@@ -59,23 +62,26 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn place(&mut self, id: PromptId, delivery: Delivery) {
-        let at = match delivery {
-            Delivery::Now => self
-                .handed
-                .iter()
-                .position(|(_, handed)| *handed != Delivery::Now)
-                .unwrap_or(self.handed.len()),
-            _ => self.handed.len(),
-        };
-        self.handed.insert(at, (id, delivery));
+    /// Queues `id` where the agent keeps it: one it kept when asked back
+    /// stays where it was.
+    fn place(&mut self, id: PromptId, delivery: Delivery, given: u64) {
+        let now = delivery == Delivery::Now;
+        let at = self
+            .handed
+            .iter()
+            .position(|(_, handed, at)| {
+                let handed_now = *handed == Delivery::Now;
+                (now && !handed_now) || (now == handed_now && *at > given)
+            })
+            .unwrap_or(self.handed.len());
+        self.handed.insert(at, (id, delivery, given));
     }
 
     /// Carries the effects out as an agent would; `cancelled` when the
     /// client cancelled, the one thing that may interrupt a turn.
     fn take(&mut self, effects: Vec<Effect>, cancelled: bool) {
         if cancelled {
-            for (_, _, doomed) in &mut self.recalling {
+            for (_, _, _, doomed) in &mut self.recalling {
                 *doomed = true;
             }
         }
@@ -111,14 +117,15 @@ impl Ledger {
                             .is_some_and(|running| self.taken.contains(running)),
                         "a prompt was delivered into a turn the agent had not taken"
                     );
-                    self.place(id, delivery);
+                    self.deliveries += 1;
+                    self.place(id, delivery, self.deliveries);
                 }
                 Effect::Agent(AgentCommand::Withdraw { ids }) => {
                     for id in ids {
-                        let at = self.handed.iter().position(|(handed, _)| *handed == id);
+                        let at = self.handed.iter().position(|(handed, _, _)| *handed == id);
                         assert!(at.is_some(), "{id} was withdrawn but never delivered");
-                        let (id, delivery) = self.handed.remove(at.unwrap()).unwrap();
-                        self.recalling.push((id, delivery, cancelled));
+                        let (id, delivery, given) = self.handed.remove(at.unwrap()).unwrap();
+                        self.recalling.push((id, delivery, given, cancelled));
                     }
                 }
                 Effect::Agent(AgentCommand::Interrupt) => {
@@ -160,7 +167,7 @@ impl Ledger {
     /// turn runs.
     fn run_next(&mut self) {
         if self.in_flight.is_none()
-            && let Some((next, _)) = self.handed.pop_front()
+            && let Some((next, _, _)) = self.handed.pop_front()
         {
             self.in_flight = Some(next);
             self.turns_started += 1;
@@ -304,9 +311,9 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                         && ledger
                             .handed
                             .front()
-                            .is_some_and(|(_, delivery)| *delivery == Delivery::Next) =>
+                            .is_some_and(|(_, delivery, _)| *delivery == Delivery::Next) =>
                 {
-                    let (id, _) = ledger.handed.pop_front().unwrap();
+                    let (id, _, _) = ledger.handed.pop_front().unwrap();
                     ledger.taken.insert(id.clone());
                     session.agent(AgentEvent::Taken { id })
                 }
@@ -327,11 +334,11 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 session.agent(AgentEvent::Exited)
             }
             _ => match ledger.recalling.first().cloned() {
-                Some((id, delivery, cancelled)) => {
+                Some((id, delivery, given, cancelled)) => {
                     ledger.recalling.remove(0);
                     let recalled = cancelled || rng.next(2) == 0;
                     if !recalled {
-                        ledger.place(id.clone(), delivery);
+                        ledger.place(id.clone(), delivery, given);
                         ledger.run_next();
                     }
                     session.agent(AgentEvent::Recalled { id, recalled })
@@ -346,7 +353,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
     let effects = session.cancel();
     ledger.take(effects, true);
     loop {
-        if let Some((id, _, _)) = ledger.recalling.pop() {
+        if let Some((id, _, _, _)) = ledger.recalling.pop() {
             let effects = session.agent(AgentEvent::Recalled { id, recalled: true });
             ledger.take(effects, false);
         } else if session.busy() {

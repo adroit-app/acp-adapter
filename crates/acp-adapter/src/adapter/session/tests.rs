@@ -2233,3 +2233,101 @@ fn v2_a_delivered_prompt_the_turn_did_not_take_keeps_the_session_running() {
         ]
     );
 }
+
+/// A session whose turn for "first" runs, with "second" and "third"
+/// delivered into it as `next`, and "second" asked back to be removed; and
+/// the ids of "second" and "third".
+fn second_asked_back() -> (Session, PromptId, PromptId) {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(RequestId(2), delivered_as("second", Delivery::Next));
+    let (second, _, _) = delivered(&effects)[0].clone();
+    let effects = session.prompt(RequestId(3), delivered_as("third", Delivery::Next));
+    let (third, _, _) = delivered(&effects)[0].clone();
+    session.remove(RequestId(9), &second);
+    (session, second, third)
+}
+
+#[test]
+fn a_turn_that_ends_while_a_prompt_is_asked_back_starts_nothing_until_the_agent_answers() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(ended());
+
+    let effects = session.agent(AgentEvent::Taken { id: second });
+    assert_eq!(removals(&effects), [(9, false)]);
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))],
+        "the turn the agent ran was the kept prompt's, not the one after it"
+    );
+}
+
+#[test]
+fn a_delivered_prompt_the_agent_runs_while_another_is_asked_back_is_its_turn() {
+    let (mut session, second, third) = second_asked_back();
+    session.agent(ended());
+
+    session.agent(AgentEvent::Taken { id: third });
+    let effects = session.agent(AgentEvent::Recalled {
+        id: second,
+        recalled: true,
+    });
+    assert_eq!(removals(&effects), [(9, true)]);
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(3, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[test]
+fn a_delivered_prompt_the_agent_keeps_stays_where_it_was_queued() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(AgentEvent::Recalled {
+        id: second,
+        recalled: false,
+    });
+    assert_eq!(
+        queued(&session),
+        [
+            ("second".into(), Delivery::Next),
+            ("third".into(), Delivery::Next),
+        ]
+    );
+}
+
+#[test]
+fn a_delivered_prompt_changed_to_later_waits_behind_the_later_prompts_sent_before_it() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &["held"]);
+    let effects = session.prompt(RequestId(3), delivered_as("next", Delivery::Next));
+    let (next, _, _) = delivered(&effects)[0].clone();
+    session.deliver(RequestId(9), &next, Delivery::Later);
+    session.agent(AgentEvent::Recalled {
+        id: next,
+        recalled: true,
+    });
+    assert_eq!(
+        queued(&session),
+        [
+            ("held".into(), Delivery::Later),
+            ("next".into(), Delivery::Later),
+        ]
+    );
+}
+
+#[test]
+fn a_kept_prompt_the_agent_takes_ahead_of_the_one_after_it_is_its_turn() {
+    let (mut session, second, _) = second_asked_back();
+    session.agent(ended());
+    session.agent(AgentEvent::Recalled {
+        id: second.clone(),
+        recalled: false,
+    });
+
+    session.agent(AgentEvent::Taken { id: second });
+    let effects = session.agent(ended());
+    assert_eq!(
+        responses(&effects),
+        [(2, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}

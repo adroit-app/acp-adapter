@@ -182,6 +182,10 @@ struct Prompt {
     /// The requests answered when this prompt is.
     waiting: Vec<RequestId>,
     delivery: Delivery,
+    /// When it came, among the session's prompts.
+    came: u64,
+    /// When it was last delivered to the agent, which queues it there.
+    given: u64,
 }
 
 /// A prompt the agent is asked to give back, and what becomes of it.
@@ -236,6 +240,8 @@ pub struct Session {
     handed: VecDeque<Prompt>,
     /// Prompts the agent was asked to give back and has not answered for.
     recalling: Vec<Recall>,
+    /// The last of the stamps that order the prompts.
+    stamped: u64,
     turn: Option<Turn>,
     cancelling: bool,
     keys: HashMap<String, Key>,
@@ -271,6 +277,7 @@ impl Session {
             held: VecDeque::new(),
             handed: VecDeque::new(),
             recalling: Vec::new(),
+            stamped: 0,
             turn: None,
             cancelling: false,
             keys: HashMap::new(),
@@ -476,6 +483,8 @@ impl Session {
             key: submit.key,
             waiting: vec![request],
             delivery: self.delivering.honoured(submit.delivery),
+            came: self.stamp(),
+            given: 0,
         };
         if self.idle() {
             self.send(prompt, &mut effects);
@@ -552,7 +561,8 @@ impl Session {
 
     /// Delivers `prompt` into the turn in flight. The agent runs a `now`
     /// prompt before a `next` one, so it is queued so.
-    fn give(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
+    fn give(&mut self, mut prompt: Prompt, effects: &mut Vec<Effect>) {
+        prompt.given = self.stamp();
         effects.push(Effect::Agent(AgentCommand::Deliver {
             id: prompt.id.clone(),
             prompt: prompt.prompt.clone(),
@@ -561,27 +571,44 @@ impl Session {
         self.place(prompt);
     }
 
-    /// Puts `prompt`, which the agent has, among those delivered.
+    /// Puts `prompt`, which the agent has, among those delivered, where the
+    /// agent queues it: `now` ones first, each in the order it was given.
     fn place(&mut self, prompt: Prompt) {
-        let index = match prompt.delivery {
-            Delivery::Now => self
-                .handed
-                .iter()
-                .position(|handed| handed.delivery != Delivery::Now)
-                .unwrap_or(self.handed.len()),
-            _ => self.handed.len(),
-        };
+        let now = prompt.delivery == Delivery::Now;
+        let index = self
+            .handed
+            .iter()
+            .position(|handed| {
+                let handed_now = handed.delivery == Delivery::Now;
+                (now && !handed_now) || (now == handed_now && handed.given > prompt.given)
+            })
+            .unwrap_or(self.handed.len());
         self.handed.insert(index, prompt);
+    }
+
+    /// Holds `prompt` again among the held ones, in the order prompts came.
+    fn hold(&mut self, prompt: Prompt) {
+        let index = self
+            .held
+            .iter()
+            .position(|held| held.came > prompt.came)
+            .unwrap_or(self.held.len());
+        self.held.insert(index, prompt);
+    }
+
+    fn stamp(&mut self) -> u64 {
+        self.stamped += 1;
+        self.stamped
     }
 
     /// Queues `prompt` again, given back by the agent: delivered into the
     /// turn in flight if it asks for that and the turn can take it, held
-    /// first otherwise.
+    /// otherwise.
     fn requeue(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
         if prompt.delivery != Delivery::Later && self.deliverable() {
             self.give(prompt, effects);
         } else {
-            self.held.push_front(prompt);
+            self.hold(prompt);
         }
     }
 
@@ -959,6 +986,8 @@ impl Session {
                         key: None,
                         waiting: Vec::new(),
                         delivery: Delivery::Later,
+                        came: self.stamp(),
+                        given: 0,
                     };
                     if self.idle() {
                         self.send(prompt, &mut effects);
@@ -1087,7 +1116,7 @@ impl Session {
                     match then {
                         Some(delivery) => {
                             prompt.delivery = delivery;
-                            self.held.push_front(prompt);
+                            self.hold(prompt);
                         }
                         None => self.drop_prompt(prompt, &mut effects),
                     }
@@ -1109,6 +1138,19 @@ impl Session {
 
     /// The agent took `id` in: as the turn's own prompt, or into the turn.
     fn took(&mut self, id: PromptId, effects: &mut Vec<Effect>) {
+        // A turn taken to be the next prompt the agent was delivered, which
+        // it has not taken in, was not: the agent runs this one first.
+        if self.handed.iter().any(|prompt| prompt.id == id)
+            && let Some(turn) = self
+                .turn
+                .take_if(|turn| !turn.taken && turn.prompt.given > 0)
+        {
+            self.place(turn.prompt);
+            let index = self.handed.iter().position(|prompt| prompt.id == id);
+            let prompt = self.handed.remove(index.expect("found")).expect("found");
+            self.run(prompt, effects);
+            effects.push(Effect::QueueChanged);
+        }
         let v2 = self.v2();
         if self.title.is_none()
             && let Some(title) = self
