@@ -106,20 +106,14 @@ fn a_codex_login_signs_in_to_the_home_given_over_the_one_the_environment_names()
 fn a_goose_set_up_runs_with_the_environment_the_adapter_was_given() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("starts");
-    let script = dir.path().join("goose");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\tACCOUNT=%s\\n' \"$*\" \"$ACCOUNT\" >> {}\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let goose = library_fixture("goose/fake-goose");
+    let logging = format!("FAKE_ENV_LOG={}", log.display());
     let args = [
         "goose",
         "--goose",
-        script.to_str().unwrap(),
+        goose.to_str().unwrap(),
+        "--env",
+        &logging,
         "--env",
         "ACCOUNT=work",
         "--login",

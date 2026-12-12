@@ -3,10 +3,8 @@
 
 #[test]
 fn terminal_login_preserves_the_acp_subcommand_arguments_and_environment() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("agy");
-    std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$ACCOUNT\"\n").unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../acp-adapter/tests/fixtures/antigravity/fake-agy-login");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_acp-adapter"))
         .args(["antigravity", "--agy"])
         .arg(script)
