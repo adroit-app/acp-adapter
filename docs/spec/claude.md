@@ -70,8 +70,9 @@ or delivered otherwise; one it already took in stays.
   advertises `subagents`; otherwise its tool calls show on the session.
   A subagent running in the background stays running past the call that
   launched it, until it ends; one still running when Claude Code ends, or
-  when a loaded conversation's record stops, ends with it, cancelled. On
-  v2 it is listed in the session's background work as its child session.
+  when a loaded conversation's record stops, ends with it, cancelled; one
+  Claude Code resumes runs again in the same child session. On v2 it is
+  listed in the session's background work as its child session.
   Its end carries the [summary and usage](acp-extensions.md#subagent-reports)
   Claude Code reports for it.
 - Context usage as the turn goes on, after each message of the model's once
@@ -216,6 +217,10 @@ it runs, and it exits once Claude Code says it ended: with the end of its
 output, its exit code when Claude Code wrote one, and
 [how it ended and how long it ran](acp-extensions.md#background-terminals-v2). A loaded or forked conversation shows the
 shell's tool call, without a terminal.
+
+A shell or a subagent is shown so only when Claude Code ties it to the tool
+call that started it. One that no tool call the session showed started, as
+an agent a workflow runs, is listed as other work.
 
 Other work Claude Code runs in the background is listed as a
 [task](acp-extensions.md#background-work-v2), with when it started as
