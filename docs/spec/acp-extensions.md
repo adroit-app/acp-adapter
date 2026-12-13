@@ -14,7 +14,8 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
 | `_meta.acpAdapter.summary`, `usage` on a subagent's end | served | served |
-| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served || `_meta.acpAdapter.at` on user messages | not served | served |
+| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served |
+| `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
