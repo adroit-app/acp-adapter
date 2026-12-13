@@ -2508,6 +2508,305 @@ fn unknown_delayed_updates_do_not_make_finished_runs_uncertain() {
     }
 }
 
+/// The background list after each of `messages`, as the session last
+/// heard it: `None` until a snapshot is told.
+#[cfg(feature = "v2")]
+fn background_after(claude: &mut Claude, messages: &[Value]) -> Option<Value> {
+    let mut current = None;
+    for message in messages {
+        if let Some(work) = backgrounds(&claude.message(message)) {
+            current = Some(work);
+        }
+    }
+    current
+}
+
+#[cfg(feature = "v2")]
+fn native_state(state: &str) -> Value {
+    json!({"type":"system","subtype":"session_state_changed","state":state})
+}
+
+#[cfg(feature = "v2")]
+fn inventory(tasks: Value) -> Value {
+    json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks})
+}
+
+#[cfg(feature = "v2")]
+fn init() -> Value {
+    json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"})
+}
+
+#[cfg(feature = "v2")]
+fn unreported() -> Value {
+    json!({"type":"_acp-adapter/unreported-work"})
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn coverage_lost_to_a_frame_naming_no_task_returns_once_claude_code_is_next_idle() {
+    for unplaced in [
+        json!({"type":"system","subtype":"task_progress"}),
+        json!({"type":"system","subtype":"task_started","is_backgrounded":true}),
+        json!({"type":"system","subtype":"task_notification","task_id":"","status":"completed"}),
+        native_state("future-state"),
+    ] {
+        let mut claude = claude();
+        claude.message(&init());
+        assert_eq!(
+            background_after(&mut claude, &[native_state("running"), unplaced.clone()]),
+            Some(json!([unreported()])),
+            "{unplaced}"
+        );
+        assert_eq!(
+            background_after(&mut claude, &[native_state("idle")]),
+            Some(json!([])),
+            "{unplaced}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn coverage_lost_to_an_unreadable_inventory_returns_only_with_a_readable_one() {
+    for unreadable in [json!(null), json!("tasks"), json!(vec![json!({}); 1025])] {
+        let mut claude = claude();
+        claude.message(&init());
+        claude.message(&inventory(unreadable.clone()));
+        assert_eq!(
+            background_after(
+                &mut claude,
+                &[native_state("running"), native_state("idle")]
+            ),
+            None,
+            "idle alone cannot vouch for an inventory it could not read"
+        );
+        assert_eq!(
+            background_after(&mut claude, &[inventory(json!([]))]),
+            Some(json!([]))
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_idle_told_before_coverage_was_lost_does_not_bring_it_back() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&native_state("idle"));
+    claude.message(&json!({"type":"system","subtype":"task_progress"}));
+    assert_eq!(
+        background_after(&mut claude, &[inventory(json!([]))]),
+        None,
+        "nothing changed: the unknown work stays listed"
+    );
+    assert_eq!(
+        background_after(&mut claude, &[native_state("running")]),
+        None
+    );
+    assert_eq!(
+        background_after(&mut claude, &[native_state("idle")]),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn coverage_does_not_return_while_the_inventory_lists_work_the_tracker_cannot_place() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+    claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}));
+    claude.message(&json!({"type":"system","subtype":"task_progress"}));
+    claude.message(&inventory(json!([{"task_id":"worker"}])));
+    assert_eq!(
+        background_after(
+            &mut claude,
+            &[native_state("running"), native_state("idle")]
+        ),
+        None
+    );
+    assert_eq!(
+        background_after(&mut claude, &[inventory(json!([]))]),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn coverage_does_not_return_while_the_inventory_lists_a_run_of_a_tracked_task_it_cannot_read() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+    claude.message(&inventory(json!([{"task_id":"worker","run_id":42}])));
+    background_after(
+        &mut claude,
+        &[native_state("running"), native_state("idle")],
+    );
+    let after = background_after(
+        &mut claude,
+        &[
+            json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}),
+        ],
+    );
+    assert!(
+        after.is_none_or(|work| work.as_array().unwrap().contains(&unreported())),
+        "the unreadable run may still be running"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_later_run_in_an_unknown_state_stays_guarded_past_the_earlier_run_s_end() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+    claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r2","status":"future-paused"}));
+    let after = background_after(
+        &mut claude,
+        &[
+            json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"}),
+        ],
+    );
+    assert!(
+        after.is_none_or(|work| work.as_array().unwrap().contains(&unreported())),
+        "run r2 has not ended"
+    );
+    assert_eq!(
+        background_after(
+            &mut claude,
+            &[
+                json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r2","status":"completed"})
+            ]
+        ),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_terminal_frame_naming_no_run_ends_the_doubt_on_the_task_s_run() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+    claude.message(&json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"future-paused"}));
+    assert_eq!(
+        background_after(
+            &mut claude,
+            &[
+                json!({"type":"system","subtype":"task_notification","task_id":"worker","status":"completed"})
+            ]
+        ),
+        Some(json!([]))
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_task_in_a_state_the_tracker_does_not_know_stays_guarded_until_its_terminal_frame() {
+    for (started, subtype) in [
+        (true, "task_updated"),
+        (true, "task_notification"),
+        (false, "task_updated"),
+        (false, "task_notification"),
+    ] {
+        let mut claude = claude();
+        claude.message(&init());
+        if started {
+            claude.message(&json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true}));
+        }
+        let mut state = json!({"type":"system","subtype":subtype,"task_id":"worker","run_id":"r1"});
+        if subtype == "task_updated" {
+            state["patch"] = json!({"status":"future-paused"});
+        } else {
+            state["status"] = json!("future-paused");
+        }
+        claude.message(&state);
+        let guarded = background_after(
+            &mut claude,
+            &[
+                native_state("running"),
+                native_state("idle"),
+                inventory(json!([])),
+            ],
+        );
+        assert!(
+            guarded.is_none_or(|work| work.as_array().unwrap().contains(&unreported())),
+            "started={started}, subtype={subtype}"
+        );
+        assert_eq!(
+            background_after(
+                &mut claude,
+                &[
+                    json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"})
+                ]
+            ),
+            Some(json!([])),
+            "started={started}, subtype={subtype}"
+        );
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn scheduled_work_stays_guarded_after_claude_code_is_idle() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&json!({"type":"assistant","uuid":"schedule","message":{"id":"m","content":[{"type":"tool_use","id":"cron","name":"CronCreate","input":{"cron":"0 0 * * *","prompt":"work"}}]}}));
+    assert_eq!(
+        background_after(
+            &mut claude,
+            &[
+                native_state("running"),
+                native_state("idle"),
+                inventory(json!([]))
+            ]
+        ),
+        None
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_process_that_ends_with_nothing_running_leaves_the_background_list_empty() {
+    let mut claude = claude();
+    claude.message(&init());
+    claude.message(&native_state("running"));
+    claude.message(&native_state("idle"));
+    assert!(
+        claude.exited().is_empty(),
+        "the empty list told last still stands"
+    );
+    assert_eq!(
+        background_after(&mut claude, &[init(), native_state("idle")]),
+        None,
+        "the next process has nothing new to tell"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_process_that_ends_while_work_may_run_leaves_the_work_unaccounted_for_good() {
+    for (state, unplaced) in [("running", false), ("idle", true)] {
+        let mut claude = claude();
+        claude.message(&init());
+        claude.message(&native_state(state));
+        if unplaced {
+            claude.message(&json!({"type":"system","subtype":"task_progress"}));
+        }
+        assert_eq!(claude.exited(), [AgentEvent::Background { work: None }]);
+        let work = background_after(
+            &mut claude,
+            &[
+                init(),
+                native_state("running"),
+                native_state("idle"),
+                inventory(json!([])),
+            ],
+        );
+        assert_eq!(work, Some(json!([unreported()])), "state={state}");
+    }
+}
+
 #[cfg(feature = "v2")]
 #[test]
 fn configuration_is_ready_only_after_both_startup_control_replies_and_resets_on_exit() {

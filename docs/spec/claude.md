@@ -201,8 +201,14 @@ background snapshots. Foreground completion does not clear detached shell,
 agent or watcher work. Paused work and work absent from the native inventory
 stay guarded until their terminal notification. Scheduled wakeups whose
 lifetime is not exposed remain conservatively guarded for the session's
-lifetime. Losing the native process does not clear unresolved work. Ambient tasks
+lifetime. Losing the native process does not clear unresolved work; a
+process that ends with nothing running leaves the list empty. Ambient tasks
 are retained too: hiding activity does not authorize stopping it.
+
+Work the adapter cannot place on a task is listed as
+[unreported work](acp-extensions.md#background-work-v2) until Claude Code is
+next idle with an inventory that names only work the adapter tracks. A task
+in a state the adapter does not know stays guarded until it ends.
 
 A shell Claude Code runs in the background is a terminal of the session's
 own: its tool call points to it, it is listed in the background work while
