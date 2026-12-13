@@ -87,7 +87,22 @@ pub(super) struct Background {
     runs: BTreeMap<String, (Option<String>, End)>,
     known: bool,
     observed: bool,
-    uncertain: bool,
+    /// A frame could not be placed on any task. Claude Code being idle again
+    /// with a readable inventory that names only tracked work proves nothing
+    /// runs unseen; see [`Self::regain`].
+    unplaced: bool,
+    /// Idle was told after the last unplaced frame.
+    settled: bool,
+    /// The last inventory could not be read.
+    unreadable: bool,
+    /// The last inventory listed work the tracker could not place.
+    unplaced_listed: bool,
+    /// Tasks in a state the tracker does not know, with the latest run so
+    /// doubted, until a terminal frame of that run or a later one.
+    doubted: BTreeMap<String, Option<String>>,
+    /// Work may outlive the process or the session: a process lost while
+    /// something could run, or scheduled work whose lifetime is not exposed.
+    lost: bool,
     native_running: bool,
     reported: Option<Vec<BackgroundWork>>,
 }
@@ -136,19 +151,92 @@ impl Background {
         }
     }
 
+    /// Whether the last snapshot told still stands.
     pub(super) fn reported(&self) -> bool {
         self.reported.is_some()
     }
 
+    /// The process ended. When nothing could still run, the empty list told
+    /// last still stands; otherwise coverage is lost for good, since work
+    /// the process left behind would not show in the next one's frames.
     pub(super) fn lost_process(&mut self, foreground: bool) {
-        self.uncertain |= foreground
+        let unaccounted = foreground
             || self.observed && !self.known
             || self.native_running
+            || self.unplaced
             || !self.lifecycle.is_empty();
+        if unaccounted && !self.lost {
+            tracing::debug!(
+                foreground,
+                native_running = self.native_running,
+                unplaced = self.unplaced,
+                tasks = self.lifecycle.len(),
+                "Claude Code ended while background work could still run"
+            );
+        }
+        self.lost |= unaccounted;
+        if unaccounted || self.lost || !self.doubted.is_empty() {
+            self.reported = None;
+        }
+        self.unplaced = false;
+        self.settled = false;
+        self.unreadable = false;
+        self.unplaced_listed = false;
         self.known = false;
         self.observed = false;
         self.native_running = false;
-        self.reported = None;
+    }
+
+    fn unplaced(&mut self, value: &Value, why: &'static str) {
+        tracing::debug!(
+            subtype = value["subtype"].as_str(),
+            task = value["task_id"].as_str(),
+            why,
+            "cannot account for Claude Code's background work"
+        );
+        self.unplaced = true;
+        self.settled = false;
+    }
+
+    fn doubt(&mut self, value: &Value) {
+        match value["task_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512)
+        {
+            Some(id) if self.doubted.len() < MAX_TASKS || self.doubted.contains_key(id) => {
+                tracing::debug!(
+                    subtype = value["subtype"].as_str(),
+                    task = id,
+                    "a Claude Code task is in a state the adapter does not know"
+                );
+                let run = value["run_id"]
+                    .as_str()
+                    .or_else(|| value["patch"]["run_id"].as_str())
+                    .filter(|run| run.len() <= 512)
+                    .map(str::to_string);
+                let doubted = self.doubted.entry(id.to_string()).or_default();
+                *doubted = doubted.take().max(run);
+            }
+            _ => self.unplaced(value, "a task in an unknown state"),
+        }
+    }
+
+    /// Coverage lost to an unplaced frame returns once Claude Code is idle
+    /// again, which no foreground work outlives, and its inventory is
+    /// readable and names only tracked work. Paused work may be absent from
+    /// the inventory, but it is not running, and it resumes with a start
+    /// frame the tracker places.
+    fn regain(&mut self) {
+        if self.unplaced
+            && self.settled
+            && self.known
+            && !self.native_running
+            && !self.unreadable
+            && !self.unplaced_listed
+        {
+            tracing::debug!("accounting for Claude Code's background work again");
+            self.unplaced = false;
+        }
     }
 
     fn stale(&self, value: &Value) -> bool {
@@ -170,7 +258,7 @@ impl Background {
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 512)
         else {
-            self.uncertain = true;
+            self.unplaced(value, "a task frame without a task id");
             return false;
         };
         let run = value["run_id"].as_str();
@@ -180,7 +268,7 @@ impl Background {
             || run.is_some_and(|run| run.len() > 512)
             || self.runs.len() >= MAX_RUNS && !self.runs.contains_key(id)
         {
-            self.uncertain = true;
+            self.unplaced(value, "an unreadable run id, or too many runs");
             return false;
         }
         let live = self.lifecycle.contains_key(id);
@@ -237,15 +325,15 @@ impl Background {
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 512)
         else {
-            self.uncertain = true;
+            self.unplaced(value, "a task frame without a task id");
             return;
         };
         if self.lifecycle.len() >= MAX_TASKS && !self.lifecycle.contains_key(id) {
-            self.uncertain = true;
+            self.unplaced(value, "too many tasks");
             return;
         }
         if value["run_id"].as_str().is_some_and(|id| id.len() > 512) {
-            self.uncertain = true;
+            self.unplaced(value, "an unreadable run id");
         }
         let mut task = Task::read(value, listed.then_some(true));
         task.listed = listed;
@@ -254,7 +342,7 @@ impl Background {
             && known
             && !self.lifecycle.contains_key(id)
         {
-            self.uncertain = true;
+            self.unplaced(value, "a finished task started again without a run id");
         }
         if let Some(current) = self.lifecycle.get(id)
             && same_or_unknown_run(&current.run, &task.run)
@@ -276,6 +364,15 @@ impl Background {
             return;
         }
         if let Some(id) = value["task_id"].as_str() {
+            // A doubted run ends with its own terminal frame or a later run's;
+            // an earlier run's end says nothing about it. A frame naming no
+            // run speaks for the task's current run, as everywhere else.
+            let run = value["run_id"].as_str();
+            if self.doubted.get(id).is_some_and(|doubted| {
+                doubted.is_none() || run.is_none() || run >= doubted.as_deref()
+            }) {
+                self.doubted.remove(id);
+            }
             self.lifecycle.remove(id);
             if let Some((_, ended)) = self.runs.get_mut(id) {
                 *ended = End::Finished;
@@ -303,7 +400,10 @@ impl Background {
             || value["type"] == "stream_event" && scheduled(&value["event"]["content_block"])
         {
             // Scheduled work need not appear in the live-task inventory yet.
-            self.uncertain = true;
+            if !self.lost {
+                tracing::debug!("Claude Code scheduled work whose lifetime is not exposed");
+            }
+            self.lost = true;
         }
         if value["type"] == "system" {
             match value["subtype"].as_str() {
@@ -328,7 +428,7 @@ impl Background {
                             .is_some_and(|task| self.terminals.contains(task)) => {}
                 Some("task_notification") => {
                     if !self.stale(value) {
-                        self.uncertain = true;
+                        self.doubt(value);
                     }
                 }
                 Some("task_updated") if terminal(&value["patch"]["status"]) => self.ended(value),
@@ -349,7 +449,7 @@ impl Background {
                         .get("status")
                         .is_some_and(|status| !active(status) && !terminal(status))
                     {
-                        self.uncertain = true;
+                        self.doubt(value);
                     }
                     if known || active(&update["status"]) {
                         self.add(&update, false, false);
@@ -362,22 +462,40 @@ impl Background {
                     {
                         // Positive observations add work. Absence alone does not
                         // prove completion, even in a complete native inventory.
+                        // An entry the tracker rejects may share the id of a
+                        // tracked task, so the id alone does not vouch for it.
+                        let mut unplaced_listed = false;
                         for task in tasks {
+                            let before = std::mem::take(&mut self.unplaced);
                             self.add(task, false, true);
+                            unplaced_listed |= self.unplaced;
+                            self.unplaced |= before;
                         }
+                        self.unplaced_listed = unplaced_listed
+                            || tasks.iter().any(|task| {
+                                task["task_id"]
+                                    .as_str()
+                                    .is_none_or(|id| !self.lifecycle.contains_key(id))
+                            });
+                        self.unreadable = false;
                         self.known = true;
                     } else {
-                        self.uncertain = true;
+                        self.unreadable = true;
+                        self.unplaced(value, "an unreadable inventory");
                     }
                 }
                 Some("session_state_changed") => match value["state"].as_str() {
-                    Some("idle") => self.native_running = false,
+                    Some("idle") => {
+                        self.native_running = false;
+                        self.settled = true;
+                    }
                     Some("running" | "requires_action") => self.native_running = true,
-                    _ => self.uncertain = true,
+                    _ => self.unplaced(value, "an unknown session state"),
                 },
                 _ => {}
             }
         }
+        self.regain();
         self.snapshot(foreground)
     }
 
@@ -400,7 +518,11 @@ impl Background {
                 )
             })
             .collect();
-        if self.uncertain || self.native_running && !foreground {
+        if self.lost
+            || self.unplaced
+            || !self.doubted.is_empty()
+            || self.native_running && !foreground
+        {
             work.push(crate::adapter::session::unknown_background());
         }
         let work = (self.known || !work.is_empty()).then_some(work);

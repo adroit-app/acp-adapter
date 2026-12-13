@@ -705,7 +705,7 @@ impl Claude {
             events.push(AgentEvent::ConfigurationReady { ready: false });
         }
         #[cfg(feature = "v2")]
-        if reported_background {
+        if reported_background && !self.background.reported() {
             events.push(AgentEvent::Background { work: None });
         }
         if ended_something {
