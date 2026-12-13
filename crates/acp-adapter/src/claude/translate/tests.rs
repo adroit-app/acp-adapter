@@ -3651,3 +3651,48 @@ fn an_agent_no_tool_call_the_adapter_showed_names_stays_a_task() {
         "nothing in the stream carries its steps"
     );
 }
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn claude_code_is_asked_for_prompt_suggestions_only_for_a_client_that_offers_them() {
+    for offered in [false, true] {
+        let mut claude = claude();
+        claude.suggest_prompts(offered);
+        let written = claude.started();
+        assert_eq!(written[0]["request"]["subtype"], "initialize");
+        assert_eq!(
+            written[0]["request"].get("promptSuggestions"),
+            offered.then_some(&json!(true)),
+            "offered: {offered}"
+        );
+    }
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_prompt_suggestion_is_the_prompt_suggested_as_its_text() {
+    let mut claude = claude();
+    let events = claude.message(&json!({
+        "type": "prompt_suggestion", "suggestion": "run the tests",
+        "uuid": "u1", "session_id": "s",
+    }));
+    assert_eq!(
+        events,
+        [AgentEvent::Suggested {
+            prompt: vec![ContentBlock::from("run the tests".to_string())],
+        }]
+    );
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_prompt_suggestion_without_text_suggests_nothing() {
+    let mut claude = claude();
+    for suggestion in [json!(""), json!(" \n\t"), Value::Null] {
+        let events = claude.message(&json!({
+            "type": "prompt_suggestion", "suggestion": suggestion,
+            "uuid": "u1", "session_id": "s",
+        }));
+        assert_eq!(events, [], "{suggestion:?}");
+    }
+}

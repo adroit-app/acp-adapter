@@ -173,3 +173,5 @@ setting disables checkpoints; it does not change how the agent runs.
   whether it still runs once its turn ended, so it is not shown as
   background work.
 - `authenticate`: no login runs inside the ACP connection.
+- Prompt suggestions: Codex gives no prediction of the next prompt, so a
+  session suggests none.

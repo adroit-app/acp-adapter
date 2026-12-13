@@ -165,6 +165,10 @@ pub enum AgentEvent {
     TurnUsage {
         usage: agent_client_protocol::v2::schema::Usage,
     },
+    /// The prompt the agent predicts the user sends next, once a turn ended.
+    /// It replaces the one suggested before.
+    #[cfg(feature = "prompt-suggestions")]
+    Suggested { prompt: Vec<ContentBlock> },
     /// The turn in flight ended.
     TurnEnded { stop: StopReason },
     /// The turn in flight failed.

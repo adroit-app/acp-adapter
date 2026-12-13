@@ -228,6 +228,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
             subagents: true,
             compaction: true,
             protocol,
+            ..ClientView::default()
         },
     )
     .with_delivering(TAKES_IN);

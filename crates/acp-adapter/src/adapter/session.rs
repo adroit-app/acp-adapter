@@ -13,6 +13,9 @@ use agent_client_protocol::v1::schema::{
     SessionInfoUpdate, SessionUpdate, StopReason,
 };
 
+#[cfg(feature = "prompt-suggestions")]
+use agent_client_protocol::v1::schema::{PromptSuggestion, PromptSuggestionsUpdate};
+
 use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChangeId, Delivering, Delivery, PromptId, Question,
 };
@@ -37,6 +40,10 @@ pub struct ClientView {
     pub subagents: bool,
     /// The client takes compactions (`clientCapabilities.session.compaction`).
     pub compaction: bool,
+    /// The client offers the prompts the agent suggests
+    /// (`clientCapabilities.session.promptSuggestions`). Only ever set with
+    /// the `prompt-suggestions` feature.
+    pub prompt_suggestions: bool,
     /// The ACP version the client speaks, which decides when a prompt is
     /// answered and whether foreground state is told.
     pub protocol: Protocol,
@@ -272,6 +279,13 @@ pub struct Session {
     /// The config options the agent offers, as they last stood.
     config_options: Vec<SessionConfigOption>,
     configuring: HashSet<ChangeId>,
+    /// Whether the client offers a prompt the agent suggested.
+    #[cfg(feature = "prompt-suggestions")]
+    suggesting: bool,
+    /// The client cancelled since the last turn began: what the agent
+    /// suggests after the cancelled turn is not offered.
+    #[cfg(feature = "prompt-suggestions")]
+    withheld: bool,
 }
 
 impl Session {
@@ -299,6 +313,10 @@ impl Session {
             title: None,
             config_options: Vec::new(),
             configuring: HashSet::new(),
+            #[cfg(feature = "prompt-suggestions")]
+            suggesting: false,
+            #[cfg(feature = "prompt-suggestions")]
+            withheld: false,
         }
     }
 
@@ -496,6 +514,8 @@ impl Session {
             came: self.stamp(),
             given: 0,
         };
+        #[cfg(feature = "prompt-suggestions")]
+        self.unsuggest(&mut effects);
         if self.idle() {
             self.send(prompt, &mut effects);
         } else {
@@ -814,6 +834,11 @@ impl Session {
 
     /// The turn of `prompt`, which the agent has been given, runs.
     fn run(&mut self, prompt: Prompt, effects: &mut Vec<Effect>) {
+        #[cfg(feature = "prompt-suggestions")]
+        {
+            self.unsuggest(effects);
+            self.withheld = false;
+        }
         self.turn = Some(Turn {
             prompt,
             taken: false,
@@ -826,6 +851,36 @@ impl Session {
 
     fn v2(&self) -> bool {
         self.view.protocol == Protocol::V2
+    }
+
+    /// Offers `prompt` as the next prompt, unless a turn runs or a prompt
+    /// waits: the agent suggests after its turn ended, so a suggestion that
+    /// comes then lost the race to the user's next prompt.
+    #[cfg(feature = "prompt-suggestions")]
+    fn suggest(&mut self, prompt: Vec<ContentBlock>, effects: &mut Vec<Effect>) {
+        if !self.view.prompt_suggestions || self.withheld || !self.idle() {
+            return;
+        }
+        self.suggesting = true;
+        effects.push(self.suggestions(vec![PromptSuggestion::new(prompt)]));
+    }
+
+    /// Withdraws the suggestion the client offers, if it offers one.
+    #[cfg(feature = "prompt-suggestions")]
+    fn unsuggest(&mut self, effects: &mut Vec<Effect>) {
+        if std::mem::take(&mut self.suggesting) {
+            effects.push(self.suggestions(Vec::new()));
+        }
+    }
+
+    #[cfg(feature = "prompt-suggestions")]
+    fn suggestions(&self, suggestions: Vec<PromptSuggestion>) -> Effect {
+        Effect::Update {
+            session: self.id.clone(),
+            update: SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(
+                suggestions,
+            )),
+        }
     }
 
     /// v2: the client closed the session (`session/close`). What is held is
@@ -926,6 +981,11 @@ impl Session {
             effects.push(Effect::QueueChanged);
         }
         self.paused = false;
+        #[cfg(feature = "prompt-suggestions")]
+        {
+            self.unsuggest(&mut effects);
+            self.withheld = true;
+        }
         self.interrupt(&mut effects);
         if self.turn.is_none() {
             self.cancel_asks(&mut effects);
@@ -1063,6 +1123,8 @@ impl Session {
                     effects.push(Effect::TurnUsage(usage));
                 }
             }
+            #[cfg(feature = "prompt-suggestions")]
+            AgentEvent::Suggested { prompt } => self.suggest(prompt, &mut effects),
             AgentEvent::TurnEnded { stop } => {
                 let outcome = if self.cancelling {
                     Outcome::Stopped(StopReason::Cancelled)

@@ -262,6 +262,7 @@ fn rig() -> Rig {
                 subagents: true,
                 compaction: true,
                 protocol: Protocol::V2,
+                ..ClientView::default()
             },
         )
         .with_delivering(Delivering {

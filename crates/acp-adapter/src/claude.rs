@@ -527,6 +527,8 @@ impl Backend for ClaudeBackend {
             });
             let mut claude = translate::Claude::new(open.session_id, open.cwd);
             claude.knows(known);
+            #[cfg(feature = "prompt-suggestions")]
+            claude.suggest_prompts(open.prompt_suggestions);
             claude.configure(launch.model.clone(), launch.permission_mode.clone());
             // What the session starts with; Claude Code's own answers
             // update it once it runs.

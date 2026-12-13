@@ -772,6 +772,7 @@ fn v2() -> Session {
             subagents: true,
             compaction: true,
             protocol: Protocol::V2,
+            ..ClientView::default()
         },
     )
 }
@@ -2389,4 +2390,158 @@ fn an_update_only_v2_carries_is_not_told_a_v1_client() {
         update: message_time(),
     });
     assert_eq!(effects, []);
+}
+
+/// A session whose client offers the prompts the agent suggests.
+#[cfg(feature = "prompt-suggestions")]
+fn suggesting() -> Session {
+    Session::new(
+        SessionId::new("s"),
+        ClientView {
+            prompt_suggestions: true,
+            ..ClientView::default()
+        },
+    )
+}
+
+#[cfg(feature = "prompt-suggestions")]
+fn suggested(prompt: &str) -> AgentEvent {
+    AgentEvent::Suggested {
+        prompt: text(prompt),
+    }
+}
+
+/// The suggestion lists the effects tell, each by its prompts' text.
+#[cfg(feature = "prompt-suggestions")]
+fn suggestions(effects: &[Effect]) -> Vec<Vec<String>> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Update {
+                update: SessionUpdate::PromptSuggestionsUpdate(update),
+                ..
+            } => Some(
+                update
+                    .suggestions
+                    .iter()
+                    .map(|suggestion| match &suggestion.prompt[..] {
+                        [ContentBlock::Text(text)] => text.text.clone(),
+                        other => panic!("one text block: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `session` after one turn ran and ended.
+#[cfg(feature = "prompt-suggestions")]
+fn after_a_turn(mut session: Session) -> Session {
+    let first = session.prompt(RequestId(1), submit("hi"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.agent(ended());
+    session
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_suggestion_after_a_turn_ends_is_offered_to_a_client_that_takes_them() {
+    let mut session = after_a_turn(suggesting());
+    let effects = session.agent(suggested("run the tests"));
+    assert_eq!(suggestions(&effects), [["run the tests"]]);
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_suggestion_is_not_told_a_client_that_did_not_ask_for_them() {
+    let mut session = after_a_turn(session());
+    let effects = session.agent(suggested("run the tests"));
+    assert_eq!(effects, []);
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn the_next_prompt_withdraws_the_suggestion() {
+    let mut session = after_a_turn(suggesting());
+    session.agent(suggested("run the tests"));
+    let effects = session.prompt(RequestId(2), submit("something else"));
+    assert_eq!(suggestions(&effects), [Vec::<String>::new()]);
+    let withdrawn = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Update { .. }))
+        .unwrap();
+    let prompted = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Agent(AgentCommand::Prompt { .. })))
+        .unwrap();
+    assert!(withdrawn < prompted, "withdrawn before the turn starts");
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_prompt_withdraws_nothing_when_no_suggestion_is_offered() {
+    let mut session = after_a_turn(suggesting());
+    let effects = session.prompt(RequestId(2), submit("next"));
+    assert_eq!(suggestions(&effects), Vec::<Vec<String>>::new());
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_suggestion_that_comes_after_the_next_prompt_is_dropped() {
+    let mut session = after_a_turn(suggesting());
+    session.prompt(RequestId(2), submit("next"));
+    let effects = session.agent(suggested("run the tests"));
+    assert_eq!(effects, []);
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_suggestion_that_comes_while_a_prompt_waits_is_dropped() {
+    let mut session = suggesting();
+    let first = session.prompt(RequestId(1), submit("hi"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.prompt(RequestId(2), submit("held"));
+    let ended = session.agent(ended());
+    assert_eq!(sent(&ended).len(), 1, "the held prompt runs next");
+    let effects = session.agent(suggested("run the tests"));
+    assert_eq!(effects, []);
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn a_suggestion_that_comes_after_a_cancel_is_dropped_until_the_next_turn() {
+    let mut session = suggesting();
+    let first = session.prompt(RequestId(1), submit("hi"));
+    let (id, _) = sent(&first)[0].clone();
+    session.agent(AgentEvent::Taken { id });
+    session.cancel();
+    session.agent(ended());
+    assert_eq!(
+        suggestions(&session.agent(suggested("run the tests"))),
+        Vec::<Vec<String>>::new(),
+        "the turn was cancelled"
+    );
+    let mut session = after_a_turn(session);
+    assert_eq!(
+        suggestions(&session.agent(suggested("run the tests"))),
+        [["run the tests"]],
+        "the next turn suggests again"
+    );
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[test]
+fn cancelling_withdraws_the_suggestion() {
+    let mut session = after_a_turn(suggesting());
+    session.agent(suggested("run the tests"));
+    let effects = session.cancel();
+    assert_eq!(suggestions(&effects), [Vec::<String>::new()]);
+    assert_eq!(
+        suggestions(&session.cancel()),
+        Vec::<Vec<String>>::new(),
+        "withdrawn once"
+    );
 }

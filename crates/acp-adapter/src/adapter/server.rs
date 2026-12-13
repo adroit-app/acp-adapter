@@ -91,6 +91,10 @@ pub struct Open {
     /// What the client does for the agent on its side, for an agent that
     /// asks the client itself.
     pub client: ClientSide,
+    /// The client offers the prompts the agent suggests, so an agent that
+    /// suggests only when asked is asked to. Only ever set with the
+    /// `prompt-suggestions` feature.
+    pub prompt_suggestions: bool,
 }
 
 /// Tells [`Backend::open`] that the session it opens is no longer wanted:
@@ -856,6 +860,7 @@ impl<B: Backend> State<B> {
                         replay: true,
                         given_up: GivenUp::default(),
                         client: self.client.clone(),
+                        prompt_suggestions: self.view.prompt_suggestions,
                     };
                     self.open(open, Then::Fork(responder))
                 }
@@ -966,6 +971,7 @@ impl<B: Backend> State<B> {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.compaction.is_some()),
+            prompt_suggestions: prompt_suggestions(capabilities.session.as_ref()),
             protocol: Protocol::V1,
         };
         self.client = ClientSide::new(
@@ -1023,6 +1029,7 @@ impl<B: Backend> State<B> {
             replay: false,
             given_up: GivenUp::default(),
             client: self.client.clone(),
+            prompt_suggestions: self.view.prompt_suggestions,
         };
         self.open(open, Then::New(responder))
     }
@@ -1041,6 +1048,7 @@ impl<B: Backend> State<B> {
             replay: true,
             given_up: GivenUp::default(),
             client: self.client.clone(),
+            prompt_suggestions: self.view.prompt_suggestions,
         };
         self.open(open, Then::Load(responder))
     }
@@ -1373,6 +1381,21 @@ fn session_capabilities(info: &AgentInfo) -> SessionCapabilities {
             .then(agent_client_protocol::v1::schema::SessionForkCapabilities::new),
     );
     capabilities
+}
+
+/// Whether a v1 client offers the prompts the agent suggests.
+fn prompt_suggestions(
+    session: Option<&agent_client_protocol::v1::schema::ClientSessionCapabilities>,
+) -> bool {
+    #[cfg(feature = "prompt-suggestions")]
+    {
+        session.is_some_and(|session| session.prompt_suggestions.is_some())
+    }
+    #[cfg(not(feature = "prompt-suggestions"))]
+    {
+        let _ = session;
+        false
+    }
 }
 
 /// The id proposed for a fork. It is never the id a backend would hand out

@@ -86,8 +86,9 @@ As a library (`cargo add acp-adapter`), the adapter is an ACP agent a
 client connects to in-process. The v2 front is behind the `v2` feature,
 which turns on the ACP SDK's unstable v2; without it the library serves v1
 only. `session/set_title` and `session/fork` are behind the `session-title`
-and `session-fork` features in the same way, and a turn's token usage on the
-v2 `state_update` that ends it behind `turn-usage`. The SDK is pinned exactly, so
+and `session-fork` features in the same way, a turn's token usage on the
+v2 `state_update` that ends it behind `turn-usage`, and the agent's
+`prompt_suggestions_update` behind `prompt-suggestions`. The SDK is pinned exactly, so
 moving to a new SDK release moves
 acp-adapter and the programs embedding it together.
 
