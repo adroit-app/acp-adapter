@@ -63,6 +63,14 @@ neither does a turn once Codex refused to be steered: those prompts, and a
 prompt that names a built-in operation, run as the next turns, in the order
 they came. Codex gives back no prompt it was sent.
 
+A prompt's [context](acp-extensions.md#context-with-a-prompt) reaches Codex
+with the prompt, as context of the client's own, which Codex gives the
+model as a developer message rather than the user's; a loaded or forked
+thread does not show it. Each prompt's context is given anew, even when it
+repeats, and a prompt without context withdraws what the one before gave,
+though the model has already read it. A prompt that names a built-in
+operation is given none.
+
 ## What the client sees
 
 - The agent's text and the reasoning summaries Codex writes, as they

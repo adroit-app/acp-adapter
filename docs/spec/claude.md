@@ -53,6 +53,11 @@ A subagent's tools do not count: what the turn takes in goes to the turn
 itself. A prompt given to Claude Code and not yet taken in can be withdrawn
 or delivered otherwise; one it already took in stays.
 
+A prompt's [context](acp-extensions.md#context-with-a-prompt) reaches
+Claude Code in the same user message, after the prompt, each item as a
+system reminder of the kind Claude Code adds itself. A loaded or forked
+conversation does not replay it as the user's.
+
 ## What the client sees
 
 - The agent's text and the thinking it writes out, as they stream. Thinking

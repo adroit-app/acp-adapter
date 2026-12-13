@@ -250,6 +250,7 @@ struct Tool {
 struct Handed {
     id: PromptId,
     prompt: Vec<ContentBlock>,
+    context: Vec<String>,
     /// Whether it is being steered into the turn; otherwise it waits for the
     /// turn to end, and runs as the next.
     steering: bool,
@@ -549,7 +550,17 @@ impl Codex {
     pub fn command(&mut self, command: AgentCommand) -> Step {
         let mut step = Step::default();
         match command {
-            AgentCommand::Prompt { id, prompt } | AgentCommand::Deliver { id, prompt, .. } => {
+            AgentCommand::Prompt {
+                id,
+                prompt,
+                context,
+            }
+            | AgentCommand::Deliver {
+                id,
+                prompt,
+                context,
+                ..
+            } => {
                 if self.phase == Phase::Gone {
                     step.events.push(AgentEvent::TurnFailed {
                         error: "Codex's app server has ended".into(),
@@ -557,11 +568,11 @@ impl Codex {
                     return step;
                 }
                 if self.in_turn || self.sending.is_some() {
-                    self.hand(id, prompt, &mut step);
+                    self.hand(id, prompt, context, &mut step);
                 } else {
                     self.signed_out = false;
                     self.by_itself = None;
-                    self.start_turn(id, prompt, &mut step);
+                    self.start_turn(id, prompt, context, &mut step);
                 }
             }
             AgentCommand::Interrupt => {
@@ -716,17 +727,23 @@ impl Codex {
     }
 
     /// Runs `prompt` as a turn of its own.
-    fn start_turn(&mut self, id: PromptId, prompt: Vec<ContentBlock>, step: &mut Step) {
+    fn start_turn(
+        &mut self,
+        id: PromptId,
+        prompt: Vec<ContentBlock>,
+        context: Vec<String>,
+        step: &mut Step,
+    ) {
         let (method, params, steerable) = match self.turn_input(&prompt) {
-            Ok(input) => (
-                "turn/start",
-                self.chosen(json!({
+            Ok(input) => {
+                let mut params = self.chosen(json!({
                     "threadId": self.thread,
                     "input": input,
                     "clientUserMessageId": id.0,
-                })),
-                true,
-            ),
+                }));
+                Self::give_context(&mut params, &id, &context);
+                ("turn/start", params, true)
+            }
             Err((method, params)) => (method, params, false),
         };
         self.sending = Some(id.clone());
@@ -737,10 +754,17 @@ impl Codex {
 
     /// Takes `prompt`, handed while a turn runs, into that turn when Codex
     /// can be steered with it; otherwise it runs once the turn ends.
-    fn hand(&mut self, id: PromptId, prompt: Vec<ContentBlock>, step: &mut Step) {
+    fn hand(
+        &mut self,
+        id: PromptId,
+        prompt: Vec<ContentBlock>,
+        context: Vec<String>,
+        step: &mut Step,
+    ) {
         self.handed.push_back(Handed {
             id,
             prompt,
+            context,
             steering: false,
         });
         self.steer(step);
@@ -762,15 +786,40 @@ impl Codex {
             };
             let id = self.handed[index].id.clone();
             self.handed[index].steering = true;
-            let params = json!({
+            let mut params = json!({
                 "threadId": self.thread,
                 "expectedTurnId": turn,
                 "input": input,
                 "clientUserMessageId": id.0,
             });
+            Self::give_context(&mut params, &id, &self.handed[index].context);
             let request = self.request(Call::Steer(id), "turn/steer", params);
             step.send.push(request);
         }
+    }
+
+    /// Gives Codex `context` with the input `params` send, as application
+    /// context: Codex tells it the model as a developer message, which its
+    /// thread never shows as the user's.
+    ///
+    /// Codex keeps the context a thread was last given, across a resume too,
+    /// and tells the model only what changed under a key. So each item is
+    /// keyed by the prompt it came with, which no earlier prompt shares even
+    /// across a resume, and padded so Codex, ordering by key, keeps the order
+    /// it was given in; and every prompt without context clears it, since
+    /// the adapter cannot know what Codex kept.
+    fn give_context(params: &mut Value, prompt: &PromptId, context: &[String]) {
+        let given: serde_json::Map<_, _> = context
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                (
+                    format!("context_{}_{index:010}", prompt.0),
+                    json!({ "kind": "application", "value": item }),
+                )
+            })
+            .collect();
+        params["additionalContext"] = Value::Object(given);
     }
 
     /// Codex took `id`, steered into the turn in flight.
@@ -812,7 +861,7 @@ impl Codex {
             && let Some(handed) = self.handed.pop_front()
         {
             self.by_itself = Some(handed.id.clone());
-            self.start_turn(handed.id, handed.prompt, step);
+            self.start_turn(handed.id, handed.prompt, handed.context, step);
         }
     }
 

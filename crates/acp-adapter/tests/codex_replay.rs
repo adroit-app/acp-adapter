@@ -88,6 +88,7 @@ fn prompted() -> Codex {
     let step = codex.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
+        context: Vec::new(),
     });
     assert_eq!(
         step.send[0]["id"], 5,
@@ -161,6 +162,7 @@ fn a_prompt_delivered_while_the_turn_runs_is_steered_into_it() {
                 prompt: vec![ContentBlock::from(
                     "Reply with the single word BANANA.".to_string(),
                 )],
+                context: Vec::new(),
             });
             assert_eq!(step.send[0]["method"], "turn/steer");
             assert_eq!(

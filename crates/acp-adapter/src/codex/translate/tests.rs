@@ -28,6 +28,7 @@ fn prompt(codex: &mut Codex, id: &str, text: &str) -> Step {
     codex.command(AgentCommand::Prompt {
         id: PromptId(id.into()),
         prompt: vec![ContentBlock::from(text.to_string())],
+        context: Vec::new(),
     })
 }
 
@@ -153,6 +154,7 @@ fn a_prompt_is_a_turn_on_the_thread_under_the_prompt_s_id() {
                 "threadId": "thr-1",
                 "input": [{ "type": "text", "text": "Fix the test", "text_elements": [] }],
                 "clientUserMessageId": "p1",
+                "additionalContext": {},
             },
         })]
     );
@@ -362,6 +364,7 @@ fn sent_input(prompt: Vec<ContentBlock>) -> Value {
     let step = codex.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt,
+        context: Vec::new(),
     });
     step.send[0]["params"]["input"].clone()
 }
@@ -1216,6 +1219,7 @@ fn a_prompt_handed_during_the_turn_steers_it() {
                 "expectedTurnId": "t1",
                 "input": [{ "type": "text", "text": "also this", "text_elements": [] }],
                 "clientUserMessageId": "p2",
+                "additionalContext": {},
             },
         })]
     );
@@ -1804,5 +1808,125 @@ fn a_full_context_window_is_not_counted_as_tokens_the_turn_spent() {
         usage,
         json!({ "totalTokens": 1_500, "inputTokens": 1_350, "outputTokens": 150,
             "thoughtTokens": 0, "cachedReadTokens": 0 })
+    );
+}
+
+// A prompt's context reaches Codex as application context, which Codex gives
+// the model as a developer message and never shows as the user's.
+
+/// The request `step` sends by `method`.
+fn sent_request<'a>(step: &'a Step, method: &str) -> &'a Value {
+    step.send
+        .iter()
+        .find(|sent| sent["method"] == method)
+        .unwrap_or_else(|| panic!("{method} in {:?}", step.send))
+}
+
+/// Runs `step`'s turn to its end.
+fn run_through(codex: &mut Codex, step: &Step, turn: &str) {
+    let id = sent_request(step, "turn/start")["id"].clone();
+    codex.message(&json!({ "id": id, "result": { "turn": { "id": turn } } }));
+    completed(codex, turn);
+}
+
+fn with_context(codex: &mut Codex, id: &str, text: &str, context: &[&str]) -> Step {
+    codex.command(AgentCommand::Prompt {
+        id: PromptId(id.into()),
+        prompt: vec![ContentBlock::from(text.to_string())],
+        context: context.iter().map(|item| item.to_string()).collect(),
+    })
+}
+
+#[test]
+fn a_prompt_s_context_starts_its_turn_as_application_context_apart_from_the_input() {
+    let (mut codex, _) = opened(start());
+    let step = with_context(
+        &mut codex,
+        "p1",
+        "hi",
+        &["The timeline is empty.", "Name: work"],
+    );
+    let params = &step.send[0]["params"];
+    assert_eq!(step.send[0]["method"], "turn/start");
+    assert_eq!(
+        params["input"],
+        json!([{ "type": "text", "text": "hi", "text_elements": [] }])
+    );
+    assert_eq!(
+        params["additionalContext"],
+        json!({
+            "context_p1_0000000000": { "kind": "application", "value": "The timeline is empty." },
+            "context_p1_0000000001": { "kind": "application", "value": "Name: work" },
+        })
+    );
+}
+
+#[test]
+fn each_prompt_s_context_is_given_anew_even_when_it_repeats() {
+    let (mut codex, _) = opened(start());
+    let first = with_context(&mut codex, "p1", "hi", &["Plan first."]);
+    run_through(&mut codex, &first, "t1");
+    let step = with_context(&mut codex, "p2", "go on", &["Plan first."]);
+    assert_eq!(
+        sent_request(&step, "turn/start")["params"]["additionalContext"],
+        json!({ "context_p2_0000000000": { "kind": "application", "value": "Plan first." } })
+    );
+}
+
+#[test]
+fn a_prompt_without_context_after_one_with_it_clears_codex_s_context() {
+    let (mut codex, _) = opened(start());
+    let first = with_context(&mut codex, "p1", "hi", &["Plan first."]);
+    run_through(&mut codex, &first, "t1");
+    let cleared = prompt(&mut codex, "p2", "go on");
+    assert_eq!(
+        sent_request(&cleared, "turn/start")["params"]["additionalContext"],
+        json!({})
+    );
+    run_through(&mut codex, &cleared, "t2");
+    let plain = prompt(&mut codex, "p3", "and on");
+    assert_eq!(
+        sent_request(&plain, "turn/start")["params"]["additionalContext"],
+        json!({}),
+        "a clear Codex refused, or one from before a resume, is not taken for done"
+    );
+}
+
+#[test]
+fn a_prompt_without_context_clears_what_codex_kept_from_before_a_resume() {
+    let (mut codex, _) = opened(start());
+    let plain = prompt(&mut codex, "p1", "hi");
+    assert_eq!(
+        sent_request(&plain, "turn/start")["params"]["additionalContext"],
+        json!({})
+    );
+}
+
+#[test]
+fn codex_orders_a_prompt_s_context_as_the_client_gave_it() {
+    let (mut codex, _) = opened(start());
+    let items: Vec<String> = (1..=11).map(|n| format!("item {n}")).collect();
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let step = with_context(&mut codex, "p1", "hi", &items);
+    // Codex keeps application context in a map ordered by key.
+    let given: std::collections::BTreeMap<String, Value> = serde_json::from_value(
+        sent_request(&step, "turn/start")["params"]["additionalContext"].clone(),
+    )
+    .unwrap();
+    let values: Vec<&str> = given
+        .values()
+        .map(|item| item["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, items);
+}
+
+#[test]
+fn a_prompt_steered_into_the_turn_takes_its_context() {
+    let mut codex = running();
+    let step = with_context(&mut codex, "p2", "also this", &["Plan first."]);
+    assert_eq!(step.send[0]["method"], "turn/steer");
+    assert_eq!(
+        sent_request(&step, "turn/steer")["params"]["additionalContext"],
+        json!({ "context_p2_0000000000": { "kind": "application", "value": "Plan first." } })
     );
 }

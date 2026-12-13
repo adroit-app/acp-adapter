@@ -90,7 +90,7 @@ impl Backend for Forking {
         let (events, received) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
-                if let AgentCommand::Prompt { id, prompt } = command {
+                if let AgentCommand::Prompt { id, prompt, .. } = command {
                     let _ = events.send(AgentEvent::Taken { id });
                     let text = match &prompt[0] {
                         ContentBlock::Text(text) => text.text.clone(),

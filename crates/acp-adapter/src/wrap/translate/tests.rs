@@ -37,6 +37,7 @@ fn prompted() -> Translation {
     translation.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("hi".to_string())],
+        context: Vec::new(),
     });
     translation
 }
@@ -388,6 +389,7 @@ fn a_prompt_is_taken_as_it_is_sent_and_its_turn_ends_as_the_agent_answers() {
     let step = translation.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("hi".to_string())],
+        context: Vec::new(),
     });
     assert_eq!(step.send[0]["method"], "session/prompt");
     assert_eq!(step.send[0]["params"]["sessionId"], "s1");
@@ -421,6 +423,7 @@ fn a_turn_refused_for_a_sign_in_needs_one_and_any_other_error_fails_it() {
     translation.command(AgentCommand::Prompt {
         id: PromptId("p2".into()),
         prompt: Vec::new(),
+        context: Vec::new(),
     });
     let step = translation.message(&json!({ "jsonrpc": "2.0", "id": 3,
         "error": { "code": -32603, "message": "Internal error", "data": "overloaded" } }));
@@ -439,6 +442,7 @@ fn a_prompt_sent_once_the_agent_ended_fails_its_turn_without_asking_it() {
     let step = translation.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("hi".to_string())],
+        context: Vec::new(),
     });
     assert!(step.send.is_empty());
     assert_eq!(
@@ -989,4 +993,18 @@ fn a_native_form_is_carried_with_its_schema_and_answered_under_its_request_id() 
     });
     assert_eq!(step.send[0]["id"], "form-1");
     assert_eq!(step.send[0]["result"]["content"]["port"], 443);
+}
+
+#[test]
+fn a_prompt_s_context_is_not_sent_as_the_agent_would_replay_it_as_the_user_s() {
+    let mut translation = open();
+    let step = translation.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("hi".to_string())],
+        context: vec!["Plan first.".into()],
+    });
+    assert_eq!(
+        step.send[0]["params"]["prompt"],
+        json!([{ "type": "text", "text": "hi" }])
+    );
 }

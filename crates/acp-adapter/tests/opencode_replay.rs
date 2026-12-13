@@ -151,6 +151,7 @@ fn a_new_session_switched_to_plan_and_back_then_a_turn_then_closed() {
                 prompt: vec![ContentBlock::from(
                     "Reply with the single word: pong".to_string(),
                 )],
+                context: Vec::new(),
             });
             lines(&prompted, &mut records);
         }

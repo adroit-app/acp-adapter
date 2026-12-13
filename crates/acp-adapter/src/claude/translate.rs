@@ -545,12 +545,17 @@ impl Claude {
     /// What to tell Claude Code for `command`.
     pub fn command(&mut self, command: AgentCommand) -> Vec<ToClaude> {
         match command {
-            AgentCommand::Prompt { id, prompt } => self.write_prompt(id, &prompt, None),
+            AgentCommand::Prompt {
+                id,
+                prompt,
+                context,
+            } => self.write_prompt(id, &prompt, &context, None),
             AgentCommand::Deliver {
                 id,
                 prompt,
                 delivery,
-            } => self.write_prompt(id, &prompt, Some(delivery)),
+                context,
+            } => self.write_prompt(id, &prompt, &context, Some(delivery)),
             AgentCommand::Interrupt => vec![ToClaude::Interrupt],
             AgentCommand::Withdraw { ids } => ids
                 .into_iter()
@@ -635,11 +640,14 @@ impl Claude {
         &mut self,
         id: PromptId,
         prompt: &[ContentBlock],
+        context: &[String],
         delivery: Option<Delivery>,
     ) -> Vec<ToClaude> {
+        let mut content = user_content(prompt);
+        content.extend(context.iter().map(|item| reminder(item)));
         let mut message = json!({
             "type": "user",
-            "message": { "role": "user", "content": user_content(prompt) },
+            "message": { "role": "user", "content": content },
             "parent_tool_use_id": null,
             "uuid": id.0,
         });
@@ -1932,6 +1940,12 @@ pub(crate) fn millis(time: &str) -> Option<u64> {
     let days = era * 146_097 + day_of_era - 719_468;
     let total = ((days * 24 + hour) * 60 + minute) * 60 + second;
     u64::try_from(total * 1000 + millis).ok()
+}
+
+/// Text that is not the user's, as Claude Code itself adds it to a user
+/// message: the transcript keeps it, and it is never replayed as the user's.
+fn reminder(text: &str) -> Value {
+    json!({ "type": "text", "text": format!("<system-reminder>\n{text}\n</system-reminder>") })
 }
 
 /// A prompt's content as Claude Code's user message content.

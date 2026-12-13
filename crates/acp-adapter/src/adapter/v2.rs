@@ -892,7 +892,7 @@ impl<B: Backend> State<B> {
                 _ => None,
             })
             .collect();
-        let mut meta = revision_meta(self.backend.delivering());
+        let mut meta = revision_meta(self.backend.delivering(), self.backend.takes_context());
         if self.backend.supports_permissions() {
             meta["acpAdapter"]
                 .as_object_mut()
@@ -1385,6 +1385,13 @@ impl<B: Backend> State<B> {
                     .respond_with_error(crate::acp::Error::invalid_params().data(error));
             }
         };
+        let context = match meta.context {
+            Ok(context) => context,
+            Err(error) => {
+                return responder
+                    .respond_with_error(crate::acp::Error::invalid_params().data(error));
+            }
+        };
         let request_id = RequestId(self.next_request);
         self.next_request += 1;
         self.prompts.insert(request_id, responder);
@@ -1392,6 +1399,7 @@ impl<B: Backend> State<B> {
             prompt: prompt_v1(&request.prompt),
             key: request.idempotency_key.map(|key| key.as_ref().to_string()),
             delivery,
+            context,
         };
         self.with_session(&id, |session| session.prompt(request_id, submit));
         Ok(())

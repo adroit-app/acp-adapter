@@ -9,6 +9,7 @@ fn prompt(claude: &mut Claude, id: &str, text: &str) -> Vec<ToClaude> {
     claude.command(AgentCommand::Prompt {
         id: PromptId(id.into()),
         prompt: vec![ContentBlock::from(text.to_string())],
+        context: Vec::new(),
     })
 }
 
@@ -37,6 +38,65 @@ fn a_prompt_is_written_as_a_user_message_under_its_id() {
 }
 
 #[test]
+fn a_prompt_s_context_follows_its_content_as_system_reminders_in_the_same_message() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("fix it".to_string())],
+        context: vec!["The timeline is empty.".into(), "Name: work".into()],
+    });
+    assert_eq!(
+        written_text(&written),
+        [
+            json!({ "type": "text", "text": "fix it" }),
+            json!({ "type": "text", "text": "<system-reminder>\nThe timeline is empty.\n</system-reminder>" }),
+            json!({ "type": "text", "text": "<system-reminder>\nName: work\n</system-reminder>" }),
+        ]
+    );
+}
+
+#[test]
+fn a_prompt_delivered_during_a_turn_takes_its_context_too() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Deliver {
+        id: PromptId("p2".into()),
+        prompt: vec![ContentBlock::from("also".to_string())],
+        delivery: Delivery::Next,
+        context: vec!["Plan first.".into()],
+    });
+    assert_eq!(
+        written_text(&written)[1],
+        json!({ "type": "text", "text": "<system-reminder>\nPlan first.\n</system-reminder>" })
+    );
+}
+
+#[test]
+fn a_prompt_s_context_is_not_replayed_as_the_user_s_words() {
+    let mut claude = claude();
+    let written = claude.command(AgentCommand::Prompt {
+        id: PromptId("u1".into()),
+        prompt: vec![ContentBlock::from("fix it".to_string())],
+        context: vec!["The timeline is empty.".into()],
+    });
+    let ToClaude::Write(message) = &written[0] else {
+        panic!("written")
+    };
+    let history = crate::claude::transcript::read(
+        &SessionId::new("s"),
+        std::path::Path::new("/work"),
+        &message.to_string(),
+    );
+    let said: Vec<_> = history
+        .updates()
+        .filter_map(|(_, update)| match update {
+            SessionUpdate::UserMessageChunk(chunk) => Some(chunk.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, [ContentBlock::from("fix it".to_string())]);
+}
+
+#[test]
 fn an_image_in_a_prompt_goes_as_a_base64_image_block() {
     let mut claude = claude();
     let written = claude.command(AgentCommand::Prompt {
@@ -44,6 +104,7 @@ fn an_image_in_a_prompt_goes_as_a_base64_image_block() {
         prompt: vec![ContentBlock::Image(
             crate::acp::v1::schema::ImageContent::new("iVBOR", "image/png"),
         )],
+        context: Vec::new(),
     });
     let ToClaude::Write(message) = &written[0] else {
         panic!("written")
@@ -844,6 +905,7 @@ fn a_prompt_delivered_during_a_turn_is_written_with_its_priority() {
             id: PromptId(priority.into()),
             prompt: vec![ContentBlock::from("also".to_string())],
             delivery,
+            context: Vec::new(),
         });
         let [ToClaude::Write(message)] = written.as_slice() else {
             panic!("written")
@@ -1099,6 +1161,7 @@ fn a_linked_file_is_mentioned_the_way_claude_code_mentions_files() {
                 "file:///work/my%20notes.md",
             )),
         ],
+        context: Vec::new(),
     });
     let content = written_text(&written);
     assert_eq!(
@@ -1120,6 +1183,7 @@ fn a_link_that_is_not_a_file_is_written_as_a_link() {
         prompt: vec![ContentBlock::ResourceLink(
             crate::acp::v1::schema::ResourceLink::new("spec", "https://example.com/spec"),
         )],
+        context: Vec::new(),
     });
     assert_eq!(
         written_text(&written)[0],
@@ -1142,6 +1206,7 @@ fn an_embedded_file_goes_as_its_text_under_its_path() {
                 ),
             ),
         )],
+        context: Vec::new(),
     });
     assert_eq!(
         written_text(&written)[0],

@@ -64,7 +64,7 @@ impl Backend for Questions {
         let answered = self.answered.clone();
         tokio::spawn(async move {
             while let Some(command) = commanded.recv().await {
-                if let AgentCommand::Prompt { id, prompt } = command {
+                if let AgentCommand::Prompt { id, prompt, .. } = command {
                     let text = match &prompt[0] {
                         acp_adapter::acp::v1::schema::ContentBlock::Text(t) => t.text.clone(),
                         _ => unreachable!(),

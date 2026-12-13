@@ -876,6 +876,7 @@ mod tests {
                 .send(AgentCommand::Prompt {
                     id: crate::adapter::PromptId(id.into()),
                     prompt: Vec::new(),
+                    context: Vec::new(),
                 })
                 .unwrap();
             assert_eq!(

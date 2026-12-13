@@ -171,5 +171,7 @@ is refused as not found.
 - `session/set_title`; the agent's title still reaches the client.
 - Audio in prompts, and MCP servers over HTTP or SSE.
 - An agent that speaks only ACP v2.
+- A prompt's [context](acp-extensions.md#context-with-a-prompt): ACP has
+  no place for text the agent would not replay as the user's message.
 - Requests the agent makes of the client other than permissions, form
   elicitations, files and terminals.

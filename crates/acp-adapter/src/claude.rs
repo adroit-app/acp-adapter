@@ -182,6 +182,13 @@ impl Backend for ClaudeBackend {
         }
     }
 
+    /// As `<system-reminder>` text in the user turn, as Claude Code adds its
+    /// own, which a replay of its transcript leaves out of the user's
+    /// messages.
+    fn takes_context(&self) -> bool {
+        true
+    }
+
     fn supports_permissions(&self) -> bool {
         true
     }
@@ -573,4 +580,15 @@ async fn find_transcript(
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_code_takes_a_prompt_s_context() {
+        let backend = ClaudeBackend::new(ClaudeConfig::new(vec!["/bin/helper".into()]));
+        assert!(backend.takes_context());
+    }
 }

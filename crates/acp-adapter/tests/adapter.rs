@@ -52,6 +52,8 @@ struct Scripted {
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// What the agent does with a prompt sent during a turn.
     delivering: Delivering,
+    /// Whether the agent takes a prompt's context.
+    context: bool,
     /// The prompts the agent gave back, so a test sees them recalled.
     given_back: Arc<Mutex<Vec<PromptId>>>,
     /// Whether each session opened was to suggest prompts, in order.
@@ -77,6 +79,10 @@ impl Drop for Stalled {
 impl Backend for Scripted {
     fn delivering(&self) -> Delivering {
         self.delivering
+    }
+
+    fn takes_context(&self) -> bool {
+        self.context
     }
 
     fn info(&self) -> AgentInfo {
@@ -176,16 +182,25 @@ impl Backend for Scripted {
             let mut handed: Vec<PromptId> = Vec::new();
             while let Some(command) = commanded.recv().await {
                 match command {
-                    AgentCommand::Prompt { id, prompt } => {
+                    AgentCommand::Prompt {
+                        id,
+                        prompt,
+                        context,
+                    } => {
                         let _ = events.send(AgentEvent::Taken { id });
                         let text = match &prompt[0] {
                             ContentBlock::Text(text) => text.text.clone(),
                             _ => String::new(),
                         };
+                        let echo = if context.is_empty() {
+                            format!("echo: {text}")
+                        } else {
+                            format!("echo: {text} with {}", context.join(", "))
+                        };
                         let _ = events.send(AgentEvent::Update {
                             session: session.clone(),
                             update: SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                format!("echo: {text}").into(),
+                                echo.into(),
                             )),
                         });
                         if text == "compact" {
@@ -351,6 +366,7 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             delivering: Delivering::HOLD,
             given_back: Arc::default(),
             suggesting: Arc::default(),
+            context: false,
         },
         finish,
     )
@@ -700,6 +716,107 @@ async fn initialize_tells_the_deliveries_the_agent_honours() {
             meta["acpAdapter"]["delivery"],
             serde_json::json!({ "now": "next", "next": "next", "recall": false })
         );
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
+#[tokio::test]
+async fn initialize_tells_whether_the_agent_takes_a_prompt_s_context() {
+    for context in [true, false] {
+        let (mut backend, _) = scripted(false);
+        backend.context = context;
+        let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+            let initialized = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let meta = initialized.meta.expect("acp-adapter's meta");
+            assert_eq!(
+                meta["acpAdapter"].get("context"),
+                context.then_some(&serde_json::json!(1)),
+            );
+            Ok(())
+        });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_s_context_reaches_the_agent_and_is_not_told_as_the_user_s_message() {
+    let (mut backend, _) = scripted(false);
+    backend.context = true;
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                seen.lock().unwrap().push(notification);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            let meta: acp_adapter::acp::v1::schema::Meta = serde_json::from_value(
+                serde_json::json!({ "acpAdapter": { "context": ["Plan first.", ""] } }),
+            )
+            .unwrap();
+            cx.send_request(
+                PromptRequest::new(session.session_id, vec!["hello".into()]).meta(meta),
+            )
+            .block_task()
+            .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let updates = updates.lock().unwrap();
+    assert_eq!(texts(&updates), ["echo: hello with Plan first."]);
+    assert!(
+        !updates
+            .iter()
+            .any(|notification| matches!(notification.update, SessionUpdate::UserMessageChunk(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_whose_context_is_not_a_list_of_text_is_rejected_as_invalid() {
+    let (mut backend, _) = scripted(false);
+    backend.context = true;
+    let client = Client.v1().connect_with(Adapter::new(backend), async |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new("/tmp"))
+            .block_task()
+            .await?;
+        let meta: acp_adapter::acp::v1::schema::Meta = serde_json::from_value(
+            serde_json::json!({ "acpAdapter": { "context": "a reminder" } }),
+        )
+        .unwrap();
+        let error = cx
+            .send_request(PromptRequest::new(session.session_id, vec!["hi".into()]).meta(meta))
+            .block_task()
+            .await
+            .expect_err("a context that is not a list");
+        assert_eq!(error.code, acp_adapter::acp::Error::invalid_params().code);
         Ok(())
     });
     tokio::time::timeout(TIMEOUT, client)

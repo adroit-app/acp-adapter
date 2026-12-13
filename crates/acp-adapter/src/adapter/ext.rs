@@ -6,6 +6,9 @@
 //!   a turn runs reaches the agent: `now`, `next` or `later`, the default.
 //! - `_meta.acpAdapter.delivery` in `initialize`: which deliveries the agent
 //!   honours, and whether it gives back a prompt it was delivered.
+//! - `_meta.acpAdapter.context` on `session/prompt`: text the agent is given
+//!   with the prompt that is not the user's message; in `initialize`, `1`
+//!   when the agent honours it.
 //! - `_acp-adapter/queue/list`, `_acp-adapter/queue/remove` and
 //!   `_acp-adapter/queue/deliver`: the prompts queued while a turn runs,
 //!   removing one, and changing how one is delivered.
@@ -31,12 +34,19 @@ pub const META: &str = "acpAdapter";
 /// an agent honours in `initialize`.
 pub const DELIVERY: &str = "delivery";
 
+/// The `_meta.acpAdapter` key of a prompt's context, and of whether the agent
+/// honours it in `initialize`.
+pub const CONTEXT: &str = "context";
+
 /// What a prompt's `_meta` asks of acp-adapter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PromptMeta {
     pub key: Option<String>,
     /// How it is delivered, or why the delivery asked for is not one.
     pub delivery: Result<Delivery, String>,
+    /// The text the agent is given with the prompt that is not the user's,
+    /// without empty items, or why the context sent is not one.
+    pub context: Result<Vec<String>, String>,
 }
 
 impl PromptMeta {
@@ -47,6 +57,7 @@ impl PromptMeta {
             return Self {
                 key: None,
                 delivery: Ok(Delivery::default()),
+                context: Ok(Vec::new()),
             };
         };
         let key = meta.get(IDEMPOTENCY_KEY).and_then(|key| match key {
@@ -60,7 +71,22 @@ impl PromptMeta {
                 format!("a delivery is \"now\", \"next\" or \"later\", not {delivery}")
             }),
         };
-        Self { key, delivery }
+        let context = match meta.get(META).and_then(|ours| ours.get(CONTEXT)) {
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(context) => serde_json::from_value::<Vec<String>>(context.clone())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|item| !item.trim().is_empty())
+                        .collect()
+                })
+                .map_err(|_| format!("a context is a list of strings, not {context}")),
+        };
+        Self {
+            key,
+            delivery,
+            context,
+        }
     }
 }
 
@@ -246,7 +272,8 @@ mod tests {
             PromptMeta::read(None),
             PromptMeta {
                 key: None,
-                delivery: Ok(Delivery::Later)
+                delivery: Ok(Delivery::Later),
+                context: Ok(Vec::new()),
             }
         );
     }
@@ -260,7 +287,8 @@ mod tests {
             read,
             PromptMeta {
                 key: Some("k1".into()),
-                delivery: Ok(Delivery::Now)
+                delivery: Ok(Delivery::Now),
+                context: Ok(Vec::new()),
             }
         );
     }
@@ -277,6 +305,37 @@ mod tests {
         assert_eq!(read(json!("next")), Ok(Delivery::Next));
         assert!(read(json!("soon")).is_err());
         assert!(read(json!(true)).is_err());
+    }
+
+    #[test]
+    fn a_prompt_without_context_has_none() {
+        assert_eq!(PromptMeta::read(None).context, Ok(Vec::new()));
+        let read = |context| {
+            PromptMeta::read(Some(&meta(json!({ "acpAdapter": { "context": context } })))).context
+        };
+        assert_eq!(read(json!(null)), Ok(Vec::new()));
+        assert_eq!(read(json!([])), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_context_is_read_in_order_and_its_empty_items_are_skipped() {
+        let read = PromptMeta::read(Some(&meta(json!({
+            "acpAdapter": { "context": ["The timeline is empty.", "", "  \n", "Name: work"] }
+        }))));
+        assert_eq!(
+            read.context,
+            Ok(vec!["The timeline is empty.".into(), "Name: work".into()])
+        );
+    }
+
+    #[test]
+    fn a_context_that_is_not_a_list_of_text_is_kept_to_be_rejected() {
+        let read = |context| {
+            PromptMeta::read(Some(&meta(json!({ "acpAdapter": { "context": context } })))).context
+        };
+        assert!(read(json!("a reminder")).is_err());
+        assert!(read(json!(["a reminder", 7])).is_err());
+        assert!(read(json!({ "text": "a reminder" })).is_err());
     }
 
     #[test]

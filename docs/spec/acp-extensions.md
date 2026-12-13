@@ -10,6 +10,7 @@ use.
 | Prompts held during a turn | served | v2's own held prompts |
 | `_meta.idempotencyKey` | served | v2's own `idempotencyKey` |
 | `_meta.acpAdapter.delivery` | served | served |
+| `_meta.acpAdapter.context` | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
@@ -189,6 +190,31 @@ again when their work is still waiting.
   as [Prompts during a turn](#prompts-during-a-turn) says: `"now"`,
   `"next"` or `"later"`. Absent or null means `"later"`; any other value is
   rejected with `-32602`. On an idle session every prompt runs at once.
+- `acpAdapter.context`: text for the agent that is not the user's message,
+  as [Context with a prompt](#context-with-a-prompt) says.
+
+## Context with a prompt
+
+A prompt may carry text for the agent that the user did not write, such as
+a reminder or the state of the host, in `_meta.acpAdapter.context`: a list
+of strings the agent is given after the prompt's own content.
+
+```json
+{ "_meta": { "acpAdapter": { "context": ["The task timeline is empty: record your plan there."] } } }
+```
+
+The context is never the user's message: it is not told as one while the
+prompt runs, not replayed among the user's messages when the session is
+loaded, resumed or forked, and not listed with the queued prompts. A prompt
+held or queued during a turn keeps its context, and the agent is given it
+with the prompt whenever the prompt reaches it.
+
+An agent that is given context says so in `initialize`, with
+`_meta.acpAdapter.context: 1`; each agent's page says how it is given. An
+agent that is not, because it has no way to keep the context out of the
+user's messages, is given the prompt without it. Absent or null means no
+context, empty or blank items are skipped, and any value other than a list
+of strings is rejected with `-32602`.
 
 ## `_acp-adapter/queue/list`
 

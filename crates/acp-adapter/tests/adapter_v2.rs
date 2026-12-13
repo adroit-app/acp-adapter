@@ -366,7 +366,7 @@ impl Backend for Scripted {
                     });
                     continue;
                 }
-                if let AgentCommand::Prompt { id, prompt } = command {
+                if let AgentCommand::Prompt { id, prompt, .. } = command {
                     let _ = events.send(AgentEvent::Taken { id: id.clone() });
                     let text = match &prompt[0] {
                         ContentBlock::Text(text) => text.text.clone(),
@@ -2918,4 +2918,38 @@ async fn a_suggested_prompt_is_offered_until_the_next_prompt_and_never_replayed(
         Vec::<Vec<String>>::new(),
         "a resume replays no suggestion"
     );
+}
+
+#[tokio::test]
+async fn a_prompt_s_context_is_read_and_one_not_a_list_of_text_is_rejected_as_invalid() {
+    let (backend, _) = scripted();
+    run(backend, async |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert!(
+            initialized.meta.unwrap()["acpAdapter"]
+                .get("context")
+                .is_none(),
+            "an agent that takes no context is not said to"
+        );
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let meta = |context: Value| -> v2::Meta {
+            serde_json::from_value(serde_json::json!({ "acpAdapter": { "context": context } }))
+                .unwrap()
+        };
+        let error = cx
+            .send_request(prompt(&id, "hi").meta(meta(serde_json::json!([7]))))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert_eq!(i32::from(error.code), -32602);
+        cx.send_request(prompt(&id, "hi").meta(meta(serde_json::json!(["Plan first."]))))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
 }

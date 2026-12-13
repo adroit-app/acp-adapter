@@ -101,6 +101,9 @@ pub enum AgentCommand {
     Prompt {
         id: PromptId,
         prompt: Vec<ContentBlock>,
+        /// Text to give the agent after the prompt that is not the user's
+        /// message, for a backend that takes context; others leave it out.
+        context: Vec<String>,
     },
     /// Take this prompt in during the turn in flight, as `delivery`, which is
     /// never [`Delivery::Later`]. Sent only to an agent whose backend honours
@@ -109,6 +112,8 @@ pub enum AgentCommand {
         id: PromptId,
         prompt: Vec<ContentBlock>,
         delivery: Delivery,
+        /// As [`AgentCommand::Prompt`]'s.
+        context: Vec<String>,
     },
     /// Stop the turn in flight.
     Interrupt,
