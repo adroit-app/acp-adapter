@@ -14,8 +14,7 @@ use.
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
 | `_meta.acpAdapter.summary`, `usage` on a subagent's end | served | served |
-| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served |
-| `_meta.acpAdapter.at` on user messages | not served | served |
+| `_meta.acpAdapter.status`, `durationMs` on a background terminal's exit | not served | served || `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
@@ -475,17 +474,52 @@ For native work without an announced ACP terminal, tool call or subagent,
 the adapter defines these custom ACP background items:
 
 ```json
-{ "type": "_acp-adapter/task", "taskId": "native-task", "runId": "native-run", "taskType": "local_bash", "description": "Build the project" }
+{
+  "type": "_acp-adapter/task",
+  "taskId": "native-task",
+  "runId": "native-run",
+  "taskType": "mcp_task",
+  "description": "Index the docs",
+  "progress": {
+    "summary": "Indexed 3 of 9 files",
+    "lastTool": "Read",
+    "usage": { "totalTokens": 10587, "toolUses": 4, "durationMs": 9760 }
+  },
+  "_meta": { "acpAdapter": { "startedAt": 1796489629033 } }
+}
 ```
 
 `taskId` identifies the backend's task. `runId`, `taskType` and `description`
 are optional, supplied when the backend knows them; `runId` distinguishes
 successive runs of one task. These ids do not name ACP sessions or terminals.
 
+`_meta.acpAdapter.startedAt` is when the run started, in milliseconds since
+the epoch, when the backend says so; it is absent when the adapter did not
+see the run start. An item leaves the list when its run ends, so it carries
+no end.
+
+`progress` is what the backend last said the run is doing, replaced whole
+by each later report and absent until the first. Each of its fields is
+optional: `summary` is a one-line status, `lastTool` the tool the run called
+last, and `usage` what the run has spent so far, as far as the backend
+counts it.
+
 ```json
-{ "type": "_acp-adapter/unreported-work" }
+{ "type": "_acp-adapter/unreported-work", "reason": "native_running" }
 ```
 
 This item means that work was observed but the adapter cannot account for
 its lifetime. Hosts must preserve the session until the backend supplies a
-complete safe snapshot or the user explicitly ends it.
+complete safe snapshot or the user explicitly ends it. A list holds at most
+one. `reason` says why:
+
+- `native_running`: the backend says it is running something outside a
+  turn, but lists no task for it.
+- `uncertain`: the adapter lost track of the backend's work, as when a frame
+  could not be read, work was scheduled for later, or the backend's process
+  ended while work was known. It is told over `native_running` when both
+  hold.
+- `coverage_lost`: the backend reported work before and can no longer
+  account for any, as when its process ended.
+
+A host that does not know a reason treats the item as it would without one.

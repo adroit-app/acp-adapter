@@ -3,6 +3,8 @@
 use crate::acp::v2::schema::{
     BackgroundSubagent, BackgroundTerminal, BackgroundWork, OtherBackgroundWork,
 };
+use crate::adapter::session::unreported_work;
+use crate::claude::translate::{millis, task_usage};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -17,6 +19,31 @@ struct Task {
     backgrounded: Option<bool>,
     listed: bool,
     paused: bool,
+    started: Option<u64>,
+    progress: Option<Value>,
+}
+
+/// What a progress frame says the task is doing now.
+fn progress(value: &Value) -> Option<Value> {
+    if value["subtype"] != "task_progress" {
+        return None;
+    }
+    let mut progress = serde_json::Map::new();
+    if let Some(summary) = value["summary"].as_str() {
+        progress.insert("summary".into(), json!(clip(summary, 256)));
+    }
+    if let Some(tool) = value["last_tool_name"].as_str() {
+        progress.insert("lastTool".into(), json!(clip(tool, 256)));
+    }
+    let usage = task_usage(&value["usage"]);
+    if !usage.is_empty() {
+        progress.insert("usage".into(), Value::Object(usage));
+    }
+    (!progress.is_empty()).then_some(Value::Object(progress))
+}
+
+fn clip(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
 }
 
 impl Task {
@@ -26,15 +53,13 @@ impl Task {
                 .as_str()
                 .filter(|id| id.len() <= 512)
                 .map(str::to_string),
-            description: value["description"]
-                .as_str()
-                .map(|s| s.chars().take(256).collect()),
-            kind: value["task_type"]
-                .as_str()
-                .map(|s| s.chars().take(64).collect()),
+            description: value["description"].as_str().map(|s| clip(s, 256)),
+            kind: value["task_type"].as_str().map(|s| clip(s, 64)),
             backgrounded: value["is_backgrounded"].as_bool().or(backgrounded),
             listed: false,
             paused: value["status"] == "paused",
+            started: value["start_time"].as_u64(),
+            progress: progress(value),
         }
     }
     fn work(&self, id: &str, child: Option<&str>, terminal: bool) -> BackgroundWork {
@@ -53,6 +78,15 @@ impl Task {
         }
         if let Some(kind) = &self.kind {
             fields.push(("taskType".into(), json!(kind)));
+        }
+        if let Some(progress) = &self.progress {
+            fields.push(("progress".into(), progress.clone()));
+        }
+        if let Some(started) = self.started {
+            fields.push((
+                "_meta".into(),
+                json!({ "acpAdapter": { "startedAt": started } }),
+            ));
         }
         BackgroundWork::Other(OtherBackgroundWork::new(
             "_acp-adapter/task",
@@ -355,6 +389,15 @@ impl Background {
             if value.get("status").is_none() {
                 task.paused = current.paused;
             }
+            task.started = task.started.or(current.started);
+            task.progress = task.progress.or_else(|| current.progress.clone());
+        }
+        if started {
+            // Claude Code writes the start frame as the task starts; an
+            // inventory's own start time, when there is one, is kept first.
+            task.started = task
+                .started
+                .or_else(|| value["written_at"].as_str().and_then(millis));
         }
         self.lifecycle.insert(id.to_string(), task);
     }
@@ -518,12 +561,10 @@ impl Background {
                 )
             })
             .collect();
-        if self.lost
-            || self.unplaced
-            || !self.doubted.is_empty()
-            || self.native_running && !foreground
-        {
-            work.push(crate::adapter::session::unknown_background());
+        if self.lost || self.unplaced || !self.doubted.is_empty() {
+            work.push(unreported_work("uncertain"));
+        } else if self.native_running && !foreground {
+            work.push(unreported_work("native_running"));
         }
         let work = (self.known || !work.is_empty()).then_some(work);
         if self.reported == work {

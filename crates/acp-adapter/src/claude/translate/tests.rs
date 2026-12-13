@@ -2177,6 +2177,114 @@ fn progress_and_late_updates_do_not_erase_the_current_background_run() {
 
 #[cfg(feature = "v2")]
 #[test]
+fn a_native_task_tells_when_claude_code_says_it_started() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"job","run_id":"r1","task_type":"monitor","written_at":"2026-12-12T09:59:44.500Z"}));
+
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"job","run_id":"r1","task_type":"monitor","description":"Watch the logs","start_time":1797069584438_u64}]}))).unwrap();
+
+    assert_eq!(
+        work[0]["_meta"],
+        json!({"acpAdapter": {"startedAt": 1797069584438_u64}})
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_native_task_seen_only_starting_is_dated_by_its_start_frame() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_started","task_id":"job","run_id":"r1","task_type":"monitor","is_backgrounded":true,"written_at":"2026-12-12T09:59:44.438Z"}))).unwrap();
+
+    assert_eq!(
+        work[0]["_meta"],
+        json!({"acpAdapter": {"startedAt": 1797069584438_u64}})
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_native_task_whose_start_was_not_seen_tells_no_start() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_progress","task_id":"job","description":"Watch the logs","usage":{"total_tokens":0,"tool_uses":0,"duration_ms":0},"written_at":"2026-12-12T09:59:45.000Z"}))).unwrap();
+
+    assert!(work[0].get("_meta").is_none(), "{work}");
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_native_task_tells_its_latest_progress_and_keeps_it_through_other_frames() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_started","task_id":"job","run_id":"r1","task_type":"mcp_task","is_backgrounded":true}));
+
+    claude.message(&json!({"type":"system","subtype":"task_progress","task_id":"job","run_id":"r1","description":"Index the docs","usage":{"total_tokens":10587,"tool_uses":1,"duration_ms":976},"last_tool_name":"Bash","summary":"Indexed 3 of 9 files"}));
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_updated","task_id":"job","run_id":"r1","patch":{"description":"Index the docs again"}}))).unwrap();
+
+    assert_eq!(
+        work[0]["progress"],
+        json!({
+            "summary": "Indexed 3 of 9 files",
+            "lastTool": "Bash",
+            "usage": {"totalTokens": 10587, "toolUses": 1, "durationMs": 976},
+        })
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_native_tasks_new_progress_replaces_what_the_last_one_said() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"task_progress","task_id":"job","description":"Index the docs","usage":{"total_tokens":1,"tool_uses":1,"duration_ms":1},"last_tool_name":"Bash","summary":"Indexing"}));
+
+    let work = backgrounds(&claude.message(&json!({"type":"system","subtype":"task_progress","task_id":"job","description":"Index the docs","usage":{"total_tokens":2,"tool_uses":2,"duration_ms":2}}))).unwrap();
+
+    assert_eq!(
+        work[0]["progress"],
+        json!({"usage": {"totalTokens": 2, "toolUses": 2, "durationMs": 2}})
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn unreported_work_says_when_claude_code_reports_running_without_a_task() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+
+    let work = backgrounds(
+        &claude
+            .message(&json!({"type":"system","subtype":"session_state_changed","state":"running"})),
+    )
+    .unwrap();
+
+    assert_eq!(
+        work,
+        json!([{"type": "_acp-adapter/unreported-work", "reason": "native_running"}])
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn unreported_work_says_when_the_adapter_lost_track_even_while_claude_code_reports_running() {
+    let mut claude = claude();
+    claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
+    claude.message(&json!({"type":"system","subtype":"session_state_changed","state":"running"}));
+
+    let work = backgrounds(&claude.message(&json!({"type":"assistant","uuid":"schedule","message":{"id":"m","content":[{"type":"tool_use","id":"cron","name":"CronCreate","input":{"cron":"0 0 * * *","prompt":"work"}}]}}))).unwrap();
+
+    assert_eq!(
+        work,
+        json!([{"type": "_acp-adapter/unreported-work", "reason": "uncertain"}])
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
 fn native_work_without_a_user_prompt_blocks_idleness_until_the_native_idle_frame() {
     let mut claude = claude();
     claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
@@ -2538,7 +2646,7 @@ fn init() -> Value {
 
 #[cfg(feature = "v2")]
 fn unreported() -> Value {
-    json!({"type":"_acp-adapter/unreported-work"})
+    json!({"type":"_acp-adapter/unreported-work","reason":"uncertain"})
 }
 
 #[cfg(feature = "v2")]
