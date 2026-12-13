@@ -1812,19 +1812,24 @@ fn reported(mut meta: Meta, report: &Value) -> Meta {
     if let Some(summary) = report["summary"].as_str() {
         told["summary"] = json!(summary);
     }
-    let usage = &report["usage"];
-    let usage: serde_json::Map<String, Value> = [
+    let usage = task_usage(&report["usage"]);
+    if !usage.is_empty() {
+        told["usage"] = Value::Object(usage);
+    }
+    meta
+}
+
+/// What a task's `usage` counts, as acp-adapter tells it; empty when it
+/// counts nothing.
+pub(super) fn task_usage(usage: &Value) -> serde_json::Map<String, Value> {
+    [
         ("totalTokens", "total_tokens"),
         ("toolUses", "tool_uses"),
         ("durationMs", "duration_ms"),
     ]
     .into_iter()
     .filter_map(|(key, field)| Some((key.to_string(), json!(usage[field].as_u64()?))))
-    .collect();
-    if !usage.is_empty() {
-        told["usage"] = Value::Object(usage);
-    }
-    meta
+    .collect()
 }
 
 fn timing(started: u64, ended: Option<u64>) -> Meta {

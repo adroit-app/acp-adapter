@@ -1521,11 +1521,21 @@ mod tests;
 mod checkpoint;
 pub use checkpoint::{Checkpoint, Restoration};
 
+/// The work a backend that reported work leaves once it can no longer
+/// account for it.
 #[cfg(feature = "v2")]
 pub(crate) fn unknown_background() -> agent_client_protocol::v2::schema::BackgroundWork {
+    unreported_work("coverage_lost")
+}
+
+/// Work that was observed but cannot be accounted for, and why.
+#[cfg(feature = "v2")]
+pub(crate) fn unreported_work(reason: &str) -> agent_client_protocol::v2::schema::BackgroundWork {
     use agent_client_protocol::v2::schema::{BackgroundWork, OtherBackgroundWork};
     BackgroundWork::Other(OtherBackgroundWork::new(
         "_acp-adapter/unreported-work",
-        Default::default(),
+        [("reason".to_string(), serde_json::json!(reason))]
+            .into_iter()
+            .collect(),
     ))
 }

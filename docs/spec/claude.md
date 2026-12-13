@@ -217,6 +217,12 @@ output, its exit code when Claude Code wrote one, and
 [how it ended and how long it ran](acp-extensions.md#background-terminals-v2). A loaded or forked conversation shows the
 shell's tool call, without a terminal.
 
+Other work Claude Code runs in the background is listed as a
+[task](acp-extensions.md#background-work-v2), with when it started as
+Claude Code tells it, and what its latest progress report says: the
+summary Claude Code or an MCP server gives, the tool it called last and
+what it has spent.
+
 Older Claude Code versions that cannot account for background work leave
 it unreported rather than claiming an empty list. The session process is
 started with native state notifications enabled, so autonomous work outside

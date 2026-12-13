@@ -1441,6 +1441,23 @@ fn checkpoints_wait_until_configuration_requests_are_answered() {
 
 #[cfg(feature = "v2")]
 #[test]
+fn a_backend_that_stops_accounting_for_reported_work_leaves_unreported_work_saying_coverage_was_lost()
+ {
+    let mut live = session();
+    live.agent(AgentEvent::Background {
+        work: Some(Vec::new()),
+    });
+
+    live.agent(AgentEvent::Background { work: None });
+
+    assert_eq!(
+        serde_json::to_value(live.background()).unwrap(),
+        serde_json::json!([{"type": "_acp-adapter/unreported-work", "reason": "coverage_lost"}])
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
 fn checkpoints_refuse_background_work_and_lost_coverage_until_an_empty_snapshot() {
     let mut live = session();
     live.agent(AgentEvent::Background {
