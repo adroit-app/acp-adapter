@@ -345,6 +345,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     cx: cx.clone(),
                     inbox,
                     elicitation: false,
+                    prompt_suggestions: false,
                     sessions: HashMap::new(),
                     opening: HashMap::new(),
                     generation: 0,
@@ -415,6 +416,8 @@ struct State<B> {
     cx: ConnectionTo<Client>,
     inbox: mpsc::UnboundedSender<Inbox>,
     elicitation: bool,
+    /// The client offers the prompts the agent suggests.
+    prompt_suggestions: bool,
     sessions: HashMap<v1::SessionId, Live>,
     /// Sessions the backend is still opening, by the id they were asked under.
     opening: HashMap<v1::SessionId, Opening>,
@@ -428,13 +431,21 @@ struct State<B> {
     next_request: u64,
 }
 
-/// v2's subagent sessions and compactions need no capability, so every v2
-/// client takes them.
-const VIEW: ClientView = ClientView {
-    subagents: true,
-    compaction: true,
-    protocol: Protocol::V2,
-};
+/// Whether a v2 client offers the prompts the agent suggests.
+fn prompt_suggestions(capabilities: &v2::ClientCapabilities) -> bool {
+    #[cfg(feature = "prompt-suggestions")]
+    {
+        capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.prompt_suggestions.is_some())
+    }
+    #[cfg(not(feature = "prompt-suggestions"))]
+    {
+        let _ = capabilities;
+        false
+    }
+}
 
 fn session_id(id: &v2::SessionId) -> v1::SessionId {
     v1::SessionId::new(id.0.clone())
@@ -524,6 +535,17 @@ fn state_value(activity: &Activity) -> Value {
 }
 
 impl<B: Backend> State<B> {
+    /// What the client can be told. v2's subagent sessions and compactions
+    /// need no capability, so every v2 client takes them.
+    fn view(&self) -> ClientView {
+        ClientView {
+            subagents: true,
+            compaction: true,
+            prompt_suggestions: self.prompt_suggestions,
+            protocol: Protocol::V2,
+        }
+    }
+
     fn refuse_restoring<T: agent_client_protocol::JsonRpcResponse>(
         &self,
         responder: Responder<T>,
@@ -834,6 +856,7 @@ impl<B: Backend> State<B> {
             .elicitation
             .as_ref()
             .is_some_and(|elicitation| elicitation.form.is_some());
+        self.prompt_suggestions = prompt_suggestions(capabilities);
         let terminal = capabilities
             .auth
             .as_ref()
@@ -934,6 +957,7 @@ impl<B: Backend> State<B> {
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
+            prompt_suggestions: self.prompt_suggestions,
         };
         let then = Then::New(responder);
         #[cfg(feature = "session-options")]
@@ -1003,6 +1027,7 @@ impl<B: Backend> State<B> {
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
+            prompt_suggestions: self.prompt_suggestions,
         };
         self.open(open, then, permissions)
     }
@@ -1044,6 +1069,7 @@ impl<B: Backend> State<B> {
             given_up: GivenUp::default(),
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
+            prompt_suggestions: self.prompt_suggestions,
         };
         let then = Then::Fork(responder);
         #[cfg(feature = "session-options")]
@@ -1195,7 +1221,8 @@ impl<B: Backend> State<B> {
         if self.sessions.contains_key(&id) {
             return then.fail(already_open(&id));
         }
-        let mut session = Session::new(id.clone(), VIEW).with_delivering(self.backend.delivering());
+        let mut session =
+            Session::new(id.clone(), self.view()).with_delivering(self.backend.delivering());
         session.offer(opened.config_options);
         session.remember(opened.prompts);
         let AgentLink {
@@ -1694,12 +1721,17 @@ fn session_capabilities(
 /// Adds `update` to a session's retained history. Text that goes on the
 /// message the last entry holds is merged into it, so the history keeps one
 /// entry per message, tool call update or plan rather than one per chunk.
+/// Prompt suggestions are no part of the history, and stay out of it.
 fn retain(
     history: &mut Vec<(v1::SessionId, v2::SessionUpdate)>,
     session: v1::SessionId,
     update: v2::SessionUpdate,
 ) {
     use v2::SessionUpdate::{AgentMessageChunk, AgentThoughtChunk, UserMessageChunk};
+    #[cfg(feature = "prompt-suggestions")]
+    if let v2::SessionUpdate::PromptSuggestionsUpdate(_) = update {
+        return;
+    }
     if let Some((last_session, last)) = history.last_mut()
         && *last_session == session
         && let (AgentMessageChunk(last), AgentMessageChunk(next))

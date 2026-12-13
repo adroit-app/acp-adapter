@@ -54,6 +54,8 @@ struct Scripted {
     delivering: Delivering,
     /// The prompts the agent gave back, so a test sees them recalled.
     given_back: Arc<Mutex<Vec<PromptId>>>,
+    /// Whether each session opened was to suggest prompts, in order.
+    suggesting: Arc<Mutex<Vec<bool>>>,
 }
 
 /// Counts a stalled opening while it lives.
@@ -127,6 +129,10 @@ impl Backend for Scripted {
     }
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
+        self.suggesting
+            .lock()
+            .unwrap()
+            .push(open.prompt_suggestions);
         if let Some((cwd, release)) = &self.block
             && open.cwd == std::path::Path::new(cwd)
         {
@@ -243,6 +249,12 @@ impl Backend for Scripted {
                         let _ = events.send(AgentEvent::TurnEnded {
                             stop: StopReason::EndTurn,
                         });
+                        #[cfg(feature = "prompt-suggestions")]
+                        if text == "suggest" {
+                            let _ = events.send(AgentEvent::Suggested {
+                                prompt: vec![ContentBlock::from("what next".to_string())],
+                            });
+                        }
                     }
                     AgentCommand::Answer { answer, .. } => {
                         let said = match answer {
@@ -338,6 +350,7 @@ fn scripted(hold_turns: bool) -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSend
             gate: None,
             delivering: Delivering::HOLD,
             given_back: Arc::default(),
+            suggesting: Arc::default(),
         },
         finish,
     )
@@ -1118,4 +1131,93 @@ async fn a_client_sets_a_config_option_the_agent_offers_and_is_told_every_option
         .await
         .expect("timed out")
         .expect("the connection failed");
+}
+
+/// The suggestion lists among `updates`, each by its prompts' text.
+#[cfg(feature = "prompt-suggestions")]
+fn suggestion_lists(updates: &[SessionNotification]) -> Vec<Vec<String>> {
+    updates
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::PromptSuggestionsUpdate(update) => Some(
+                update
+                    .suggestions
+                    .iter()
+                    .map(|suggestion| match &suggestion.prompt[..] {
+                        [ContentBlock::Text(text)] => text.text.clone(),
+                        other => panic!("one text block: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[tokio::test]
+async fn a_client_that_offers_prompt_suggestions_is_offered_one_until_its_next_prompt() {
+    use acp_adapter::acp::v1::schema::PromptSuggestionsCapabilities;
+    for offered in [false, true] {
+        let (backend, _) = scripted(false);
+        let suggesting = backend.suggesting.clone();
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let seen = updates.clone();
+        let live = updates.clone();
+        let mut capabilities = ClientCapabilities::new();
+        if offered {
+            capabilities = capabilities.session(
+                ClientSessionCapabilities::new()
+                    .prompt_suggestions(PromptSuggestionsCapabilities::new()),
+            );
+        }
+        let client = Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    seen.lock().unwrap().push(notification);
+                    Ok(())
+                },
+                acp_adapter::acp::on_receive_notification!(),
+            )
+            .connect_with(Adapter::new(backend), async move |cx| {
+                cx.send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+                )
+                .block_task()
+                .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new("/tmp"))
+                    .block_task()
+                    .await?;
+                cx.send_request(PromptRequest::new(
+                    session.session_id.clone(),
+                    vec!["suggest".into()],
+                ))
+                .block_task()
+                .await?;
+                while offered && suggestion_lists(&live.lock().unwrap()).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                cx.send_request(PromptRequest::new(session.session_id, vec!["hi".into()]))
+                    .block_task()
+                    .await?;
+                Ok(())
+            });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+        assert_eq!(*suggesting.lock().unwrap(), [offered]);
+        let expected = if offered {
+            vec![vec!["what next".to_string()], Vec::new()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            suggestion_lists(&updates.lock().unwrap()),
+            expected,
+            "offered: {offered}"
+        );
+    }
 }

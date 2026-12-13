@@ -172,6 +172,9 @@ pub struct Claude {
     compaction_times: (Option<u64>, Option<u64>),
     /// How many compactions were given an id of the adapter's own.
     compactions: u64,
+    /// Whether Claude Code is asked to suggest the user's next prompt.
+    #[cfg(feature = "prompt-suggestions")]
+    prompt_suggestions: bool,
 }
 
 /// Where a compaction stands, as far as Claude Code has said.
@@ -269,6 +272,8 @@ impl Claude {
             compaction: None,
             compaction_times: (None, None),
             compactions: 0,
+            #[cfg(feature = "prompt-suggestions")]
+            prompt_suggestions: false,
         }
     }
 
@@ -276,6 +281,13 @@ impl Claude {
     /// Claude Code's own default for one that is none.
     pub fn configure(&mut self, model: Option<String>, permission_mode: Option<String>) {
         self.options = Options::new(model, permission_mode);
+    }
+
+    /// Whether Claude Code is asked to suggest the user's next prompt after
+    /// each turn, for a client that offers such suggestions.
+    #[cfg(feature = "prompt-suggestions")]
+    pub fn suggest_prompts(&mut self, suggest: bool) {
+        self.prompt_suggestions = suggest;
     }
 
     /// The model Claude Code is to be started with: the one configured, or
@@ -317,9 +329,20 @@ impl Claude {
         }
         self.outbox.clear();
         vec![
-            self.control(Control::Initialize, json!({ "subtype": "initialize" })),
+            self.control(Control::Initialize, self.initialize_request()),
             self.settings_request(),
         ]
+    }
+
+    fn initialize_request(&self) -> Value {
+        // Suggestions are asked for once, here. Claude Code's
+        // `set_prompt_suggestions_paused` control is marked internal, so it
+        // is not reached for even when a client cannot show one for a while.
+        #[cfg(feature = "prompt-suggestions")]
+        if self.prompt_suggestions {
+            return json!({ "subtype": "initialize", "promptSuggestions": true });
+        }
+        json!({ "subtype": "initialize" })
     }
 
     fn settings_request(&mut self) -> Value {
@@ -846,6 +869,8 @@ impl Claude {
             Some("stream_event") => self.stream(message, &mut events),
             Some("assistant") => self.assistant(message, &mut events),
             Some("result") => self.result(message, &mut events),
+            #[cfg(feature = "prompt-suggestions")]
+            Some("prompt_suggestion") => events.extend(suggested(&message["suggestion"])),
             // The event tells one window, and its figures are not those
             // `get_usage` gives; it says the limits moved, and Claude Code is
             // asked for all of them.
@@ -1742,6 +1767,16 @@ fn span(started: Option<u64>, ended: Option<u64>) -> Option<Meta> {
     let mut meta = Meta::new();
     meta.insert("acpAdapter".into(), Value::Object(times));
     Some(meta)
+}
+
+/// The prompt Claude Code suggests the user sends next, unless it says
+/// nothing: ACP takes no prompt of blank text.
+#[cfg(feature = "prompt-suggestions")]
+fn suggested(suggestion: &Value) -> Option<AgentEvent> {
+    let text = suggestion.as_str().filter(|text| !text.trim().is_empty())?;
+    Some(AgentEvent::Suggested {
+        prompt: vec![ContentBlock::from(text.to_string())],
+    })
 }
 
 /// What a turn spent, from the usage its result counts: the tokens read

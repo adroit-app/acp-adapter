@@ -109,6 +109,8 @@ struct Scripted {
     /// Whether the backend gives the agent the client's MCP servers.
     mcp_servers: bool,
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
+    /// Whether each session opened was to suggest prompts, in order.
+    suggesting: Arc<Mutex<Vec<bool>>>,
 }
 
 /// Counts a stalled opening while it lives.
@@ -258,6 +260,10 @@ impl Backend for Scripted {
 
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, acp_adapter::acp::Error>> {
         *self.given_up.lock().unwrap() = Some(open.given_up.clone());
+        self.suggesting
+            .lock()
+            .unwrap()
+            .push(open.prompt_suggestions);
         if let Some((cwd, release)) = &self.block
             && open.cwd == std::path::Path::new(cwd)
         {
@@ -456,6 +462,12 @@ impl Backend for Scripted {
                     let _ = events.send(AgentEvent::TurnEnded {
                         stop: StopReason::EndTurn,
                     });
+                    #[cfg(feature = "prompt-suggestions")]
+                    if text == "suggest" {
+                        let _ = events.send(AgentEvent::Suggested {
+                            prompt: vec![ContentBlock::from("what next".to_string())],
+                        });
+                    }
                 }
             }
         });
@@ -517,6 +529,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             given_up: Arc::default(),
             gate: None,
             mcp_servers: true,
+            suggesting: Arc::default(),
         },
         finish,
     )
@@ -2797,4 +2810,112 @@ async fn a_taken_prompt_says_when_it_was_taken() {
         .as_u64()
         .expect("when it was taken");
     assert!((before..=after).contains(&at), "{at} in {before}..={after}");
+}
+
+/// An `initialize` from a client that offers the prompts the agent suggests.
+#[cfg(feature = "prompt-suggestions")]
+fn initialize_suggesting() -> v2::InitializeRequest {
+    let mut request = serde_json::to_value(initialize()).unwrap();
+    request["capabilities"]["session"]["promptSuggestions"] = serde_json::json!({});
+    serde_json::from_value(request).unwrap()
+}
+
+/// The suggestion lists among `updates`, each by its prompts' text.
+#[cfg(feature = "prompt-suggestions")]
+fn suggestion_lists(updates: &[Value]) -> Vec<Vec<String>> {
+    updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "prompt_suggestions_update")
+        .map(|update| {
+            update["suggestions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|suggestion| {
+                    suggestion["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[tokio::test]
+async fn the_agent_is_asked_for_prompt_suggestions_only_for_a_client_that_offers_them() {
+    for offered in [false, true] {
+        let (backend, _) = scripted();
+        let suggesting = backend.suggesting.clone();
+        run(backend, async move |cx| {
+            let initialize = if offered {
+                initialize_suggesting()
+            } else {
+                initialize()
+            };
+            cx.send_request(initialize).block_task().await?;
+            cx.send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await;
+        assert_eq!(*suggesting.lock().unwrap(), [offered]);
+    }
+}
+
+#[cfg(feature = "prompt-suggestions")]
+#[tokio::test]
+async fn a_suggested_prompt_is_offered_until_the_next_prompt_and_never_replayed() {
+    let (backend, _) = scripted();
+    let live = Seen::default();
+    let told = Arc::new(Mutex::new(0));
+    let resumed = told.clone();
+    let seen = run_seeing(backend, live.clone(), async move |cx| {
+        cx.send_request(initialize_suggesting())
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "suggest"))
+            .block_task()
+            .await?;
+        while suggestion_lists(&live.lock().unwrap()).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cx.send_request(prompt(&session.session_id, "hi"))
+            .block_task()
+            .await?;
+        let idle = acp_adapter::adapter::ext::IdleRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(
+                session.session_id.0.to_string(),
+            ),
+        };
+        while !cx.send_request(idle.clone()).block_task().await?.idle {
+            tokio::task::yield_now().await;
+        }
+        *resumed.lock().unwrap() = live.lock().unwrap().len();
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let start = *told.lock().unwrap();
+    assert_eq!(
+        suggestion_lists(&seen[..start]),
+        [vec!["what next".to_string()], Vec::new()],
+        "offered, then withdrawn by the next prompt: {seen:#?}"
+    );
+    assert_eq!(
+        suggestion_lists(&seen[start..]),
+        Vec::<Vec<String>>::new(),
+        "a resume replays no suggestion"
+    );
 }

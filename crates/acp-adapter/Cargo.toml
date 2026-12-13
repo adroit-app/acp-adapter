@@ -34,6 +34,10 @@ session-fork = ["agent-client-protocol/unstable_session_fork"]
 # SDK carries only behind its `unstable_end_turn_token_usage`, whose API may
 # change in any minor release.
 turn-usage = ["v2", "agent-client-protocol/unstable_end_turn_token_usage"]
+# `prompt_suggestions_update`, the prompt the agent predicts the user sends
+# next, which the SDK carries only behind its `unstable_prompt_suggestions`,
+# whose API may change in any minor release.
+prompt-suggestions = ["agent-client-protocol/unstable_prompt_suggestions"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

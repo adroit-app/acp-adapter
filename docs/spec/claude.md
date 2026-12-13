@@ -80,6 +80,12 @@ or delivered otherwise; one it already took in stays.
   `state_update` that ends a turn carries the tokens the turn spent, as its
   result counts them: input with what was read from and written to the
   cache, output, and thinking.
+- After a turn, the prompt Claude Code predicts the user sends next, as a
+  [prompt suggestion](acp.md#what-the-client-sees), to a client that
+  advertises `session.promptSuggestions`; Claude Code is asked for
+  suggestions only for such a client. It suggests none after some turns,
+  such as the first, and none at all when the user turned suggestions off
+  in Claude Code's own settings, which is how a user opts out.
 - On v2, a loaded or forked conversation's
   [turns](acp-extensions.md#turns-on-replay-v2), as Claude Code recorded
   them: each begins at the prompt that started it, and ends where the

@@ -535,6 +535,7 @@ mod tests {
             replay: false,
             given_up: crate::adapter::GivenUp::default(),
             client: Default::default(),
+            prompt_suggestions: false,
         }
     }
 

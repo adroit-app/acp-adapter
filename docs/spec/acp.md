@@ -97,6 +97,14 @@ they are all taken, a prompt's links reach the agent unread.
 - The title the agent gives the session, which replaces the title taken from
   the first prompt.
 - A turn ending as the agent's `session/prompt` answer says.
+- The prompt the agent predicts the user sends next, for an agent that
+  suggests one, as `prompt_suggestions_update`, only to a client that
+  advertises `session.promptSuggestions`. It is offered only while no turn
+  runs and no prompt waits; one that comes later is dropped. The next
+  prompt, held or queued ones too, a cancel, and the start of a turn
+  withdraw it with an empty list; after a cancel, none is offered until
+  the next turn begins. A load, a resume or a replay never tells
+  one. The library serves it behind the `prompt-suggestions` feature.
 
 ## Configuration
 
