@@ -3477,3 +3477,177 @@ fn a_turn_s_token_usage_is_what_its_result_counts() {
             "thoughtTokens": 84, "cachedReadTokens": 62_419, "cachedWriteTokens": 45_718 })
     );
 }
+
+/// The result of the Bash call `id` that started the background shell of the
+/// task `task`, which names the task.
+#[cfg(feature = "v2")]
+fn shell_launched(id: &str, task: &str) -> Value {
+    json!({ "type": "user", "parent_tool_use_id": null,
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id,
+              "content": format!("Command running in background with ID: {task}.") },
+        ] },
+        "tool_use_result": { "stdout": "", "stderr": "", "interrupted": false,
+            "backgroundTaskId": task } })
+}
+
+#[cfg(feature = "v2")]
+fn bash_use(id: &str, command: &str) -> Value {
+    json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "content": [
+            { "type": "tool_use", "id": id, "name": "Bash",
+              "input": { "command": command, "run_in_background": true } },
+        ] } })
+}
+
+#[cfg(feature = "v2")]
+fn listed(task: &str, kind: &str) -> Value {
+    json!({ "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": task, "task_type": kind, "description": "Wait" }] })
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_shell_whose_start_names_no_tool_call_is_the_terminal_its_call_s_result_names() {
+    let mut claude = claude();
+    claude.message(&bash_use("b1", "sleep 4; echo DONE"));
+    claude.message(&listed("bt1", "local_bash"));
+    claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+        "is_backgrounded": true, "task_type": "local_bash" }),
+    );
+    let result = claude.message(&shell_launched("b1", "bt1"));
+    let told = v2_updates(&result);
+    assert_eq!(
+        told.first(),
+        Some(
+            &json!({ "sessionUpdate": "terminal_update", "terminalId": "bt1",
+            "command": "sleep 4; echo DONE", "cwd": "/work" })
+        ),
+        "{told:?}"
+    );
+    assert_eq!(
+        told.last().unwrap()["content"].as_array().unwrap().last(),
+        Some(&json!({ "type": "terminal", "terminalId": "bt1" })),
+        "the tool call points to it"
+    );
+    assert_eq!(
+        backgrounds(&result),
+        Some(json!([{ "type": "terminal", "terminalId": "bt1" }]))
+    );
+    let notification = json!({ "type": "system", "subtype": "task_notification",
+        "task_id": "bt1", "status": "completed", "output_file": "/tmp/bt1.output" });
+    assert_eq!(
+        claude.output_file(&notification),
+        Some(PathBuf::from("/tmp/bt1.output")),
+        "its output is read"
+    );
+    claude.read_output(b"DONE\n\n[exited with code 0]\n".to_vec());
+    let ended = claude.message(&notification);
+    assert_eq!(
+        v2_updates(&ended)[0]["exitStatus"],
+        json!({ "exitCode": 0 }),
+        "and it exits"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_tool_call_s_result_naming_a_shell_that_is_not_running_opens_no_terminal() {
+    let mut claude = claude();
+    claude.message(&bash_use("b1", "sleep 4; echo DONE"));
+    let result = claude.message(&shell_launched("b1", "bt1"));
+    assert_eq!(
+        v2_updates(&result)
+            .iter()
+            .filter(|update| update["sessionUpdate"] == "terminal_update")
+            .count(),
+        0,
+        "a replayed result names a shell long gone: {result:?}"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_shell_no_tool_call_the_adapter_showed_names_stays_a_task() {
+    let mut claude = claude();
+    for started in [
+        json!({ "type": "system", "subtype": "task_started", "task_id": "bt1",
+            "is_backgrounded": true, "task_type": "local_bash" }),
+        json!({ "type": "system", "subtype": "task_started", "task_id": "bt2",
+            "tool_use_id": "unseen", "is_backgrounded": true, "task_type": "local_bash" }),
+    ] {
+        let told = claude.message(&started);
+        assert_eq!(v2_updates(&told), Vec::<Value>::new(), "no command to show");
+    }
+    let work = backgrounds(&claude.message(&listed("bt3", "local_bash"))).unwrap();
+    assert!(
+        work.as_array()
+            .unwrap()
+            .iter()
+            .all(|work| work["type"] == "_acp-adapter/task"),
+        "{work}"
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_background_subagent_whose_start_names_no_tool_call_is_the_child_session_its_launch_result_names()
+ {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&listed("t1", "local_agent"));
+    assert_eq!(
+        backgrounds(&claude.message(&launched("a1", "t1"))),
+        Some(json!([{ "type": "subagent", "sessionId": "s/a1" }]))
+    );
+}
+
+#[test]
+fn a_subagent_run_resumed_by_another_tool_call_runs_its_child_session_again() {
+    let mut claude = claude();
+    claude.message(&agent_use("a1", true));
+    claude.message(&of_run(task_started("t1", "a1", true), "r1"));
+    claude.message(&launched("a1", "t1"));
+    claude.message(&of_run(
+        task_notification("t1", Some("a1"), "completed"),
+        "r1",
+    ));
+    claude.message(&json!({ "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m2", "content": [
+            { "type": "tool_use", "id": "send1", "name": "SendMessage",
+              "input": { "to": "t1", "message": "go on" } },
+        ] } }));
+    assert_eq!(
+        subagent_states(&claude.message(&of_run(task_started("t1", "send1", true), "r2"))),
+        [("s".into(), "s/a1".into(), json!({ "state": "running" }))],
+        "the run's start names the call that resumed it"
+    );
+    assert_eq!(
+        subagent_states(&claude.message(&of_run(
+            task_notification("t1", Some("send1"), "completed"),
+            "r2"
+        ))),
+        [(
+            "s".into(),
+            "s/a1".into(),
+            json!({ "state": "idle", "stopReason": "end_turn" })
+        )]
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_agent_no_tool_call_the_adapter_showed_names_stays_a_task() {
+    let mut claude = claude();
+    let started = claude.message(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "w1",
+        "is_backgrounded": true, "task_type": "local_agent", "description": "Review" }),
+    );
+    assert_eq!(subagent_states(&started), []);
+    assert_eq!(
+        backgrounds(&started).unwrap()[0]["type"],
+        "_acp-adapter/task",
+        "nothing in the stream carries its steps"
+    );
+}

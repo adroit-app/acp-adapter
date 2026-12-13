@@ -963,8 +963,23 @@ impl Claude {
                 });
                 if let Some(task) = launch["agentId"].as_str() {
                     self.subagent_tasks.insert(task.to_string(), id.to_string());
+                    #[cfg(feature = "v2")]
+                    if let Some(child) = self.subagents.get(id) {
+                        self.background.subagent(task, &child.0);
+                    }
                 }
             }
+            // A shell's start need not name the call that started it; the
+            // call's result names the shell.
+            #[cfg(feature = "v2")]
+            if let Some(task) = launch["backgroundTaskId"].as_str()
+                && self.background.running(task)
+            {
+                self.open_shell(task, id, events);
+            }
+            let Some(tool) = self.tools.get(id) else {
+                continue;
+            };
             let ended_subagent = subagent && !self.detached.contains_key(id);
             #[cfg(feature = "v2")]
             let shown = fields.content.clone().unwrap_or_default();
@@ -1238,15 +1253,29 @@ impl Claude {
     fn task_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
         #[cfg(feature = "v2")]
         if message["task_type"] == "local_bash" {
-            self.shell_started(message, events);
+            if let (Some(task), Some(id)) =
+                (message["task_id"].as_str(), message["tool_use_id"].as_str())
+            {
+                self.open_shell(task, id, events);
+            }
             return;
         }
+        // A resumed run names the call that resumed it; the task keeps its
+        // id, and with it the subagent it is.
         let Some(id) = message["tool_use_id"]
             .as_str()
             .filter(|id| self.subagents.contains_key(*id))
+            .or_else(|| {
+                message["task_id"]
+                    .as_str()
+                    .and_then(|task| self.subagent_tasks.get(task))
+                    .map(String::as_str)
+            })
+            .map(str::to_string)
         else {
             return;
         };
+        let id = id.as_str();
         if let Some(task) = message["task_id"].as_str() {
             self.subagent_tasks.insert(task.to_string(), id.to_string());
             #[cfg(feature = "v2")]
@@ -1257,14 +1286,10 @@ impl Claude {
         }
     }
 
-    /// A shell Claude Code runs in the background: shown as a terminal of
-    /// its own, whose id is its task's.
+    /// The shell of the task `task`, which the tool use `id` started: shown
+    /// as a terminal of its own, whose id is its task's.
     #[cfg(feature = "v2")]
-    fn shell_started(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
-        let (Some(task), Some(id)) = (message["task_id"].as_str(), message["tool_use_id"].as_str())
-        else {
-            return;
-        };
+    fn open_shell(&mut self, task: &str, id: &str, events: &mut Vec<AgentEvent>) {
         let Some(tool) = self.tools.get(id) else {
             return;
         };

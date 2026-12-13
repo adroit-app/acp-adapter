@@ -185,6 +185,11 @@ impl Background {
         }
     }
 
+    /// Whether the task `task` is running as far as Claude Code has said.
+    pub(super) fn running(&self, task: &str) -> bool {
+        self.lifecycle.contains_key(task)
+    }
+
     /// Whether the last snapshot told still stands.
     pub(super) fn reported(&self) -> bool {
         self.reported.is_some()
