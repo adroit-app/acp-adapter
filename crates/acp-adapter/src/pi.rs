@@ -262,6 +262,11 @@ impl Backend for PiBackend {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pi_takes_no_context_as_its_sessions_would_replay_it_as_the_user_s() {
+        assert!(!PiBackend::new(PiConfig::new()).takes_context());
+    }
+
     fn strings(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|arg| arg.to_str().unwrap()).collect()
     }

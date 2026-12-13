@@ -428,7 +428,7 @@ async fn while_every_read_is_taken_a_prompt_goes_with_its_links_unread() {
 }
 
 #[tokio::test]
-async fn a_prompt_reaches_the_agent_with_its_images_and_other_commands_pass_in_order() {
+async fn a_prompt_reaches_the_agent_with_its_images_and_context_and_other_commands_pass_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shot.png");
     std::fs::write(&path, PNG).unwrap();
@@ -446,6 +446,7 @@ async fn a_prompt_reaches_the_agent_with_its_images_and_other_commands_pass_in_o
         .send(AgentCommand::Prompt {
             id: PromptId("p1".into()),
             prompt: vec![ContentBlock::ResourceLink(image_link(&uri, "image/png"))],
+            context: vec!["Plan first.".into()],
         })
         .unwrap();
     commands.send(AgentCommand::Interrupt).unwrap();
@@ -457,6 +458,7 @@ async fn a_prompt_reaches_the_agent_with_its_images_and_other_commands_pass_in_o
             prompt: vec![ContentBlock::Image(
                 ImageContent::new(PNG_BASE64, "image/png").uri(uri)
             )],
+            context: vec!["Plan first.".into()],
         })
     );
     assert_eq!(commanded.recv().await, Some(AgentCommand::Interrupt));
@@ -485,6 +487,7 @@ async fn a_prompt_whose_session_closes_while_its_images_are_read_is_dropped_with
         .send(AgentCommand::Prompt {
             id: PromptId("p1".into()),
             prompt: vec![hung_link()],
+            context: Vec::new(),
         })
         .unwrap();
     commands.send(AgentCommand::Interrupt).unwrap();
@@ -542,6 +545,7 @@ async fn a_prompt_read_as_its_session_closes_is_dropped() {
             .send(AgentCommand::Prompt {
                 id: PromptId("p1".into()),
                 prompt: vec![ContentBlock::Text(TextContent::new("hi"))],
+                context: Vec::new(),
             })
             .unwrap();
         drop(commands);

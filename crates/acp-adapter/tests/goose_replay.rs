@@ -129,6 +129,7 @@ fn a_turn_with_goose_s_own_message_ids_a_title_an_allowed_shell_command_and_usag
     let prompted = translation.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
+        context: Vec::new(),
     });
     assert_eq!(
         prompted.send[0]["id"], 2,

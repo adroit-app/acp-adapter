@@ -227,7 +227,9 @@ impl Translation {
             return step;
         };
         match command {
-            AgentCommand::Prompt { id, prompt } => {
+            // ACP has no place for context the agent would not replay as the
+            // user's message, so it is left out.
+            AgentCommand::Prompt { id, prompt, .. } => {
                 self.message = None;
                 let params = json!({ "sessionId": session.0, "prompt": prompt });
                 step.send

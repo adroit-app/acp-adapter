@@ -30,7 +30,7 @@ use crate::adapter::agent::{
 };
 use crate::adapter::client::{ClientCall, ClientSide};
 use crate::adapter::ext::{
-    DELIVERY, HeldPrompt, PromptMeta, QueueChangedNotification, QueueDeliverRequest,
+    CONTEXT, DELIVERY, HeldPrompt, PromptMeta, QueueChangedNotification, QueueDeliverRequest,
     QueueDeliverResponse, QueueListRequest, QueueListResponse, QueueRemoveRequest,
     QueueRemoveResponse, UsageLimitsChangedNotification,
 };
@@ -312,6 +312,12 @@ pub trait Backend: Send + Sync + 'static {
         Delivering::HOLD
     }
 
+    /// Whether the agent is given a prompt's context, apart from the user's
+    /// message and never replayed as theirs. One that is not leaves it out.
+    fn takes_context(&self) -> bool {
+        false
+    }
+
     fn waits_for_configuration(&self) -> bool {
         false
     }
@@ -486,16 +492,21 @@ pub(crate) fn offered_auth_methods(methods: &[AuthMethod], terminal: bool) -> Ve
 }
 
 /// The `_meta` of an `initialize` response: which ACP acp-adapter speaks,
-/// and which deliveries of a prompt sent during a turn the agent honours.
-pub(crate) fn revision_meta(delivering: Delivering) -> serde_json::Map<String, Value> {
+/// which deliveries of a prompt sent during a turn the agent honours, and
+/// whether it takes a prompt's context.
+pub(crate) fn revision_meta(
+    delivering: Delivering,
+    context: bool,
+) -> serde_json::Map<String, Value> {
+    let mut ours = json!({
+        "acp": crate::revision::acp_revision().to_json(),
+        DELIVERY: delivering,
+    });
+    if context {
+        ours[CONTEXT] = json!(1);
+    }
     let mut meta = serde_json::Map::new();
-    meta.insert(
-        "acpAdapter".into(),
-        json!({
-            "acp": crate::revision::acp_revision().to_json(),
-            DELIVERY: delivering,
-        }),
-    );
+    meta.insert("acpAdapter".into(), ours);
     meta
 }
 
@@ -1011,7 +1022,10 @@ impl<B: Backend> State<B> {
                 )
                 .auth_methods(auth_methods)
                 .agent_info(implementation)
-                .meta(revision_meta(self.backend.delivering())),
+                .meta(revision_meta(
+                    self.backend.delivering(),
+                    self.backend.takes_context(),
+                )),
         )
     }
 
@@ -1199,12 +1213,21 @@ impl<B: Backend> State<B> {
                 );
             }
         };
+        let context = match meta.context {
+            Ok(context) => context,
+            Err(error) => {
+                return responder.respond_with_error(
+                    agent_client_protocol::Error::invalid_params().data(error),
+                );
+            }
+        };
         let id = self.request_id();
         self.prompts.insert(id, responder);
         let submit = Submit {
             prompt: request.prompt,
             key: meta.key,
             delivery,
+            context,
         };
         self.with_session(&request.session_id, |session| session.prompt(id, submit));
         Ok(())

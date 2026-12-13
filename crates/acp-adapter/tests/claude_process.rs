@@ -741,6 +741,7 @@ async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation
         .send(AgentCommand::Prompt {
             id: PromptId("p1".into()),
             prompt: vec!["one".into()],
+            context: Vec::new(),
         })
         .unwrap();
     let mut events = again.link.events;

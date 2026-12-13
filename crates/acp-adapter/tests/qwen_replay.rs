@@ -154,6 +154,7 @@ fn a_turn_with_thoughts_a_read_through_the_client_an_allowed_edit_a_title_and_us
     let prompted = translation.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
+        context: Vec::new(),
     });
     assert_eq!(
         prompted.send[0]["id"], 2,

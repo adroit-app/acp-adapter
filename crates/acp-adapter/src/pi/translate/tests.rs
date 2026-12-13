@@ -48,6 +48,7 @@ fn prompt(text: &str) -> AgentCommand {
     AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from(text.to_string())],
+        context: Vec::new(),
     }
 }
 
@@ -513,4 +514,15 @@ fn a_free_text_dialog_is_a_question_instead_of_being_cancelled() {
     assert!(
         matches!(&step.events[..], [AgentEvent::Asked { question: Question::Choice { questions, .. }, .. }] if questions[0].options.is_empty())
     );
+}
+
+#[test]
+fn a_prompt_s_context_is_not_sent_as_pi_would_replay_it_as_the_user_s() {
+    let mut pi = opened();
+    let sent = pi.command(AgentCommand::Prompt {
+        id: PromptId("p1".into()),
+        prompt: vec![ContentBlock::from("hi".to_string())],
+        context: vec!["Plan first.".into()],
+    });
+    assert_eq!(sent.send[0]["message"], "hi");
 }

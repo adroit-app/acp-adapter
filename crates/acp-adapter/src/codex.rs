@@ -232,6 +232,12 @@ impl Backend for CodexBackend {
         }
     }
 
+    /// As application context, which Codex gives the model as a developer
+    /// message that its thread never shows as the user's.
+    fn takes_context(&self) -> bool {
+        true
+    }
+
     fn supports_permissions(&self) -> bool {
         true
     }
@@ -524,6 +530,11 @@ impl Backend for CodexBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_takes_a_prompt_s_context() {
+        assert!(CodexBackend::new(CodexConfig::new()).takes_context());
+    }
 
     fn new(session_id: SessionId) -> Open {
         Open {

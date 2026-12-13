@@ -88,6 +88,8 @@ pub struct Submit {
     pub key: Option<String>,
     /// How it reaches the agent if a turn runs when it comes.
     pub delivery: Delivery,
+    /// Text the agent is given with it that is not the user's message.
+    pub context: Vec<String>,
 }
 
 /// How a prompt request is answered.
@@ -195,6 +197,7 @@ pub enum Redelivery {
 struct Prompt {
     id: PromptId,
     prompt: Vec<ContentBlock>,
+    context: Vec<String>,
     key: Option<String>,
     /// The requests answered when this prompt is.
     waiting: Vec<RequestId>,
@@ -508,6 +511,7 @@ impl Session {
         let prompt = Prompt {
             id,
             prompt: submit.prompt,
+            context: submit.context,
             key: submit.key,
             waiting: vec![request],
             delivery: self.delivering.honoured(submit.delivery),
@@ -597,6 +601,7 @@ impl Session {
             id: prompt.id.clone(),
             prompt: prompt.prompt.clone(),
             delivery: prompt.delivery,
+            context: prompt.context.clone(),
         }));
         self.place(prompt);
     }
@@ -828,6 +833,7 @@ impl Session {
         effects.push(Effect::Agent(AgentCommand::Prompt {
             id: prompt.id.clone(),
             prompt: prompt.prompt.clone(),
+            context: prompt.context.clone(),
         }));
         self.run(prompt, effects);
     }
@@ -1053,6 +1059,7 @@ impl Session {
                     let prompt = Prompt {
                         id: self.prompt_id(None),
                         prompt: vec![ContentBlock::from(text)],
+                        context: Vec::new(),
                         key: None,
                         waiting: Vec::new(),
                         delivery: Delivery::Later,

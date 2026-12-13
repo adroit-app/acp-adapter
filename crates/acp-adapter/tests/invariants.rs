@@ -252,6 +252,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                         prompt: vec![ContentBlock::from(text)],
                         key,
                         delivery: delivery(&mut rng),
+                        context: Vec::new(),
                     },
                 )
             }

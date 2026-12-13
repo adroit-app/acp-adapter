@@ -88,6 +88,7 @@ fn replay(name: &str) -> Vec<Value> {
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Fix the failing test".to_string())],
+        context: Vec::new(),
     });
     let output = std::fs::read_to_string(fixture(&format!("{name}.jsonl"))).unwrap();
     output
@@ -107,6 +108,7 @@ fn delivered(name: &str, delivery: Delivery) -> (usize, usize, Vec<usize>, Claud
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Run two commands".to_string())],
+        context: Vec::new(),
     });
     let output = std::fs::read_to_string(fixture(&format!("{name}.jsonl"))).unwrap();
     let mut events = Vec::new();
@@ -126,6 +128,7 @@ fn delivered(name: &str, delivery: Delivery) -> (usize, usize, Vec<usize>, Claud
                     delivery,
                     id: PromptId("p2".into()),
                     prompt: vec![ContentBlock::from("Also say BANANA".to_string())],
+                    context: Vec::new(),
                 });
             }
             events.push(event);
@@ -291,6 +294,7 @@ fn a_background_shell_shows_as_a_terminal_that_exits_with_its_task() {
     claude.command(AgentCommand::Prompt {
         id: PromptId("p1".into()),
         prompt: vec![ContentBlock::from("Run it in the background".to_string())],
+        context: Vec::new(),
     });
     let output = std::fs::read_to_string(fixture("background-shell.jsonl")).unwrap();
     let mut events = Vec::new();

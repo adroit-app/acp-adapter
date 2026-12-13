@@ -295,6 +295,7 @@ fn run(seed: u64, steps: usize) -> (u32, usize, u32, u32) {
                             1 => Delivery::Next,
                             _ => Delivery::Later,
                         },
+                        context: Vec::new(),
                     },
                 );
                 rig.effects(effects);

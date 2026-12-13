@@ -278,7 +278,9 @@ impl Pi {
     pub fn command(&mut self, command: AgentCommand) -> Step {
         let mut step = Step::default();
         match command {
-            AgentCommand::Prompt { id, prompt } => {
+            // Pi takes a prompt as one message, which its session replays as
+            // the user's: context has no place in it the user would not see.
+            AgentCommand::Prompt { id, prompt, .. } => {
                 if self.phase == Phase::Gone {
                     step.events.push(AgentEvent::TurnFailed {
                         error: "Pi has ended".into(),

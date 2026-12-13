@@ -316,13 +316,18 @@ where
                     None => break,
                 },
             };
-            let (id, prompt, delivery) = match command {
-                AgentCommand::Prompt { id, prompt } => (id, prompt, None),
+            let (id, prompt, delivery, context) = match command {
+                AgentCommand::Prompt {
+                    id,
+                    prompt,
+                    context,
+                } => (id, prompt, None, context),
                 AgentCommand::Deliver {
                     id,
                     prompt,
                     delivery,
-                } => (id, prompt, Some(delivery)),
+                    context,
+                } => (id, prompt, Some(delivery), context),
                 command => {
                     if agent.send(command).is_err() {
                         break;
@@ -346,8 +351,13 @@ where
                         None => return,
                     },
                     prompt = &mut reading => break match delivery {
-                        Some(delivery) => AgentCommand::Deliver { id, prompt, delivery },
-                        None => AgentCommand::Prompt { id, prompt },
+                        Some(delivery) => AgentCommand::Deliver {
+                            id,
+                            prompt,
+                            delivery,
+                            context,
+                        },
+                        None => AgentCommand::Prompt { id, prompt, context },
                     },
                 }
             };

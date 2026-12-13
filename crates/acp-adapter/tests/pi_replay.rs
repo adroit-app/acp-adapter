@@ -125,6 +125,7 @@ fn prompt(id: &str, text: &str) -> AgentCommand {
     AgentCommand::Prompt {
         id: PromptId(id.into()),
         prompt: vec![ContentBlock::from(text.to_string())],
+        context: Vec::new(),
     }
 }
 

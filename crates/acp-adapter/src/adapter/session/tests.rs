@@ -26,6 +26,7 @@ fn submit(prompt: &str) -> Submit {
         prompt: text(prompt),
         key: None,
         delivery: Delivery::Later,
+        context: Vec::new(),
     }
 }
 
@@ -41,7 +42,7 @@ fn sent(effects: &[Effect]) -> Vec<(PromptId, String)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Agent(AgentCommand::Prompt { id, prompt }) => match &prompt[0] {
+            Effect::Agent(AgentCommand::Prompt { id, prompt, .. }) => match &prompt[0] {
                 ContentBlock::Text(text) => Some((id.clone(), text.text.clone())),
                 _ => None,
             },
@@ -1685,6 +1686,7 @@ fn delivered(effects: &[Effect]) -> Vec<(PromptId, String, Delivery)> {
                 id,
                 prompt,
                 delivery,
+                ..
             }) => match &prompt[0] {
                 ContentBlock::Text(text) => Some((id.clone(), text.text.clone(), *delivery)),
                 _ => None,
@@ -2544,4 +2546,90 @@ fn cancelling_withdraws_the_suggestion() {
         Vec::<Vec<String>>::new(),
         "withdrawn once"
     );
+}
+
+// A prompt's context goes to the agent with the prompt, wherever the prompt
+// waits first, and is never the user's message.
+
+fn with_context(prompt: &str, context: &[&str]) -> Submit {
+    Submit {
+        context: context.iter().map(|item| item.to_string()).collect(),
+        ..submit(prompt)
+    }
+}
+
+/// The context each prompt the effects send or deliver to the agent carries.
+fn contexts(effects: &[Effect]) -> Vec<Vec<String>> {
+    commands(effects)
+        .into_iter()
+        .filter_map(|command| match command {
+            AgentCommand::Prompt { context, .. } | AgentCommand::Deliver { context, .. } => {
+                Some(context)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_prompt_s_context_goes_to_the_agent_with_it_apart_from_its_content() {
+    let mut session = session();
+    let effects = session.prompt(RequestId(1), with_context("hi", &["Plan first."]));
+    assert_eq!(sent(&effects).len(), 1);
+    assert_eq!(sent(&effects)[0].1, "hi");
+    assert_eq!(contexts(&effects), [vec!["Plan first.".to_string()]]);
+}
+
+#[test]
+fn a_held_prompt_takes_its_context_to_the_agent_when_it_runs() {
+    let (mut session, _) = running(session(), &[]);
+    session.prompt(RequestId(2), with_context("second", &["Plan first."]));
+    assert_eq!(queued(&session), [("second".into(), Delivery::Later)]);
+    let effects = session.agent(ended());
+    assert_eq!(sent(&effects)[0].1, "second");
+    assert_eq!(contexts(&effects), [vec!["Plan first.".to_string()]]);
+}
+
+#[test]
+fn a_prompt_delivered_into_a_turn_takes_its_context() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let effects = session.prompt(
+        RequestId(2),
+        Submit {
+            delivery: Delivery::Next,
+            ..with_context("second", &["Plan first."])
+        },
+    );
+    assert_eq!(delivered(&effects)[0].1, "second");
+    assert_eq!(contexts(&effects), [vec!["Plan first.".to_string()]]);
+}
+
+#[test]
+fn a_prompt_given_back_and_run_later_keeps_its_context() {
+    let (mut session, _) = running(session().with_delivering(TAKES_IN), &[]);
+    let given = session.prompt(
+        RequestId(2),
+        Submit {
+            delivery: Delivery::Next,
+            ..with_context("second", &["Plan first."])
+        },
+    );
+    let (id, _, _) = delivered(&given)[0].clone();
+    session.deliver(RequestId(3), &id, Delivery::Later);
+    session.agent(AgentEvent::Recalled { id, recalled: true });
+    let effects = session.agent(ended());
+    assert_eq!(sent(&effects)[0].1, "second");
+    assert_eq!(contexts(&effects), [vec!["Plan first.".to_string()]]);
+}
+
+#[test]
+fn v2_a_prompt_s_context_is_not_in_the_user_s_message() {
+    let mut session = v2();
+    let effects = session.prompt(RequestId(1), with_context("hi", &["Plan first."]));
+    let (id, _) = sent(&effects)[0].clone();
+    let taken = session.agent(AgentEvent::Taken { id: id.clone() });
+    assert!(taken.contains(&Effect::Inserted {
+        id,
+        prompt: text("hi")
+    }));
 }

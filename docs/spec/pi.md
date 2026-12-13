@@ -92,5 +92,7 @@ acp-adapter does not serve:
 
 - session titles a client sets;
 - session modes;
+- a prompt's [context](acp-extensions.md#context-with-a-prompt): Pi takes
+  a prompt as one message, which its sessions replay as the user's;
 - a sessions directory set only in Pi's settings: pass it with
   `--session-dir`.
