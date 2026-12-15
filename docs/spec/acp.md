@@ -173,5 +173,7 @@ is refused as not found.
 - An agent that speaks only ACP v2.
 - A prompt's [context](acp-extensions.md#context-with-a-prompt): ACP has
   no place for text the agent would not replay as the user's message.
+- A session's [standing instructions](acp-extensions.md#standing-instructions):
+  ACP has no place for them, so they are refused.
 - Requests the agent makes of the client other than permissions, form
   elicitations, files and terminals.

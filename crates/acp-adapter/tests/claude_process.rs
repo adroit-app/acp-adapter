@@ -716,6 +716,7 @@ async fn a_fork_opened_again_before_any_turn_replays_and_copies_the_conversation
         given_up: Default::default(),
         client: Default::default(),
         prompt_suggestions: false,
+        instructions: None,
     };
     // Taken over, then closed before any turn, as a restart does.
     let first = backend

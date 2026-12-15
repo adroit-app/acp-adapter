@@ -63,6 +63,29 @@ fn a_new_session_starts_a_thread_whose_id_becomes_the_session_s() {
 }
 
 #[test]
+fn a_session_s_instructions_are_the_thread_s_developer_instructions_however_it_opens() {
+    for (thread, fork, method) in [
+        (None, false, "thread/start"),
+        (Some("thr-1"), false, "thread/resume"),
+        (Some("thr-1"), true, "thread/fork"),
+    ] {
+        let (_, sent) = opened(Start {
+            thread: thread.map(Into::into),
+            fork,
+            instructions: Some("Keep your plan on the timeline.".into()),
+            ..start()
+        });
+        assert_eq!(sent[2]["method"], method);
+        assert_eq!(
+            sent[2]["params"]["developerInstructions"],
+            "Keep your plan on the timeline."
+        );
+    }
+    let (_, sent) = opened(start());
+    assert!(sent[2]["params"].get("developerInstructions").is_none());
+}
+
+#[test]
 fn a_session_that_goes_on_with_a_thread_resumes_it() {
     let (_, sent) = opened(Start {
         thread: Some("thr-1".into()),

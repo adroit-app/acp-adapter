@@ -10,6 +10,7 @@ pub mod client;
 #[cfg(feature = "v2")]
 pub mod convert;
 pub mod ext;
+pub mod instructions;
 pub mod permissions;
 pub mod server;
 pub mod session;

@@ -95,6 +95,10 @@ pub struct Open {
     /// suggests only when asked is asked to. Only ever set with the
     /// `prompt-suggestions` feature.
     pub prompt_suggestions: bool,
+    /// Standing instructions for the whole session, which the backend gives
+    /// the agent where [`Backend::instructions`] says. Only ever set for a
+    /// backend that takes them.
+    pub instructions: Option<String>,
 }
 
 /// Tells [`Backend::open`] that the session it opens is no longer wanted:
@@ -318,6 +322,13 @@ pub trait Backend: Send + Sync + 'static {
         false
     }
 
+    /// Where the agent puts a session's standing instructions
+    /// ([`Open::instructions`]), or `None` when it takes none: a client's
+    /// instructions are then refused rather than dropped.
+    fn instructions(&self) -> Option<super::instructions::Placement> {
+        None
+    }
+
     fn waits_for_configuration(&self) -> bool {
         false
     }
@@ -493,17 +504,18 @@ pub(crate) fn offered_auth_methods(methods: &[AuthMethod], terminal: bool) -> Ve
 
 /// The `_meta` of an `initialize` response: which ACP acp-adapter speaks,
 /// which deliveries of a prompt sent during a turn the agent honours, and
-/// whether it takes a prompt's context.
-pub(crate) fn revision_meta(
-    delivering: Delivering,
-    context: bool,
-) -> serde_json::Map<String, Value> {
+/// whether it takes a prompt's context, and where it puts a session's
+/// standing instructions.
+pub(crate) fn revision_meta(backend: &impl Backend) -> serde_json::Map<String, Value> {
     let mut ours = json!({
         "acp": crate::revision::acp_revision().to_json(),
-        DELIVERY: delivering,
+        DELIVERY: backend.delivering(),
     });
-    if context {
+    if backend.takes_context() {
         ours[CONTEXT] = json!(1);
+    }
+    if let Some(placement) = backend.instructions() {
+        ours[super::instructions::KEY] = json!(placement);
     }
     let mut meta = serde_json::Map::new();
     meta.insert("acpAdapter".into(), ours);
@@ -859,21 +871,27 @@ impl<B: Backend> State<B> {
             Inbox::Load(request, responder) => self.load_session(*request, responder),
             #[cfg(feature = "session-fork")]
             Inbox::Fork(request, responder) => {
-                if !self.backend.info().fork_session {
-                    responder.respond_with_error(agent_client_protocol::Error::method_not_found())
-                } else {
-                    let open = Open {
-                        session_id: fork_id(),
-                        cwd: request.cwd,
-                        mcp_servers: request.mcp_servers,
-                        load: false,
-                        fork: Some(request.session_id),
-                        replay: true,
-                        given_up: GivenUp::default(),
-                        client: self.client.clone(),
-                        prompt_suggestions: self.view.prompt_suggestions,
-                    };
-                    self.open(open, Then::Fork(responder))
+                let instructions =
+                    super::instructions::accept(request.meta.as_ref(), self.backend.instructions());
+                match (self.backend.info().fork_session, instructions) {
+                    (false, _) => responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found()),
+                    (true, Err(error)) => responder.respond_with_error(error),
+                    (true, Ok(instructions)) => {
+                        let open = Open {
+                            session_id: fork_id(),
+                            cwd: request.cwd,
+                            mcp_servers: request.mcp_servers,
+                            load: false,
+                            fork: Some(request.session_id),
+                            replay: true,
+                            given_up: GivenUp::default(),
+                            client: self.client.clone(),
+                            prompt_suggestions: self.view.prompt_suggestions,
+                            instructions,
+                        };
+                        self.open(open, Then::Fork(responder))
+                    }
                 }
             }
             Inbox::Opened(done) => self.opened(*done),
@@ -1022,10 +1040,7 @@ impl<B: Backend> State<B> {
                 )
                 .auth_methods(auth_methods)
                 .agent_info(implementation)
-                .meta(revision_meta(
-                    self.backend.delivering(),
-                    self.backend.takes_context(),
-                )),
+                .meta(revision_meta(self.backend.as_ref())),
         )
     }
 
@@ -1034,6 +1049,11 @@ impl<B: Backend> State<B> {
         request: NewSessionRequest,
         responder: Responder<NewSessionResponse>,
     ) -> agent_client_protocol::Result<()> {
+        let instructions =
+            match super::instructions::accept(request.meta.as_ref(), self.backend.instructions()) {
+                Ok(instructions) => instructions,
+                Err(error) => return responder.respond_with_error(error),
+            };
         let open = Open {
             session_id: self.backend.new_session_id(),
             cwd: request.cwd,
@@ -1044,6 +1064,7 @@ impl<B: Backend> State<B> {
             given_up: GivenUp::default(),
             client: self.client.clone(),
             prompt_suggestions: self.view.prompt_suggestions,
+            instructions,
         };
         self.open(open, Then::New(responder))
     }
@@ -1053,6 +1074,11 @@ impl<B: Backend> State<B> {
         request: LoadSessionRequest,
         responder: Responder<LoadSessionResponse>,
     ) -> agent_client_protocol::Result<()> {
+        let instructions =
+            match super::instructions::accept(request.meta.as_ref(), self.backend.instructions()) {
+                Ok(instructions) => instructions,
+                Err(error) => return responder.respond_with_error(error),
+            };
         let open = Open {
             session_id: request.session_id.clone(),
             cwd: request.cwd,
@@ -1063,6 +1089,7 @@ impl<B: Backend> State<B> {
             given_up: GivenUp::default(),
             client: self.client.clone(),
             prompt_suggestions: self.view.prompt_suggestions,
+            instructions,
         };
         self.open(open, Then::Load(responder))
     }
