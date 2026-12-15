@@ -71,6 +71,10 @@ repeats, and a prompt without context withdraws what the one before gave,
 though the model has already read it. A prompt that names a built-in
 operation is given none.
 
+A session's [standing instructions](acp-extensions.md#standing-instructions)
+are the thread's developer instructions, which Codex gives the model as a
+developer message, whether the thread starts, resumes or forks.
+
 ## What the client sees
 
 - The agent's text and the reasoning summaries Codex writes, as they

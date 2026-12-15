@@ -193,6 +193,10 @@ impl Backend for ClaudeBackend {
         true
     }
 
+    fn instructions(&self) -> Option<crate::adapter::instructions::Placement> {
+        Some(crate::adapter::instructions::Placement::SystemPrompt)
+    }
+
     fn validate_permissions(
         &self,
         profile: &crate::adapter::permissions::Profile,
@@ -518,6 +522,7 @@ impl Backend for ClaudeBackend {
                 config_dir: config_dir.clone(),
                 env,
                 pending_titles,
+                instructions: open.instructions,
             };
             if let Some((title, by_user)) = title {
                 let _ = events.send(AgentEvent::Titled { title, by_user });

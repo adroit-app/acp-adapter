@@ -84,8 +84,14 @@ pub enum Opening {
 }
 
 /// The arguments Pi is started with for a session, the permission gate at
-/// `gate` loaded.
-pub fn arguments(config: &PiConfig, gate: &Path, opening: &Opening) -> Vec<OsString> {
+/// `gate` loaded and the session's instructions in the file `instructions`
+/// appended to its system prompt.
+pub fn arguments(
+    config: &PiConfig,
+    gate: &Path,
+    opening: &Opening,
+    instructions: Option<&Path>,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--mode".into(), "rpc".into(), "-e".into(), gate.into()];
     match opening {
         Opening::New(id) => args.extend(["--session-id".into(), id.into()]),
@@ -96,6 +102,12 @@ pub fn arguments(config: &PiConfig, gate: &Path, opening: &Opening) -> Vec<OsStr
             "--session-id".into(),
             id.into(),
         ]),
+    }
+    // Pi reads a value naming a file that exists as that file, and any other
+    // as the text itself: the text is always passed as a file, so it is never
+    // taken for a path.
+    if let Some(instructions) = instructions {
+        args.extend(["--append-system-prompt".into(), instructions.into()]);
     }
     if let Some(dir) = &config.session_dir {
         args.extend(["--session-dir".into(), dir.into()]);
@@ -110,11 +122,13 @@ pub fn arguments(config: &PiConfig, gate: &Path, opening: &Opening) -> Vec<OsStr
     args
 }
 
-/// Writes the permission gate where Pi can load it: a fresh directory only
-/// this user can enter, kept by the session until its Pi ends. Not a shared
-/// file in the temporary directory: another user could plant or swap it
-/// before Pi loads it.
-fn gate() -> Result<(tempfile::TempDir, PathBuf), crate::acp::Error> {
+/// Writes the permission gate, and the session's instructions when it has
+/// any, where Pi can load them: a fresh directory only this user can enter,
+/// kept by the session until its Pi ends. Not shared files in the temporary
+/// directory: another user could plant or swap them before Pi loads them.
+type Private = (tempfile::TempDir, PathBuf, Option<PathBuf>);
+
+fn private(instructions: Option<&str>) -> Result<Private, crate::acp::Error> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("acp-adapter-pi-");
     // tempfile makes a directory 0o777 less the umask unless told otherwise.
@@ -132,7 +146,17 @@ fn gate() -> Result<(tempfile::TempDir, PathBuf), crate::acp::Error> {
             path.display()
         ))
     })?;
-    Ok((dir, path))
+    let instructions = instructions
+        .map(|text| {
+            let path = dir.path().join("instructions.md");
+            std::fs::write(&path, text).map(|()| path).map_err(|error| {
+                crate::acp::Error::internal_error().data(format!(
+                    "could not write the session's instructions: {error}"
+                ))
+            })
+        })
+        .transpose()?;
+    Ok((dir, path, instructions))
 }
 
 /// Pi behind the shared ACP agent.
@@ -169,6 +193,10 @@ impl Backend for PiBackend {
         }
     }
 
+    fn instructions(&self) -> Option<crate::adapter::instructions::Placement> {
+        Some(crate::adapter::instructions::Placement::SystemPrompt)
+    }
+
     fn list_sessions(
         &self,
         query: ListQuery,
@@ -189,7 +217,7 @@ impl Backend for PiBackend {
     fn open(&self, open: Open) -> BoxFuture<'static, Result<Opened, crate::acp::Error>> {
         let config = self.config.clone();
         let prepared = (|| -> Result<_, crate::acp::Error> {
-            let gate = gate()?;
+            let gate = private(open.instructions.as_deref())?;
             if !open.load && open.fork.is_none() {
                 return Ok((gate, Opening::New(open.session_id.0.to_string()), None));
             }
@@ -215,9 +243,9 @@ impl Backend for PiBackend {
             Ok((gate, opening, Some(history)))
         })();
         Box::pin(async move {
-            let ((gate_dir, gate), opening, history) = prepared?;
+            let ((gate_dir, gate, instructions), opening, history) = prepared?;
             let launch = process::Launch {
-                args: arguments(&config, &gate, &opening),
+                args: arguments(&config, &gate, &opening, instructions.as_deref()),
                 program: config.program,
                 cwd: open.cwd.clone(),
                 env: config.env,
@@ -231,7 +259,7 @@ impl Backend for PiBackend {
             }
             tokio::spawn(async move {
                 // Held until Pi stops, not just until it starts: Pi may read
-                // its extensions again while it runs.
+                // its extensions and instructions again while it runs.
                 let _gate_dir = gate_dir;
                 process::drive(opened.server, opened.pi, commanded, events).await;
             });
@@ -277,6 +305,7 @@ mod tests {
             &PiConfig::new(),
             Path::new("/tmp/gate.ts"),
             &Opening::New("s1".into()),
+            None,
         );
         assert_eq!(
             strings(&args),
@@ -297,6 +326,7 @@ mod tests {
             &config,
             Path::new("/tmp/gate.ts"),
             &Opening::File("/sessions/1_s1.jsonl".into()),
+            None,
         );
         assert_eq!(
             strings(&args),
@@ -319,6 +349,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_s_instructions_are_appended_to_pi_s_system_prompt_from_their_file() {
+        let args = arguments(
+            &PiConfig::new(),
+            Path::new("/tmp/gate.ts"),
+            &Opening::New("s1".into()),
+            Some(Path::new("/tmp/instructions.md")),
+        );
+        assert_eq!(
+            strings(&args)[6..],
+            ["--append-system-prompt", "/tmp/instructions.md"]
+        );
+    }
+
+    #[test]
+    fn the_instructions_file_holds_the_text_as_given_beside_the_gate() {
+        let (dir, gate, instructions) = private(Some("Keep your plan.\n")).unwrap();
+        let instructions = instructions.expect("a file");
+        assert_eq!(instructions.parent(), gate.parent());
+        assert!(instructions.starts_with(dir.path()));
+        assert_eq!(
+            std::fs::read_to_string(instructions).unwrap(),
+            "Keep your plan.\n"
+        );
+        let (_dir, _gate, none) = private(None).unwrap();
+        assert_eq!(none, None);
+    }
+
+    #[test]
     fn a_fork_copies_the_session_s_file_into_a_new_session_under_the_fork_s_id() {
         let args = arguments(
             &PiConfig::new(),
@@ -327,6 +385,7 @@ mod tests {
                 file: "/sessions/1_s1.jsonl".into(),
                 id: "s2".into(),
             },
+            None,
         );
         assert_eq!(
             strings(&args),
@@ -345,8 +404,8 @@ mod tests {
 
     #[test]
     fn each_gate_is_written_into_a_fresh_directory_of_its_own() {
-        let (first_dir, first) = gate().unwrap();
-        let (second_dir, second) = gate().unwrap();
+        let (first_dir, first, _) = private(None).unwrap();
+        let (second_dir, second, _) = private(None).unwrap();
 
         assert_eq!(std::fs::read_to_string(&first).unwrap(), GATE);
         assert_eq!(first.parent(), Some(first_dir.path()));
@@ -360,7 +419,7 @@ mod tests {
     fn only_the_user_running_the_adapter_can_enter_the_gate_s_directory() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        let (dir, _) = gate().unwrap();
+        let (dir, _, _) = private(None).unwrap();
 
         let metadata = std::fs::metadata(dir.path()).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
@@ -370,7 +429,7 @@ mod tests {
 
     #[test]
     fn the_gate_s_directory_is_removed_once_its_pi_no_longer_needs_it() {
-        let (dir, file) = gate().unwrap();
+        let (dir, file, _) = private(None).unwrap();
         let path = dir.path().to_path_buf();
 
         drop(dir);

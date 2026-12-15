@@ -132,6 +132,7 @@ struct Opening {
     /// The task opening it, which ends with the connection or a close.
     task: Aborting,
     permissions: Option<super::permissions::Profile>,
+    instructions: Option<String>,
 }
 
 /// The request an opening session answers once open.
@@ -374,6 +375,8 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
 
 struct Live {
     permissions: Option<super::permissions::Profile>,
+    /// The standing instructions the session was opened with.
+    instructions: Option<String>,
     generation: u64,
     restoring: Option<checkpoint::Restoring>,
     configuration_ready: bool,
@@ -892,7 +895,7 @@ impl<B: Backend> State<B> {
                 _ => None,
             })
             .collect();
-        let mut meta = revision_meta(self.backend.delivering(), self.backend.takes_context());
+        let mut meta = revision_meta(self.backend.as_ref());
         if self.backend.supports_permissions() {
             meta["acpAdapter"]
                 .as_object_mut()
@@ -943,6 +946,11 @@ impl<B: Backend> State<B> {
             Ok(profile) => profile,
             Err(error) => return responder.respond_with_error(error),
         };
+        let instructions =
+            match super::instructions::accept(request.meta.as_ref(), self.backend.instructions()) {
+                Ok(instructions) => instructions,
+                Err(error) => return responder.respond_with_error(error),
+            };
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -958,6 +966,7 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
             prompt_suggestions: self.prompt_suggestions,
+            instructions,
         };
         let then = Then::New(responder);
         #[cfg(feature = "session-options")]
@@ -974,6 +983,11 @@ impl<B: Backend> State<B> {
             Ok(profile) => profile,
             Err(error) => return responder.respond_with_error(error),
         };
+        let instructions =
+            match super::instructions::accept(request.meta.as_ref(), self.backend.instructions()) {
+                Ok(instructions) => instructions,
+                Err(error) => return responder.respond_with_error(error),
+            };
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -1002,6 +1016,15 @@ impl<B: Backend> State<B> {
                         .data("an open session's launch permission profile cannot be replaced"),
                 );
             }
+            if instructions
+                .as_ref()
+                .is_some_and(|given| live.instructions.as_ref() != Some(given))
+            {
+                return then.fail(
+                    crate::acp::Error::invalid_params()
+                        .data("an open session's standing instructions cannot be replaced"),
+                );
+            }
             if live.restoring.is_some() {
                 return then.fail(
                     crate::acp::Error::invalid_params()
@@ -1028,6 +1051,7 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
             prompt_suggestions: self.prompt_suggestions,
+            instructions,
         };
         self.open(open, then, permissions)
     }
@@ -1052,6 +1076,11 @@ impl<B: Backend> State<B> {
         {
             return responder.respond_with_error(crate::acp::Error::invalid_params().data("launch permission profiles are not supported when forking; start a new session instead"));
         }
+        let instructions =
+            match super::instructions::accept(request.meta.as_ref(), self.backend.instructions()) {
+                Ok(instructions) => instructions,
+                Err(error) => return responder.respond_with_error(error),
+            };
         #[cfg(feature = "session-options")]
         if let Err(error) = self.validate_initial(&request.config_options) {
             return responder.respond_with_error(error);
@@ -1070,6 +1099,7 @@ impl<B: Backend> State<B> {
             // v2 leaves the client's files and terminals to the agent.
             client: crate::adapter::ClientSide::default(),
             prompt_suggestions: self.prompt_suggestions,
+            instructions,
         };
         let then = Then::Fork(responder);
         #[cfg(feature = "session-options")]
@@ -1165,6 +1195,7 @@ impl<B: Backend> State<B> {
         }
         self.generation += 1;
         let cwd = open.cwd.clone();
+        let instructions = open.instructions.clone();
         let inbox = self.inbox.clone();
         let task = spawn_open_with_permissions(
             &self.backend,
@@ -1181,6 +1212,7 @@ impl<B: Backend> State<B> {
             then,
             task,
             permissions,
+            instructions,
         };
         self.opening.insert(proposed, opening);
         Ok(())
@@ -1210,6 +1242,7 @@ impl<B: Backend> State<B> {
             then,
             task,
             permissions,
+            instructions,
             ..
         } = self.opening.remove(&proposed).expect("just found");
         task.finished();
@@ -1269,6 +1302,7 @@ impl<B: Backend> State<B> {
             id.clone(),
             Live {
                 permissions,
+                instructions,
                 generation,
                 restoring: None,
                 configuration_ready: !self.backend.waits_for_configuration(),

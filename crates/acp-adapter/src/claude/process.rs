@@ -45,6 +45,10 @@ pub struct Launch {
     /// Titles the user set before the session had a transcript, by session,
     /// written once a turn made one.
     pub pending_titles: PendingTitles,
+    /// The session's standing instructions, appended to Claude Code's system
+    /// prompt. Claude Code does not keep them with the conversation, so every
+    /// start passes them again.
+    pub instructions: Option<String>,
 }
 
 /// Titles waiting for their session's transcript, by session id.
@@ -116,6 +120,10 @@ pub fn arguments(launch: &Launch, config: &Path, resume: bool) -> Vec<OsString> 
         .map(OsString::from),
     );
     args.push(config.as_os_str().to_owned());
+    if let Some(instructions) = &launch.instructions {
+        args.push("--append-system-prompt".into());
+        args.push(instructions.into());
+    }
     if let Some(model) = &launch.model {
         args.push("--model".into());
         args.push(model.into());
@@ -863,6 +871,7 @@ mod tests {
             config_dir: None,
             env: Vec::new(),
             pending_titles: PendingTitles::default(),
+            instructions: None,
         }
     }
 
@@ -959,6 +968,24 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn a_session_s_instructions_are_appended_to_the_system_prompt_on_every_start() {
+        let instructed = Launch {
+            instructions: Some("-Keep your plan on the timeline.".into()),
+            ..launch()
+        };
+        for resume in [false, true] {
+            let args = arguments(&instructed, Path::new("/tmp/mcp.json"), resume);
+            let at = args
+                .iter()
+                .position(|arg| arg == "--append-system-prompt")
+                .expect("the flag");
+            assert_eq!(args[at + 1], "-Keep your plan on the timeline.");
+        }
+        let args = arguments(&launch(), Path::new("/tmp/mcp.json"), false);
+        assert!(!args.iter().any(|arg| arg == "--append-system-prompt"));
     }
 
     #[test]

@@ -242,6 +242,10 @@ impl Backend for CodexBackend {
         true
     }
 
+    fn instructions(&self) -> Option<crate::adapter::instructions::Placement> {
+        Some(crate::adapter::instructions::Placement::DeveloperMessage)
+    }
+
     fn validate_permissions(
         &self,
         profile: &crate::adapter::permissions::Profile,
@@ -495,6 +499,7 @@ impl Backend for CodexBackend {
                 replay: open.load || open.fork.is_some(),
                 mcp_servers: open.mcp_servers,
                 check_sign_in: config.check_sign_in,
+                instructions: open.instructions,
             };
             let mut codex = translate::Codex::new(start);
             codex.set_launch_policy(policy);
@@ -547,6 +552,7 @@ mod tests {
             given_up: crate::adapter::GivenUp::default(),
             client: Default::default(),
             prompt_suggestions: false,
+            instructions: None,
         }
     }
 

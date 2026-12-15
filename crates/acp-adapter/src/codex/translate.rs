@@ -60,6 +60,9 @@ pub struct Start {
     /// Whether the thread opens only once the app server says an account is
     /// signed in.
     pub check_sign_in: bool,
+    /// The session's standing instructions, given as the thread's developer
+    /// instructions whether it starts, resumes or forks.
+    pub instructions: Option<String>,
 }
 
 /// What one message or command comes to.
@@ -884,6 +887,9 @@ impl Codex {
         self.launch_policy.apply(&mut params);
         if let Some(model) = &self.start.model {
             params["model"] = json!(model);
+        }
+        if let Some(instructions) = &self.start.instructions {
+            params["developerInstructions"] = json!(instructions);
         }
         let servers = mcp_config(&self.start.mcp_servers);
         if !servers.is_empty() {

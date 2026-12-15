@@ -23,6 +23,10 @@ sets ([environment.md](environment.md)). Pi's sessions are found where that
 environment says Pi keeps them, or in the directory given with
 `--session-dir` (`PiConfig::session_dir`), which acp-adapter passes on to Pi.
 
+A session's [standing instructions](acp-extensions.md#standing-instructions)
+are appended to Pi's system prompt, as given, whether the session is new,
+loaded or forked.
+
 ## Prompts
 
 A prompt may carry text, images, links to files and embedded files; the

@@ -11,6 +11,7 @@ use.
 | `_meta.idempotencyKey` | served | v2's own `idempotencyKey` |
 | `_meta.acpAdapter.delivery` | served | served |
 | `_meta.acpAdapter.context` | served | served |
+| `_meta.acpAdapter.instructions` on setup | served | served |
 | `_acp-adapter/queue/*` | served | served |
 | `_meta.acpAdapter.thinkingTokens` | served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on tool calls, compactions and subagents | served | served |
@@ -215,6 +216,42 @@ agent that is not, because it has no way to keep the context out of the
 user's messages, is given the prompt without it. Absent or null means no
 context, empty or blank items are skipped, and any value other than a list
 of strings is rejected with `-32602`.
+
+## Standing instructions
+
+A client may give a session instructions that hold for the whole session,
+such as how to work inside the host and which of its tools to use, in
+`_meta.acpAdapter.instructions` of `session/new`, `session/load`,
+`session/resume` or `session/fork`:
+
+```json
+{ "_meta": { "acpAdapter": { "instructions": "Keep your plan on the host's timeline with the timeline_tasks tool." } } }
+```
+
+They reach the agent through its own channel for instructions, never as a
+user message: they are not told, replayed or listed as the user's. An agent
+that takes them says where they go in `initialize`, in
+`_meta.acpAdapter.instructions`:
+
+```json
+{ "_meta": { "acpAdapter": { "instructions": "system_prompt" } } }
+```
+
+- `system_prompt`: appended to the agent's own system prompt.
+- `developer_message`: given to the model as a developer message, apart
+  from the user's messages.
+
+Each agent's page says how it is given them. An agent that does not say
+either refuses instructions with `-32602`, so a client can rely on
+instructions it sent reaching the agent. Absent, null, empty or blank text
+is no instructions; any value other than a string is rejected with
+`-32602`. Both are refused before a session opens.
+
+The adapter does not keep a session's instructions beyond the process
+that runs it: a client sends them again whenever it loads, resumes or forks
+a session. On v2, resuming a session open on the connection keeps the
+instructions it was opened with; asking for others is rejected. A native
+terminal continuation does not carry them.
 
 ## `_acp-adapter/queue/list`
 

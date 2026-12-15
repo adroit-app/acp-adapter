@@ -58,6 +58,10 @@ Claude Code in the same user message, after the prompt, each item as a
 system reminder of the kind Claude Code adds itself. A loaded or forked
 conversation does not replay it as the user's.
 
+A session's [standing instructions](acp-extensions.md#standing-instructions)
+are appended to Claude Code's system prompt, each time acp-adapter starts
+or resumes its `claude`.
+
 ## What the client sees
 
 - The agent's text and the thinking it writes out, as they stream. Thinking
