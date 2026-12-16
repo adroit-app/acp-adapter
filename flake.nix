@@ -105,7 +105,25 @@
             config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "claude-code";
           };
         in
-        {
+        rec {
+          # Cross-link Darwin code on Linux; the SDK is a build input only.
+          cross = pkgs.mkShell {
+            packages = [
+              (rust.override { targets = [ "aarch64-apple-darwin" ]; })
+              pkgs.cargo-zigbuild
+              pkgs.just
+            ];
+            MACOSX_DEPLOYMENT_TARGET = "11.0";
+            SDKROOT = pkgs.runCommand "macos-sdk-26.1" { } ''
+              mkdir -p "$out"
+              tar -xJf ${
+                pkgs.fetchurl {
+                  url = "https://github.com/joseluisq/macosx-sdks/releases/download/26.1/MacOSX26.1.sdk.tar.xz";
+                  sha256 = "beee7212d265a6d2867d0236cc069314b38d5fb3486a6515734e76fa210c784c";
+                }
+              } -C "$out" --strip-components=1
+            '';
+          };
           default = pkgs.mkShell { inherit packages; };
           # The agents acp-adapter runs, at the versions nixpkgs carries, to
           # record a replay fixture or try a backend by hand. Kept out of the

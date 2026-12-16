@@ -218,6 +218,22 @@ Gemini CLI, OpenCode, Goose, Qwen Code and Pi), at the versions nixpkgs
 carries, to record a replay fixture or try a backend by hand. Each still
 needs your own sign-in; CI never runs them.
 
+### CI platforms
+
+Routine CI runs on Linux and Windows. It also compiles and links Darwin Rust binaries
+and tests on Linux with `nix develop .#cross -c just darwin`; this does not
+run the resulting programs. The cross shell pins Zig through nixpkgs and a
+checksum-verified macOS SDK, with macOS 11 as the deployment target.
+
+Use the **Native verification** workflow on the intended branch to run the
+macOS tests and archive. There is no scheduled native build. Run it before releasing
+changes that need native execution coverage; a Linux cross-build cannot
+verify AppKit, system integration or runtime behavior.
+
+Release Darwin CLI archives are cross-built on Linux. Darwin Nix packages
+remain available from source; their build can be requested through the
+native workflow, while routine Nix builds cover both Linux architectures.
+
 ### Releasing
 
 Write the notes and publish a GitHub release with a new tag `vX.Y.Z` on
