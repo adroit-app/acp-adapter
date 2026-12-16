@@ -40,7 +40,7 @@ whatever the agent.
 
 ## Quality gate
 
-Run `just ci` before reporting a change as done. Routine CI runs the same recipe on Linux and Windows.
+Run `just ci` before reporting a change as done. Routine CI runs the same recipe on Linux.
 Darwin compilation runs on Linux with `nix develop .#cross -c just darwin`;
 macOS execution checks are requested through the Native verification workflow.
 
