@@ -52,9 +52,18 @@ workflows:
     zizmor --min-severity low --config .github/zizmor.yml .
 
 # Everything CI runs.
-ci: fmt-check lint test stamp-check package
+ci: fmt-check lint test stamp-check package archive-check
 
 # Compare the installed CLI's native messages and fields with the reviewed
 # inventory. No account, agent turn or network port is needed.
 codex-schema-check program="codex":
     tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT && {{ program }} app-server generate-json-schema --experimental --out "$tmp" && CODEX_SCHEMA_DIR="$tmp" cargo test -p acp-adapter --test codex_schema -- --include-ignored
+
+# Verify both native and cross-built release archives without a compiler.
+archive-check:
+    bash scripts/test-archive.sh
+
+# Compile and link Darwin binaries and tests; run them on macOS separately.
+darwin:
+    cargo zigbuild --locked --workspace --all-targets --target aarch64-apple-darwin
+    cargo zigbuild --locked -p acp-adapter --all-targets --target aarch64-apple-darwin

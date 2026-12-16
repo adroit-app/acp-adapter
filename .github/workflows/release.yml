@@ -70,9 +70,9 @@ jobs:
       cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   # The program, prebuilt, in an archive per target, as `just archive` builds
-  # it on every pull request. Built with rustup, not Nix, so the binary never
-  # refers into /nix/store, and without caches, so nothing a pull request
-  # wrote can reach a published binary. Unsigned: the linker signs a macOS
+  # it on every pull request. Native targets use rustup; Darwin uses the
+  # pinned cross shell and Apple SDK. Builds start without PR caches, so
+  # nothing a pull request wrote can reach a published binary. Unsigned: the linker signs a macOS
   # binary ad hoc, and Homebrew installs it without quarantine.
   build:
     name: build (${{ matrix.target }})
@@ -84,7 +84,7 @@ jobs:
           # distributions.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: aarch64-apple-darwin, os: ubuntu-22.04 }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -102,8 +102,14 @@ jobs:
       - run: rustup toolchain install
       - name: Stamp the version
         run: perl scripts/stamp-version.pl "${TAG#v}"
+      - uses: cachix/install-nix-action@v32
+        if: matrix.target == 'aarch64-apple-darwin'
       - name: Archive
+        if: matrix.target != 'aarch64-apple-darwin'
         run: scripts/archive.sh "${TAG#v}" "$TARGET" dist
+      - name: Cross-build the Darwin archive
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: nix develop .#cross -c env CARGO_BUILD=zigbuild scripts/archive.sh "${TAG#v}" "$TARGET" dist
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}

@@ -17,7 +17,7 @@ if [ -z "$target" ]; then
   target="$(rustc -vV | perl -ne 'print $1 if /^host: (\S+)/')"
 fi
 
-cargo build --release --locked --target "$target" -p acp-adapter-cli
+cargo "${CARGO_BUILD:-build}" --release --locked --target "$target" -p acp-adapter-cli
 
 name="acp-adapter-v${version}-${target}"
 mkdir -p "$dir"

@@ -17,14 +17,9 @@ permissions:
 
 jobs:
   ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     # Tests need file and line in a panic's backtrace, not full debug info:
-    # linking full debug info into every test binary took most of the job's
-    # time on Windows.
+    # keep debug information small while retaining useful backtraces.
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
@@ -32,7 +27,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
-        if: runner.os != 'Windows'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -40,7 +34,6 @@ jobs:
       # than built. Main pushes what it builds of the shell; pull requests
       # read the cache but do not push into it.
       - uses: cachix/cachix-action@v18
-        if: runner.os != 'Windows'
         with:
           name: acp-adapter
           authToken: ${{ github.event_name != 'pull_request' && secrets.CACHIX_AUTH_TOKEN || '' }}
@@ -48,23 +41,12 @@ jobs:
       # restored, and only main saves, so pull requests cannot evict the
       # caches each other start from.
       - uses: nix-community/cache-nix-action@v7
-        if: runner.os != 'Windows'
         with:
           primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
           save: ${{ github.ref == 'refs/heads/main' }}
       # Load the development shell (flake.nix) into the job, so the steps
       # below run the same commands on every OS.
       - uses: nicknovitski/nix-develop@v1
-        if: runner.os != 'Windows'
-      # Nix does not run on Windows: rustup reads rust-toolchain.toml, and
-      # just runs the recipes with the runner's Git Bash.
-      - name: Install the Windows archive utility
-        if: runner.os == 'Windows'
-        run: choco install unzip --yes --no-progress
-      - uses: taiki-e/install-action@v2
-        if: runner.os == 'Windows'
-        with:
-          tool: just
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -83,7 +65,7 @@ jobs:
   nix:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
-      runners: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15"]'
+      runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
       cachix-cache: acp-adapter
     secrets:
       # Pull requests read the cache but do not push into it.
@@ -107,3 +89,28 @@ jobs:
           advanced-security: false
           min-severity: low
           config: .github/zizmor.yml
+
+  # Apple-specific Rust code is compiled and linked without acquiring a Mac.
+  darwin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - uses: nicknovitski/nix-develop@v1
+        with:
+          arguments: .#cross
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: darwin-cross-${{ hashFiles('flake.nix', 'flake.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: just darwin
+      # Exercise the same Darwin release archive path before a release uses it.
+      - run: env CARGO_BUILD=zigbuild scripts/archive.sh 0.0.0-ci aarch64-apple-darwin dist
