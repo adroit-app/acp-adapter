@@ -73,33 +73,62 @@ fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }
 
-/// A shell command without the shell Codex wraps it in: `bash -lc 'ls'` is
-/// `ls`.
+/// A shell command without the shell Codex wraps it in: `bash -lc 'ls'` and
+/// `/opt/homebrew/bin/bash -lc 'ls'` are both `ls`.
 pub fn strip_shell(command: &str) -> String {
-    let rest = ["/bin/bash", "/bin/zsh", "/bin/sh", "bash", "zsh", "sh"]
+    unwrap_shell(command).unwrap_or_else(|| command.to_string())
+}
+
+fn unwrap_shell(command: &str) -> Option<String> {
+    let (shell, rest) = command.split_once(' ')?;
+    let name = shell.rsplit('/').next()?;
+    if !["bash", "zsh", "sh", "dash", "ksh"].contains(&name) {
+        return None;
+    }
+    let script = ["-lc ", "-c ", "-l -c "]
         .iter()
-        .find_map(|shell| command.strip_prefix(shell))
-        .and_then(|rest| rest.strip_prefix(' '))
-        .map(str::trim_start);
-    let Some(rest) = rest else {
-        return command.to_string();
-    };
-    let Some(rest) = ["-lc ", "-c ", "-l -c "]
-        .iter()
-        .find_map(|flag| rest.strip_prefix(flag))
-    else {
-        return command.to_string();
-    };
-    let rest = rest.trim();
-    for quote in ['\'', '"'] {
-        if rest.len() >= 2 && rest.starts_with(quote) && rest.ends_with(quote) {
-            let inner = &rest[1..rest.len() - 1];
-            if !inner.contains(quote) {
-                return inner.to_string();
-            }
+        .find_map(|flag| rest.trim_start().strip_prefix(flag))?;
+    shell_word(script.trim()).filter(|script| !script.is_empty())
+}
+
+/// The text of `source` read as exactly one POSIX shell word, or `None` when
+/// it is not one. Anything a shell would expand or split on outside quotes
+/// makes it not one word: the title would otherwise claim a script the shell
+/// never ran.
+fn shell_word(source: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        '\n' => {}
+                        c @ ('$' | '`' | '"' | '\\') => word.push(c),
+                        c => {
+                            word.push('\\');
+                            word.push(c);
+                        }
+                    },
+                    c => word.push(c),
+                }
+            },
+            '\\' => match chars.next()? {
+                '\n' => {}
+                c => word.push(c),
+            },
+            c if c.is_whitespace() || ";&|<>()$`".contains(c) => return None,
+            c => word.push(c),
         }
     }
-    rest.to_string()
+    Some(word)
 }
 
 /// The one action a command was parsed as, when Codex parsed it as one.
@@ -677,6 +706,56 @@ mod tests {
         assert_eq!(described.raw_input["command"], "cargo test -p acp-adapter");
         assert_eq!(strip_shell("ls -la"), "ls -la");
         assert_eq!(strip_shell("bash -c \"echo 'hi'\""), "echo 'hi'");
+    }
+
+    #[test]
+    fn the_wrapping_shell_is_dropped_wherever_it_is_installed() {
+        assert_eq!(
+            strip_shell("/Users/alisue/.nix-profile/bin/zsh -lc 'cargo test'"),
+            "cargo test"
+        );
+        assert_eq!(strip_shell("/opt/homebrew/bin/bash -c 'ls'"), "ls");
+        assert_eq!(strip_shell("/usr/bin/sh -l -c 'pwd'"), "pwd");
+    }
+
+    #[test]
+    fn a_program_only_resembling_a_shell_is_kept_whole() {
+        assert_eq!(strip_shell("mybash -c 'x'"), "mybash -c 'x'");
+        assert_eq!(
+            strip_shell("/usr/bin/zshell -lc 'x'"),
+            "/usr/bin/zshell -lc 'x'"
+        );
+        assert_eq!(strip_shell("/bin/zsh/ -lc 'x'"), "/bin/zsh/ -lc 'x'");
+    }
+
+    #[test]
+    fn a_quoted_script_is_unquoted_as_the_shell_reads_it() {
+        assert_eq!(
+            strip_shell(r#"zsh -lc 'pwd; rg -g '"'"'AGENTS.md'"'"''"#),
+            "pwd; rg -g 'AGENTS.md'"
+        );
+        assert_eq!(
+            strip_shell(r"zsh -lc 'pwd; rg -g '\''AGENTS.md'\'''"),
+            "pwd; rg -g 'AGENTS.md'"
+        );
+        assert_eq!(
+            strip_shell(r#"bash -c "echo \"a\" \\ \$HOME \`x\` \n""#),
+            r#"echo "a" \ $HOME `x` \n"#
+        );
+        assert_eq!(strip_shell("bash -c ls"), "ls");
+    }
+
+    #[test]
+    fn a_script_that_is_not_exactly_one_shell_word_is_kept_as_it_is() {
+        for command in [
+            "bash -c 'ls' extra",
+            "bash -c 'unterminated",
+            "bash -c \"unterminated",
+            "bash -c 'a'\\",
+            "bash -c ''",
+        ] {
+            assert_eq!(strip_shell(command), command, "{command}");
+        }
     }
 
     #[test]
