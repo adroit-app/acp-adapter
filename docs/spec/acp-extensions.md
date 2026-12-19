@@ -21,6 +21,7 @@ use.
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
+| `_acp-adapter/session/context` | not served | optional |
 | `_meta.acpAdapter.turns`, turns on replay | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
@@ -441,6 +442,52 @@ spec; a session whose agent reports none sends none.
   "params": { "sessionId": "…", "agent": "claude", "account": "/home/me/.claude", "limits": [] }
 }
 ```
+
+## `_acp-adapter/session/context`
+
+What fills a session's context window, where `usage_update` tells only how
+full it is. An agent that tells it has `_meta.acpAdapter.contextBreakdown: 1`
+in the ACP v2 `initialize`; for another, the method is not found. Currently
+Claude Code tells it.
+
+```json
+{ "method": "_acp-adapter/session/context", "params": { "sessionId": "…" } }
+```
+
+```json
+{
+  "model": "claude-opus-5-5",
+  "used": 45100,
+  "size": 200000,
+  "parts": [
+    {
+      "name": "Memory files",
+      "tokens": 2100,
+      "kind": "used",
+      "items": [{ "name": "/work/CLAUDE.md", "source": "Project", "tokens": 2100 }]
+    },
+    { "name": "Messages", "tokens": 43000, "kind": "used" },
+    { "name": "Autocompact buffer", "tokens": 33000, "kind": "reserved" },
+    { "name": "Free space", "tokens": 121900, "kind": "free" },
+    { "name": "MCP tools (deferred)", "tokens": 9800, "kind": "deferred" }
+  ]
+}
+```
+
+- `model`: the model whose window it is. Absent when the agent does not say.
+- `used`, `size`: the tokens in the window, and those it holds.
+- `parts`: in the order the agent gives them, each with the agent's `name`
+  for it, to show. `kind` is `used` for what is in the window, `free` for the
+  room left, `reserved` for room kept for compacting the conversation, and
+  `deferred` for what stays outside the window until it is needed, which
+  takes none of it.
+- `items`: what a part is made of, largest first, each with its `source`
+  when it has one, such as the MCP server of a tool. Absent when the agent
+  does not say. Their tokens need not add up to the part's.
+
+The numbers are the agent's estimates. The request is answered at any time,
+during a turn too, and adds nothing to the conversation; it fails when the
+agent does not answer.
 
 ## Idle-session checkpoints (v2)
 

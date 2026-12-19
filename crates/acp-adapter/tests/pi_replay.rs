@@ -56,6 +56,7 @@ fn record(event: &AgentEvent) -> Value {
         #[cfg(feature = "prompt-suggestions")]
         AgentEvent::Suggested { prompt } => json!({ "suggested": prompt }),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
+        AgentEvent::ContextRead { result, .. } => json!({ "context": result }),
     }
 }
 

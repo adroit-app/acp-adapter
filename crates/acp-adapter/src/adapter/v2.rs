@@ -28,10 +28,11 @@ use crate::acp::v1::schema as v1;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 use crate::adapter::convert;
 use crate::adapter::ext::{
-    CheckpointRequest, CheckpointResponse, HeldPrompt, IdleRequest, IdleResponse, PromptMeta,
-    QueueChangedNotification, QueueDeliverRequest, QueueDeliverResponse, QueueListRequest,
-    QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest, RestoreResponse,
-    TuiRequest, TuiResponse, UsageLimitsChangedNotification,
+    CONTEXT_BREAKDOWN, CheckpointRequest, CheckpointResponse, ContextRequest, ContextResponse,
+    HeldPrompt, IdleRequest, IdleResponse, PromptMeta, QueueChangedNotification,
+    QueueDeliverRequest, QueueDeliverResponse, QueueListRequest, QueueListResponse,
+    QueueRemoveRequest, QueueRemoveResponse, RestoreRequest, RestoreResponse, TuiRequest,
+    TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, HistoryEntry, Open, choice_elicitation,
@@ -88,6 +89,7 @@ enum Inbox {
     ),
     Cancel(v2::CancelSessionNotification),
     Idle(IdleRequest, Responder<IdleResponse>),
+    Context(ContextRequest, Responder<ContextResponse>),
     Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
     Tui(TuiRequest, Responder<TuiResponse>),
     TuiChecked(Box<tui::Checked>),
@@ -243,6 +245,10 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                forward!(ContextRequest, Inbox::Context),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 forward!(CheckpointRequest, Inbox::Checkpoint),
                 agent_client_protocol::on_receive_request!(),
             )
@@ -352,6 +358,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     generation: 0,
                     prompts: HashMap::new(),
                     configs: HashMap::new(),
+                    contexts: HashMap::new(),
                     removals: HashMap::new(),
                     redeliveries: HashMap::new(),
                     #[cfg(feature = "session-options")]
@@ -427,6 +434,7 @@ struct State<B> {
     generation: u64,
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
     configs: HashMap<RequestId, (v1::SessionId, Responder<v2::SetSessionConfigOptionResponse>)>,
+    contexts: HashMap<RequestId, (v1::SessionId, Responder<ContextResponse>)>,
     removals: HashMap<RequestId, Responder<QueueRemoveResponse>>,
     redeliveries: HashMap<RequestId, Responder<QueueDeliverResponse>>,
     #[cfg(feature = "session-options")]
@@ -603,7 +611,7 @@ impl<B: Backend> State<B> {
                     }
                 }
                 // Dropping the link ends the agent's process.
-                self.sessions.remove(&id);
+                self.forget(&id);
                 responder.respond(v2::CloseSessionResponse::new())
             }
             #[cfg(feature = "session-options")]
@@ -652,6 +660,7 @@ impl<B: Backend> State<B> {
                 }),
                 None => responder.respond_with_error(not_found(&request.session_id)),
             },
+            Inbox::Context(request, responder) => self.read_context(request, responder),
             Inbox::Checkpoint(request, responder) => self.begin_checkpoint(request, responder),
             Inbox::Tui(request, responder) => self.begin_tui(request, responder),
             Inbox::TuiChecked(checked) => self.tui_checked(*checked),
@@ -741,7 +750,7 @@ impl<B: Backend> State<B> {
                 {
                     let _ = restoring.fail("the agent exited while restoring its checkpoint");
                     self.with_session(&session, Session::close);
-                    self.sessions.remove(&session);
+                    self.forget(&session);
                     return;
                 }
                 if let Some(live) = self.sessions.get_mut(&session) {
@@ -910,6 +919,12 @@ impl<B: Backend> State<B> {
             .as_object_mut()
             .expect("revision metadata")
             .insert("turns".into(), json!(1));
+        if self.backend.tells_context() {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert(CONTEXT_BREAKDOWN.into(), json!(1));
+        }
         if self.backend.supports_tui() && self.backend.checkpoint_scope().is_some() {
             meta["acpAdapter"]
                 .as_object_mut()
@@ -1480,6 +1495,36 @@ impl<B: Backend> State<B> {
         Ok(())
     }
 
+    /// `_acp-adapter/session/context`: what fills the context window, as the
+    /// agent says now.
+    fn read_context(
+        &mut self,
+        request: ContextRequest,
+        responder: Responder<ContextResponse>,
+    ) -> crate::acp::Result<()> {
+        if !self.backend.tells_context() {
+            return responder.respond_with_error(crate::acp::Error::method_not_found());
+        }
+        let id = request.session_id;
+        if !self.sessions.contains_key(&id) {
+            return responder.respond_with_error(not_found(&id));
+        }
+        let request_id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.contexts.insert(request_id, (id.clone(), responder));
+        self.with_session(&id, |session| session.read_context(request_id));
+        Ok(())
+    }
+
+    /// Lets a session go. A reading its agent has not answered never will be,
+    /// so it is given up here, whatever ended the session.
+    fn forget(&mut self, id: &v1::SessionId) {
+        self.sessions.remove(id);
+        for (_, (_, responder)) in self.contexts.extract_if(|_, (session, _)| session == id) {
+            let _ = responder.respond_with_error(crate::acp::Error::request_cancelled());
+        }
+    }
+
     fn with_session(&mut self, id: &v1::SessionId, step: impl FnOnce(&mut Session) -> Vec<Effect>) {
         let Some(live) = self.sessions.get_mut(id) else {
             return;
@@ -1612,6 +1657,16 @@ impl<B: Backend> State<B> {
                     )),
                     Err(error) => responder
                         .respond_with_error(crate::acp::Error::invalid_params().data(error)),
+                }
+            }
+            Effect::ContextRead { request, result } => {
+                let Some((_, responder)) = self.contexts.remove(&request) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(breakdown) => responder.respond(ContextResponse(breakdown)),
+                    Err(error) => responder
+                        .respond_with_error(crate::acp::Error::internal_error().data(error)),
                 }
             }
             Effect::Removed { request, removed } => match self.removals.remove(&request) {

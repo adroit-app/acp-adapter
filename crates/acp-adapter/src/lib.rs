@@ -16,6 +16,8 @@
 //! - [`qwen`] puts Qwen Code behind it, through [`wrap`].
 //! - [`usage`] reads how much of an account's usage limits is used, with no
 //!   session running.
+//! - [`context`] is what fills a session's context window, as an agent tells
+//!   it.
 //! - [`command`] is how the agents' programs are run: the environment each
 //!   configuration sets on them, and the command that signs an agent in.
 //!
@@ -44,6 +46,7 @@ pub mod auth;
 pub mod claude;
 pub mod codex;
 pub mod command;
+pub mod context;
 pub mod gemini;
 pub mod goose;
 mod links;

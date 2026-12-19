@@ -897,6 +897,91 @@ fn recall_answer(request: &Value, answer: Value) -> Value {
     } })
 }
 
+fn read_context(claude: &mut Claude, read: u64) -> Value {
+    let written = claude.command(AgentCommand::ReadContext { read: ReadId(read) });
+    let [ToClaude::Write(request)] = written.as_slice() else {
+        panic!("one request: {written:?}")
+    };
+    assert_eq!(
+        request["request"],
+        json!({ "subtype": "get_context_usage", "detail": "summary" })
+    );
+    request.clone()
+}
+
+#[test]
+fn what_fills_the_context_window_answers_the_reading_that_asked() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    let first = read_context(&mut claude, 1);
+    let second = read_context(&mut claude, 2);
+    let answer = |used: u64| {
+        json!({
+            "categories": [{ "id": "messages", "name": "Messages", "tokens": used, "kind": "used" }],
+            "totalTokens": used, "rawMaxTokens": 1000, "model": "claude-opus-5-5",
+        })
+    };
+    for (request, read, used) in [(second, 2, 20), (first, 1, 10)] {
+        let told = claude.message(&recall_answer(&request, answer(used)));
+        let [
+            AgentEvent::ContextRead {
+                read: of,
+                result: Ok(breakdown),
+            },
+        ] = told.as_slice()
+        else {
+            panic!("one reading: {told:?}")
+        };
+        assert_eq!(
+            (*of, breakdown.used, breakdown.size),
+            (ReadId(read), used, 1000)
+        );
+    }
+}
+
+#[test]
+fn a_reading_claude_code_refuses_or_never_answers_fails() {
+    let mut claude = claude();
+    let refused = read_context(&mut claude, 1);
+    let error = json!({ "type": "control_response", "response": {
+        "subtype": "error", "request_id": refused["request_id"], "error": "unknown request",
+    } });
+    assert_eq!(
+        claude.message(&error),
+        [AgentEvent::ContextRead {
+            read: ReadId(1),
+            result: Err("unknown request".into()),
+        }]
+    );
+    let garbled = read_context(&mut claude, 2);
+    assert!(matches!(
+        claude
+            .message(&recall_answer(&garbled, json!({})))
+            .as_slice(),
+        [AgentEvent::ContextRead {
+            read: ReadId(2),
+            result: Err(_)
+        }]
+    ));
+    read_context(&mut claude, 3);
+    assert!(matches!(
+        claude.ended().as_slice(),
+        [AgentEvent::ContextRead {
+            read: ReadId(3),
+            result: Err(_)
+        }]
+    ));
+}
+
+#[test]
+fn readings_taken_back_are_not_failed_by_the_process_that_ended() {
+    let mut claude = claude();
+    read_context(&mut claude, 2);
+    read_context(&mut claude, 1);
+    assert_eq!(claude.take_unread(), [ReadId(1), ReadId(2)]);
+    assert_eq!(claude.ended(), []);
+}
+
 #[test]
 fn a_prompt_delivered_during_a_turn_is_written_with_its_priority() {
     let mut claude = claude();

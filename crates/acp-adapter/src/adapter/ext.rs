@@ -15,6 +15,7 @@
 //! - `_acp-adapter/queue/changed`: sent whenever the queued prompts change.
 //! - `_acp-adapter/usage-limits/changed`: how much of the account's usage
 //!   limits is used, as the agent reports it during a session.
+//! - `_acp-adapter/session/context`: what fills the context window.
 
 use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::agent::Delivery;
 use crate::adapter::session::{Held, Redelivery};
+use crate::context::ContextBreakdown;
 use crate::usage::AccountUsage;
 
 /// The `_meta` key of the idempotency key.
@@ -37,6 +39,10 @@ pub const DELIVERY: &str = "delivery";
 /// The `_meta.acpAdapter` key of a prompt's context, and of whether the agent
 /// honours it in `initialize`.
 pub const CONTEXT: &str = "context";
+
+/// The `_meta.acpAdapter` key that says, in `initialize`, that the agent
+/// tells what fills its context window.
+pub const CONTEXT_BREAKDOWN: &str = "contextBreakdown";
 
 /// What a prompt's `_meta` asks of acp-adapter.
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +221,19 @@ pub struct IdleRequest {
 pub struct IdleResponse {
     pub idle: bool,
 }
+
+/// Asks what fills a session's context window, whether a turn runs or not
+/// (ACP v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/context", response = ContextResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextRequest {
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(transparent)]
+pub struct ContextResponse(pub ContextBreakdown);
 
 /// Captures the adapter-owned state of an idle session (ACP v2 only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]

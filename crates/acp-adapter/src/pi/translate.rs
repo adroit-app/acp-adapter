@@ -316,6 +316,8 @@ impl Pi {
             // It honours no delivery during a turn, so it is delivered none,
             // and none to withdraw.
             AgentCommand::Deliver { .. } | AgentCommand::Withdraw { .. } => {}
+            // It does not tell what fills its context, so it is not asked.
+            AgentCommand::ReadContext { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A dialog of an ended Pi has no one waiting on its answer.
                 if let Some(dialog) = self.dialogs.remove(&ask) {

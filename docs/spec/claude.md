@@ -89,6 +89,9 @@ or resumes its `claude`.
   `state_update` that ends a turn carries the tokens the turn spent, as its
   result counts them: input with what was read from and written to the
   cache, output, and thinking.
+- What fills the context window, when the client
+  [asks](acp-extensions.md#_acp-adaptersessioncontext): the parts Claude
+  Code's `/context` shows, as Claude Code estimates them.
 - After a turn, the prompt Claude Code predicts the user sends next, as a
   [prompt suggestion](acp.md#what-the-client-sees), to a client that
   advertises `session.promptSuggestions`; Claude Code is asked for

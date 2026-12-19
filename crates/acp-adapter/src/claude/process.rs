@@ -254,6 +254,12 @@ async fn unable(
                     let _ = events.send(AgentEvent::Recalled { id, recalled: true });
                 }
             }
+            AgentCommand::ReadContext { read } => {
+                let _ = events.send(AgentEvent::ContextRead {
+                    read,
+                    result: Err(error.clone()),
+                });
+            }
             _ => {}
         }
     }
@@ -298,8 +304,7 @@ pub async fn drive(
                         if failed {
                             // Nothing was written; the prompt fails, or the
                             // change is refused, as it is.
-                            let error = format!("could not start {}", launch.program.display());
-                            for event in claude.unstarted(error) {
+                            for event in claude.unstarted(could_not_start(&launch)) {
                                 let _ = events.send(event);
                             }
                         }
@@ -343,6 +348,11 @@ pub async fn drive(
                     // before each start instead.
                     resume |= prompted && launch.fork.is_none();
                     waiting.clear();
+                    // A reading asked as Claude Code ended on its own, as
+                    // after an interrupt, goes to a new one. One that never
+                    // took a prompt is not started again for it, so that a
+                    // Claude Code that cannot start fails the reading.
+                    let unread = if took { claude.take_unread() } else { Vec::new() };
                     let mut told = claude.ended();
                     if took && claude.between_turns_untaken() {
                         // It ended between turns, as after an interrupt, with
@@ -367,6 +377,13 @@ pub async fn drive(
                         }
                     } else {
                         told.extend(claude.exited());
+                    }
+                    for read in unread {
+                        for out in claude.command(AgentCommand::ReadContext { read }) {
+                            if carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await {
+                                told.extend(claude.unstarted(could_not_start(&launch)));
+                            }
+                        }
                     }
                     told
                 }
@@ -408,6 +425,10 @@ pub async fn drive(
         let _ = running.child.start_kill();
         let _ = running.child.wait().await;
     }
+}
+
+fn could_not_start(launch: &Launch) -> String {
+    format!("could not start {}", launch.program.display())
 }
 
 /// After a turn: writes a title the user set before the transcript existed,

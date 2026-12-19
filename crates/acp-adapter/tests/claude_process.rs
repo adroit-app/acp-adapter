@@ -384,6 +384,49 @@ async fn a_session_offers_the_model_claude_code_runs_and_sets_it_and_the_mode_th
     );
 }
 
+#[cfg(feature = "v2")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_client_reads_what_fills_claude_code_s_context_before_and_after_a_turn() {
+    use acp_adapter::acp::v2::schema as v2;
+    use acp_adapter::adapter::ext::ContextRequest;
+    let dir = tempfile::tempdir().unwrap();
+    // Claude Code ends after its turn: the reading after it starts one again.
+    let config = config(&dir.path().join("args.log"), true);
+    let cwd = dir.path().to_path_buf();
+    let client = Client.v2().connect_with(adapter(config), async move |cx| {
+        let initialize = serde_json::json!({
+            "protocolVersion": 2, "info": { "name": "test", "version": "0" }, "capabilities": {},
+        });
+        let initialize: v2::InitializeRequest = serde_json::from_value(initialize).unwrap();
+        cx.send_request(initialize).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new(cwd))
+            .block_task()
+            .await?
+            .session_id;
+        let request = ContextRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
+        };
+        let before = cx.send_request(request.clone()).block_task().await?.0;
+        assert_eq!((before.used, before.size), (0, 1000));
+        let names: Vec<&str> = before.parts.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["Messages", "Free space"]);
+        cx.send_request(v2::PromptRequest::new(id, vec!["hi".into()]))
+            .block_task()
+            .await?;
+        assert_eq!(
+            cx.send_request(request).block_task().await?.0.size,
+            1000,
+            "read again after the turn"
+        );
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
 #[cfg(feature = "session-title")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_takes_claude_code_s_title_after_a_turn_and_keeps_one_the_user_sets() {

@@ -657,6 +657,8 @@ impl Codex {
                     change: Some(change),
                 });
             }
+            // It does not tell what fills its context, so it is not asked.
+            AgentCommand::ReadContext { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A request Codex withdrew, or one of an ended server, has
                 // no one waiting on its answer.

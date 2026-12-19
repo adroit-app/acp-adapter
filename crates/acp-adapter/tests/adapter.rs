@@ -286,6 +286,7 @@ impl Backend for Scripted {
                             stop: StopReason::EndTurn,
                         });
                     }
+                    AgentCommand::ReadContext { .. } => {}
                     AgentCommand::Deliver { id, .. } => handed.push(id),
                     AgentCommand::Withdraw { ids } => {
                         give_back(&events, &mut handed, ids, &given_back)

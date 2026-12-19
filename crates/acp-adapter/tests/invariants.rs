@@ -145,11 +145,14 @@ impl Ledger {
                         "ask {ask} was withdrawn while not open on the client"
                     );
                 }
-                Effect::Agent(AgentCommand::SetConfigOption { .. })
+                Effect::Agent(
+                    AgentCommand::SetConfigOption { .. } | AgentCommand::ReadContext { .. },
+                )
                 | Effect::Configured { .. }
                 | Effect::Update { .. }
                 | Effect::QueueChanged
                 | Effect::UsageLimits(_)
+                | Effect::ContextRead { .. }
                 | Effect::Inserted { .. } => {}
                 Effect::State(Activity::Idle(_)) => {
                     assert!(self.foreground, "idle without running");

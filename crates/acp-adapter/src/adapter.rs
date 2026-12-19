@@ -19,7 +19,7 @@ pub mod v2;
 
 pub use agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, Delivering,
-    Delivery, PromptId, Question,
+    Delivery, PromptId, Question, ReadId,
 };
 pub use client::ClientSide;
 pub use server::{
