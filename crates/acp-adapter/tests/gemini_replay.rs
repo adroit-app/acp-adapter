@@ -70,6 +70,7 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::Suggested { prompt } => json!({ "suggested": prompt }),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
         AgentEvent::ContextRead { result, .. } => json!({ "context": result }),
+        AgentEvent::McpAnswered { result, .. } => json!({ "mcp": format!("{result:?}") }),
     }
 }
 

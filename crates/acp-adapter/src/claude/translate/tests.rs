@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::{McpAnswer, McpAsk, McpChange};
 use pretty_assertions::assert_eq;
 
 fn claude() -> Claude {
@@ -978,8 +979,124 @@ fn readings_taken_back_are_not_failed_by_the_process_that_ended() {
     let mut claude = claude();
     read_context(&mut claude, 2);
     read_context(&mut claude, 1);
-    assert_eq!(claude.take_unread(), [ReadId(1), ReadId(2)]);
+    claude.command(AgentCommand::Mcp {
+        read: ReadId(3),
+        ask: McpAsk::List,
+    });
+    assert_eq!(
+        claude.take_unread(),
+        [
+            AgentCommand::ReadContext { read: ReadId(1) },
+            AgentCommand::ReadContext { read: ReadId(2) },
+            AgentCommand::Mcp {
+                read: ReadId(3),
+                ask: McpAsk::List
+            },
+        ]
+    );
     assert_eq!(claude.ended(), []);
+}
+
+fn change_mcp(server: &str, change: McpChange) -> AgentCommand {
+    AgentCommand::Mcp {
+        read: ReadId(1),
+        ask: McpAsk::Change {
+            server: server.into(),
+            change,
+        },
+    }
+}
+
+#[test]
+fn a_change_to_an_mcp_server_is_answered_once_claude_code_made_or_refused_it() {
+    for (subtype, expected) in [
+        ("success", Ok(McpAnswer::Changed { sign_in_url: None })),
+        ("error", Err("ENOENT".to_string())),
+    ] {
+        let mut claude = claude();
+        let written = claude.command(change_mcp("docs", McpChange::Reconnect));
+        let [ToClaude::Write(request)] = written.as_slice() else {
+            panic!("one request: {written:?}")
+        };
+        let answer = json!({ "type": "control_response", "response": {
+            "subtype": subtype, "request_id": request["request_id"], "error": "ENOENT",
+        } });
+        assert_eq!(
+            claude.message(&answer),
+            [AgentEvent::McpAnswered {
+                read: ReadId(1),
+                result: expected,
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_change_to_an_mcp_server_cut_off_fails_and_is_not_made_twice() {
+    let mut claude = claude();
+    claude.command(change_mcp("docs", McpChange::SignIn));
+    assert_eq!(claude.take_unread(), []);
+    assert!(matches!(
+        claude.ended().as_slice(),
+        [AgentEvent::McpAnswered {
+            read: ReadId(1),
+            result: Err(_)
+        }]
+    ));
+}
+
+#[test]
+fn an_address_handed_over_is_answered_once_its_server_was_connected_with_it() {
+    let mut claude = claude();
+    claude.to_write();
+    let written = claude.command(change_mcp(
+        "docs",
+        McpChange::FinishSignIn {
+            callback_url: "http://localhost:1/callback?code=c".into(),
+        },
+    ));
+    let [ToClaude::Write(handed)] = written.as_slice() else {
+        panic!("one request: {written:?}")
+    };
+    assert_eq!(
+        claude.message(&recall_answer(handed, Value::Null)),
+        [],
+        "the server is not connected yet"
+    );
+    let asked = claude.to_write();
+    let [reconnect] = asked.as_slice() else {
+        panic!("one request: {asked:?}")
+    };
+    assert_eq!(
+        reconnect["request"],
+        json!({ "subtype": "mcp_reconnect", "serverName": "docs" })
+    );
+    assert_eq!(
+        claude.message(&recall_answer(reconnect, Value::Null)),
+        [AgentEvent::McpAnswered {
+            read: ReadId(1),
+            result: Ok(McpAnswer::Changed { sign_in_url: None }),
+        }]
+    );
+}
+
+#[test]
+fn the_permission_server_is_refused_without_asking_claude_code() {
+    let mut claude = claude();
+    let told = claude.command(change_mcp(
+        crate::claude::permission::SERVER,
+        McpChange::Disable,
+    ));
+    let [ToClaude::Told(event)] = told.as_slice() else {
+        panic!("told at once: {told:?}")
+    };
+    assert!(matches!(
+        **event,
+        AgentEvent::McpAnswered {
+            read: ReadId(1),
+            result: Err(_)
+        }
+    ));
 }
 
 #[test]

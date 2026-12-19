@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use crate::claude::options::{self, Options};
 use crate::claude::{auth, tools, usage};
 use crate::links::file_path;
+use crate::mcp::{McpAsk, McpChange};
 use crate::usage::AccountUsage;
 
 /// What the translation tells the process to do.
@@ -45,6 +46,8 @@ pub enum ToClaude {
     /// asking it: one not written, or already taken in, is kept; one a
     /// Claude Code that ended had not taken in is given back.
     Recalled { id: PromptId, recalled: bool },
+    /// Tell the session this, without asking Claude Code.
+    Told(Box<AgentEvent>),
 }
 
 /// A call of the permission prompt tool, as the tool received it.
@@ -204,6 +207,8 @@ enum Control {
     Recall { id: PromptId },
     /// Say what fills the context window.
     Context { read: ReadId },
+    /// Say the MCP servers, or change one.
+    Mcp { read: ReadId, ask: McpAsk },
 }
 
 impl Control {
@@ -213,7 +218,11 @@ impl Control {
             Self::Model { change, .. }
             | Self::Mode { change, .. }
             | Self::Effort { change, .. } => Some(*change),
-            Self::Initialize | Self::Settings | Self::Recall { .. } | Self::Context { .. } => None,
+            Self::Initialize
+            | Self::Settings
+            | Self::Recall { .. }
+            | Self::Context { .. }
+            | Self::Mcp { .. } => None,
         }
     }
 }
@@ -358,6 +367,7 @@ impl Claude {
         let mut events = self.refuse_asked(
             "Claude Code ended before it made the change",
             "Claude Code ended before it said what fills the context window",
+            "Claude Code ended before it answered about its MCP servers",
         );
         let mut running: Vec<String> = self
             .detached
@@ -386,39 +396,55 @@ impl Claude {
     pub fn unstarted(&mut self, error: String) -> Vec<AgentEvent> {
         let prompted = !self.pending.is_empty();
         let _ = self.exited();
-        let mut events = self.refuse_asked(&error, &error);
+        let mut events = self.refuse_asked(&error, &error, &error);
         if prompted {
             events.push(AgentEvent::TurnFailed { error });
         }
         events
     }
 
-    /// Takes back the readings of the context window Claude Code has not
-    /// answered, to ask another process for them.
-    pub fn take_unread(&mut self) -> Vec<ReadId> {
-        let mut reads: Vec<ReadId> = self
+    /// Takes back the readings Claude Code has not answered, to ask another
+    /// process for them. A change to an MCP server is not asked again: it may
+    /// have been made.
+    pub fn take_unread(&mut self) -> Vec<AgentCommand> {
+        let mut reads: Vec<(ReadId, AgentCommand)> = self
             .controls
-            .extract_if(|_, control| matches!(control, Control::Context { .. }))
+            .extract_if(|_, control| {
+                matches!(
+                    control,
+                    Control::Context { .. }
+                        | Control::Mcp {
+                            ask: McpAsk::List,
+                            ..
+                        }
+                )
+            })
             .filter_map(|(_, control)| match control {
-                Control::Context { read } => Some(read),
+                Control::Context { read } => Some((read, AgentCommand::ReadContext { read })),
+                Control::Mcp { read, ask } => Some((read, AgentCommand::Mcp { read, ask })),
                 _ => None,
             })
             .collect();
-        reads.sort();
-        reads
+        reads.sort_by_key(|(read, _)| *read);
+        reads.into_iter().map(|(_, command)| command).collect()
     }
 
     /// Answers what the client asked and Claude Code did not: each change is
-    /// refused with `unchanged` and each reading fails with `unread`.
-    fn refuse_asked(&mut self, unchanged: &str, unread: &str) -> Vec<AgentEvent> {
+    /// refused with `unchanged`, each reading fails with `unread` and each
+    /// request about the MCP servers with `unanswered`.
+    fn refuse_asked(&mut self, unchanged: &str, unread: &str, unanswered: &str) -> Vec<AgentEvent> {
         let mut changes = Vec::new();
         let mut reads = Vec::new();
+        let mut asks = Vec::new();
         for (_, control) in self.controls.drain() {
             changes.extend(control.change());
-            if let Control::Context { read } = control {
-                reads.push(read);
+            match control {
+                Control::Context { read } => reads.push(read),
+                Control::Mcp { read, .. } => asks.push(read),
+                _ => {}
             }
         }
+        asks.sort();
         changes.sort();
         reads.sort();
         let changes = changes.into_iter().map(|change| AgentEvent::ConfigRefused {
@@ -429,7 +455,11 @@ impl Claude {
             read,
             result: Err(unread.to_string()),
         });
-        changes.chain(reads).collect()
+        let asks = asks.into_iter().map(|read| AgentEvent::McpAnswered {
+            read,
+            result: Err(unanswered.to_string()),
+        });
+        changes.chain(reads).chain(asks).collect()
     }
 
     /// A control request for Claude Code, remembered until it answers.
@@ -491,6 +521,44 @@ impl Claude {
                         .ok_or_else(|| "Claude Code's answer was not understood".into()),
                 };
                 events.push(AgentEvent::ContextRead { read, result });
+                return;
+            }
+            // Claude Code keeps what an address handed over gave it, but goes
+            // on without the server until it is told to connect.
+            (
+                Control::Mcp {
+                    read,
+                    ask:
+                        McpAsk::Change {
+                            server,
+                            change: McpChange::FinishSignIn { .. },
+                        },
+                },
+                None,
+            ) => {
+                let out = self.command(AgentCommand::Mcp {
+                    read,
+                    ask: McpAsk::Change {
+                        server,
+                        change: McpChange::Reconnect,
+                    },
+                });
+                for out in out {
+                    match out {
+                        ToClaude::Write(request) => self.outbox.push(request),
+                        ToClaude::Told(event) => events.push(*event),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            (Control::Mcp { read, ask }, error) => {
+                let result = match error {
+                    Some(error) => Err(error),
+                    None => super::mcp::answer(&ask, answer)
+                        .ok_or_else(|| "Claude Code's answer was not understood".into()),
+                };
+                events.push(AgentEvent::McpAnswered { read, result });
                 return;
             }
             // Claude Code that cannot say them keeps what the session
@@ -656,6 +724,15 @@ impl Claude {
             AgentCommand::ReadContext { read } => vec![ToClaude::Write(
                 self.control(Control::Context { read }, super::context::request()),
             )],
+            AgentCommand::Mcp { read, ask } => match super::mcp::request(&ask) {
+                Ok(request) => vec![ToClaude::Write(
+                    self.control(Control::Mcp { read, ask }, request),
+                )],
+                Err(error) => vec![ToClaude::Told(Box::new(AgentEvent::McpAnswered {
+                    read,
+                    result: Err(error),
+                }))],
+            },
             AgentCommand::Answer { ask, answer } => {
                 let Some(call) = self.asks.remove(&ask) else {
                     return Vec::new();

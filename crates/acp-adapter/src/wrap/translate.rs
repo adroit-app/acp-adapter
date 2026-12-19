@@ -223,7 +223,8 @@ impl Translation {
                 | AgentCommand::Answer { .. }
                 | AgentCommand::Deliver { .. }
                 | AgentCommand::Withdraw { .. }
-                | AgentCommand::ReadContext { .. } => {}
+                | AgentCommand::ReadContext { .. }
+                | AgentCommand::Mcp { .. } => {}
             }
             return step;
         };
@@ -247,6 +248,8 @@ impl Translation {
             // ACP has no request for what fills the context, so it is not
             // asked.
             AgentCommand::ReadContext { .. } => {}
+            // Nor for the MCP servers.
+            AgentCommand::Mcp { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 if let Some((id, form)) = self.asks.remove(&ask) {
                     if form {

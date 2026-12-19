@@ -659,6 +659,8 @@ impl Codex {
             }
             // It does not tell what fills its context, so it is not asked.
             AgentCommand::ReadContext { .. } => {}
+            // Its MCP servers are not managed, so it is not asked for them.
+            AgentCommand::Mcp { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A request Codex withdrew, or one of an ended server, has
                 // no one waiting on its answer.

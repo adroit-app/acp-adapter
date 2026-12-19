@@ -12,6 +12,7 @@ mod background;
 pub mod commands;
 pub mod context;
 mod launch_permissions;
+pub mod mcp;
 mod options;
 pub mod permission;
 pub mod process;
@@ -191,6 +192,10 @@ impl Backend for ClaudeBackend {
     }
 
     fn tells_context(&self) -> bool {
+        true
+    }
+
+    fn manages_mcp(&self) -> bool {
         true
     }
 

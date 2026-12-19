@@ -50,6 +50,7 @@ pub mod context;
 pub mod gemini;
 pub mod goose;
 mod links;
+pub mod mcp;
 pub mod opencode;
 pub mod pi;
 pub mod qwen;

@@ -146,13 +146,16 @@ impl Ledger {
                     );
                 }
                 Effect::Agent(
-                    AgentCommand::SetConfigOption { .. } | AgentCommand::ReadContext { .. },
+                    AgentCommand::SetConfigOption { .. }
+                    | AgentCommand::ReadContext { .. }
+                    | AgentCommand::Mcp { .. },
                 )
                 | Effect::Configured { .. }
                 | Effect::Update { .. }
                 | Effect::QueueChanged
                 | Effect::UsageLimits(_)
                 | Effect::ContextRead { .. }
+                | Effect::McpAnswered { .. }
                 | Effect::Inserted { .. } => {}
                 Effect::State(Activity::Idle(_)) => {
                     assert!(self.foreground, "idle without running");

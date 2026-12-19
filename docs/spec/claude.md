@@ -92,6 +92,10 @@ or resumes its `claude`.
 - What fills the context window, when the client
   [asks](acp-extensions.md#_acp-adaptersessioncontext): the parts Claude
   Code's `/context` shows, as Claude Code estimates them.
+- The MCP servers, and changes to them, when the client
+  [asks](acp-extensions.md#_acp-adaptersessionmcp): what Claude Code's `/mcp`
+  does in a terminal. Claude Code keeps a server turned on or off for the
+  folder, in its own configuration.
 - After a turn, the prompt Claude Code predicts the user sends next, as a
   [prompt suggestion](acp.md#what-the-client-sees), to a client that
   advertises `session.promptSuggestions`; Claude Code is asked for

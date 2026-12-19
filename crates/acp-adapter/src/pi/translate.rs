@@ -318,6 +318,8 @@ impl Pi {
             AgentCommand::Deliver { .. } | AgentCommand::Withdraw { .. } => {}
             // It does not tell what fills its context, so it is not asked.
             AgentCommand::ReadContext { .. } => {}
+            // Its MCP servers are not managed, so it is not asked for them.
+            AgentCommand::Mcp { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 // A dialog of an ended Pi has no one waiting on its answer.
                 if let Some(dialog) = self.dialogs.remove(&ask) {

@@ -22,6 +22,9 @@
 # `get_context_usage` gives the parts of a window of 1000 tokens, its messages
 # 10 tokens for each prompt so far.
 #
+# `mcp_status` tells one MCP server, `docs`, which `mcp_toggle` turns on and
+# off.
+#
 # With `--usage FILE`, or a `usage.json` in `$CLAUDE_CONFIG_DIR`, each turn says
 # `rate_limit_event`, and a `get_usage` control request is answered with the
 # file's JSON.
@@ -33,6 +36,7 @@ use warnings;
 use JSON::PP;
 
 $| = 1;
+my $docs = 1;
 if (my $record = $ENV{FAKE_ENV_LOG}) {
     open my $out, '>>', $record or die "$record: $!";
     print {$out} join(' ', @ARGV), "\t",
@@ -125,6 +129,11 @@ sub control {
             { id => 'messages', name => 'Messages', tokens => $used, kind => 'used' },
             { id => 'free_space', name => 'Free space', tokens => 1000 - $used, kind => 'free' },
         ] });
+    } elsif ($subtype eq 'mcp_status') {
+        answer($id, { mcpServers => [{ name => 'docs', status => $docs ? 'connected' : 'disabled', transport => 'stdio' }] });
+    } elsif ($subtype eq 'mcp_toggle') {
+        $docs = $request->{enabled} ? 1 : 0;
+        answer($id, undef);
     } elsif ($subtype eq 'set_permission_mode') {
         if ($request->{mode} eq 'auto') { refuse($id, 'Auto mode is unavailable for your plan') }
         else { $mode = $request->{mode}; answer($id, { mode => $mode }) }
