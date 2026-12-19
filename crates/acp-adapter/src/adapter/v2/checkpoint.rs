@@ -253,13 +253,13 @@ impl<B: Backend> State<B> {
                 }),
                 Err(error) => {
                     self.with_session(id, Session::close);
-                    self.sessions.remove(id);
+                    self.forget(id);
                     restoring.responder.respond_with_error(invalid(error))
                 }
             },
             Err(error) => {
                 self.with_session(id, Session::close);
-                self.sessions.remove(id);
+                self.forget(id);
                 restoring.responder.respond_with_error(invalid(error))
             }
         }
@@ -304,7 +304,7 @@ impl<B: Backend> State<B> {
         };
         let restoring = live.restoring.take().expect("just found");
         self.with_session(&id, Session::close);
-        self.sessions.remove(&id);
+        self.forget(&id);
         restoring.fail("the agent did not report its startup configuration in time")
     }
 
@@ -324,7 +324,7 @@ impl<B: Backend> State<B> {
             Err(error) => {
                 let restoring = live.restoring.take().expect("just found");
                 self.with_session(id, Session::close);
-                self.sessions.remove(id);
+                self.forget(id);
                 restoring
                     .responder
                     .respond_with_error(invalid(error.clone()))

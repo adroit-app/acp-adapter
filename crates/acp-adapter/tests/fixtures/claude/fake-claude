@@ -19,6 +19,9 @@
 # model takes, and a model change that leaves the effort above what the new
 # model takes moves it to the highest it does.
 #
+# `get_context_usage` gives the parts of a window of 1000 tokens, its messages
+# 10 tokens for each prompt so far.
+#
 # With `--usage FILE`, or a `usage.json` in `$CLAUDE_CONFIG_DIR`, each turn says
 # `rate_limit_event`, and a `get_usage` control request is answered with the
 # file's JSON.
@@ -81,6 +84,7 @@ sub refuse {
     print $json->encode({ type => 'control_response',
         response => { subtype => 'error', request_id => $id, error => $error } }), "\n";
 }
+my $prompts = 0;
 sub control {
     my ($message) = @_;
     my ($id, $request) = ($message->{request_id}, $message->{request});
@@ -115,6 +119,12 @@ sub control {
             $effort = $levels[-1] if !grep { $_ eq $effort } @levels;
             answer($id, { model => running() });
         }
+    } elsif ($subtype eq 'get_context_usage') {
+        my $used = 10 * $prompts;
+        answer($id, { model => running(), totalTokens => $used, maxTokens => 1000, rawMaxTokens => 1000, categories => [
+            { id => 'messages', name => 'Messages', tokens => $used, kind => 'used' },
+            { id => 'free_space', name => 'Free space', tokens => 1000 - $used, kind => 'free' },
+        ] });
     } elsif ($subtype eq 'set_permission_mode') {
         if ($request->{mode} eq 'auto') { refuse($id, 'Auto mode is unavailable for your plan') }
         else { $mode = $request->{mode}; answer($id, { mode => $mode }) }
@@ -134,6 +144,7 @@ while (my $line = <STDIN>) {
         control($json->decode($line));
         next;
     }
+    $prompts++;
     my ($uuid) = $line =~ /"uuid":"([^"]*)"/;
     my ($text) = $line =~ /"text":"([^"]*)"/;
     $uuid //= '';

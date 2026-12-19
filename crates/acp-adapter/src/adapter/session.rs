@@ -18,7 +18,9 @@ use agent_client_protocol::v1::schema::{PromptSuggestion, PromptSuggestionsUpdat
 
 use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChangeId, Delivering, Delivery, PromptId, Question,
+    ReadId,
 };
+use crate::context::ContextBreakdown;
 use crate::usage::AccountUsage;
 
 /// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
@@ -168,6 +170,11 @@ pub enum Effect {
     },
     /// Tell the client how much of the account's usage limits is used.
     UsageLimits(AccountUsage),
+    /// Answer a request for what fills the context window.
+    ContextRead {
+        request: RequestId,
+        result: Result<ContextBreakdown, String>,
+    },
 }
 
 /// A prompt queued while a turn runs, until the agent takes it in.
@@ -414,6 +421,14 @@ impl Session {
             change: ChangeId(request.0),
             config,
             value,
+        })]
+    }
+
+    /// The client asked what fills the context window
+    /// (`_acp-adapter/session/context`). A turn in flight goes on.
+    pub fn read_context(&mut self, request: RequestId) -> Vec<Effect> {
+        vec![Effect::Agent(AgentCommand::ReadContext {
+            read: ReadId(request.0),
         })]
     }
 
@@ -1192,6 +1207,10 @@ impl Session {
                 });
             }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
+            AgentEvent::ContextRead { read, result } => effects.push(Effect::ContextRead {
+                request: RequestId(read.0),
+                result,
+            }),
             AgentEvent::Exited => {
                 // The questions went with the process, and so did the prompts
                 // delivered to it: they are held again, to be sent first.

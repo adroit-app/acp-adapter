@@ -239,7 +239,7 @@ impl<B: Backend> State<B> {
         };
         if setup.newly_opened {
             self.with_session(id, Session::close);
-            self.sessions.remove(id);
+            self.forget(id);
         }
         setup.then.fail(error)
     }

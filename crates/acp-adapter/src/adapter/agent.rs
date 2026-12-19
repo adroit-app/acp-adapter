@@ -9,6 +9,7 @@ use agent_client_protocol::v1::schema::{
     SessionId, SessionUpdate, StopReason, ToolCallUpdate,
 };
 
+use crate::context::ContextBreakdown;
 use crate::usage::AccountUsage;
 
 /// The id of one prompt, unique in its session. Agents that record the ids
@@ -39,6 +40,11 @@ impl std::fmt::Display for AskId {
 /// for, unique in its session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChangeId(pub u64);
+
+/// The id of one reading of the context window the client asked for, unique
+/// in its session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReadId(pub u64);
 
 /// How a prompt sent while a turn runs reaches the agent.
 #[derive(
@@ -131,6 +137,12 @@ pub enum AgentCommand {
         config: SessionConfigId,
         value: SessionConfigOptionValue,
     },
+    /// Tell what fills the context window; answered with
+    /// [`AgentEvent::ContextRead`] naming `read`. Sent only to an agent whose
+    /// backend tells it ([`Backend::tells_context`]).
+    ///
+    /// [`Backend::tells_context`]: crate::adapter::Backend::tells_context
+    ReadContext { read: ReadId },
 }
 
 /// What the agent did, as its translation tells it.
@@ -204,6 +216,11 @@ pub enum AgentEvent {
     /// reported it: every limit it reported, replacing what it reported
     /// before.
     UsageLimits(AccountUsage),
+    /// What fills the context window, or why the agent did not say.
+    ContextRead {
+        read: ReadId,
+        result: Result<ContextBreakdown, String>,
+    },
 }
 
 impl AgentEvent {

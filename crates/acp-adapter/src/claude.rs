@@ -10,6 +10,7 @@ pub mod auth;
 #[cfg(feature = "v2")]
 mod background;
 pub mod commands;
+pub mod context;
 mod launch_permissions;
 mod options;
 pub mod permission;
@@ -186,6 +187,10 @@ impl Backend for ClaudeBackend {
     /// own, which a replay of its transcript leaves out of the user's
     /// messages.
     fn takes_context(&self) -> bool {
+        true
+    }
+
+    fn tells_context(&self) -> bool {
         true
     }
 

@@ -322,6 +322,12 @@ pub trait Backend: Send + Sync + 'static {
         false
     }
 
+    /// Whether the agent tells what fills its context window
+    /// ([`AgentCommand::ReadContext`]).
+    fn tells_context(&self) -> bool {
+        false
+    }
+
     /// Where the agent puts a session's standing instructions
     /// ([`Open::instructions`]), or `None` when it takes none: a client's
     /// instructions are then refused rather than dropped.
@@ -1346,7 +1352,7 @@ impl<B: Backend> State<B> {
                 None => Ok(()),
             },
             // v2 only.
-            Effect::Inserted { .. } | Effect::State(_) => Ok(()),
+            Effect::Inserted { .. } | Effect::State(_) | Effect::ContextRead { .. } => Ok(()),
             #[cfg(feature = "v2")]
             Effect::Background | Effect::V2Update { .. } => Ok(()),
             #[cfg(feature = "turn-usage")]

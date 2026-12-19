@@ -222,7 +222,8 @@ impl Translation {
                 AgentCommand::Interrupt
                 | AgentCommand::Answer { .. }
                 | AgentCommand::Deliver { .. }
-                | AgentCommand::Withdraw { .. } => {}
+                | AgentCommand::Withdraw { .. }
+                | AgentCommand::ReadContext { .. } => {}
             }
             return step;
         };
@@ -243,6 +244,9 @@ impl Translation {
             // It honours no delivery during a turn, so it is delivered none,
             // and none to withdraw.
             AgentCommand::Deliver { .. } | AgentCommand::Withdraw { .. } => {}
+            // ACP has no request for what fills the context, so it is not
+            // asked.
+            AgentCommand::ReadContext { .. } => {}
             AgentCommand::Answer { ask, answer } => {
                 if let Some((id, form)) = self.asks.remove(&ask) {
                     if form {

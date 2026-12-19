@@ -108,6 +108,9 @@ struct Scripted {
     /// The folder whose opening finishes only when told.
     /// Whether the backend gives the agent the client's MCP servers.
     mcp_servers: bool,
+    /// Whether the agent tells what fills its context window, and what: a
+    /// reading waits forever when it has nothing to say.
+    context: Option<Option<Result<acp_adapter::context::ContextBreakdown, String>>>,
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// Whether each session opened was to suggest prompts, in order.
     suggesting: Arc<Mutex<Vec<bool>>>,
@@ -162,6 +165,10 @@ impl Backend for Scripted {
             }
             Ok(vec![model_option("small")])
         })
+    }
+
+    fn tells_context(&self) -> bool {
+        self.context.is_some()
     }
 
     fn supports_tui(&self) -> bool {
@@ -329,6 +336,7 @@ impl Backend for Scripted {
                 let _ = events.send(AgentEvent::ConfigurationReady { ready: true });
             });
         }
+        let context = self.context.clone().flatten();
         let config_behavior = self.config_behavior.clone();
         let interrupted = self.interrupted.clone();
         tokio::spawn(async move {
@@ -351,6 +359,12 @@ impl Backend for Scripted {
                         options: vec![model_option(model.as_str().unwrap_or_default())],
                         change: Some(*change),
                     });
+                    continue;
+                }
+                if let AgentCommand::ReadContext { read } = command {
+                    if let Some(result) = context.clone() {
+                        let _ = events.send(AgentEvent::ContextRead { read, result });
+                    }
                     continue;
                 }
                 if let AgentCommand::Interrupt = command {
@@ -528,6 +542,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             hung: Arc::default(),
             given_up: Arc::default(),
             gate: None,
+            context: None,
             mcp_servers: true,
             suggesting: Arc::default(),
         },
@@ -2189,6 +2204,187 @@ async fn a_runtime_checkpoint_requires_native_history_and_checks_current_work_af
         assert!(
             query.await.unwrap().is_err(),
             "the session became busy during the check"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+fn read_context(session: &v2::SessionId) -> acp_adapter::adapter::ext::ContextRequest {
+    acp_adapter::adapter::ext::ContextRequest {
+        session_id: acp_adapter::acp::v1::schema::SessionId::new(session.0.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn a_v2_client_reads_what_fills_the_context_window_also_during_a_turn() {
+    use acp_adapter::context::{ContextBreakdown, ContextItem, ContextPart, PartKind};
+    let (mut backend, _) = scripted();
+    backend.context = Some(Some(Ok(ContextBreakdown {
+        model: None,
+        used: 30,
+        size: 100,
+        parts: vec![
+            ContextPart {
+                name: "Tools".into(),
+                tokens: 30,
+                kind: PartKind::Used,
+                items: vec![ContextItem {
+                    name: "search".into(),
+                    source: Some("docs".into()),
+                    tokens: 12,
+                }],
+            },
+            ContextPart {
+                name: "Kept for compacting".into(),
+                tokens: 10,
+                kind: PartKind::Reserved,
+                items: Vec::new(),
+            },
+        ],
+    })));
+    run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(
+            initialized.meta.unwrap()["acpAdapter"]["contextBreakdown"],
+            1
+        );
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        cx.send_request(prompt(&id, "hold")).block_task().await?;
+        let told = cx.send_request(read_context(&id)).block_task().await?;
+        assert_eq!(
+            serde_json::to_value(told).unwrap(),
+            serde_json::json!({
+                "used": 30, "size": 100,
+                "parts": [
+                    { "name": "Tools", "tokens": 30, "kind": "used",
+                      "items": [{ "name": "search", "source": "docs", "tokens": 12 }] },
+                    { "name": "Kept for compacting", "tokens": 10, "kind": "reserved" },
+                ],
+            })
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_context_reading_that_cannot_be_answered_is_an_error_never_a_wait() {
+    // An agent that tells none is not asked, and does not say it does.
+    run(scripted().0, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert!(initialized.meta.unwrap()["acpAdapter"]["contextBreakdown"].is_null());
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let error = cx
+            .send_request(read_context(&id))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert_eq!(i32::from(error.code), -32601);
+        Ok(())
+    })
+    .await;
+    // The agent's reason reaches the client.
+    let (mut backend, _) = scripted();
+    backend.context = Some(Some(Err("too old".into())));
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let error = cx
+            .send_request(read_context(&id))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert_eq!(error.data, Some("too old".into()));
+        Ok(())
+    })
+    .await;
+    // Closing the session answers a reading the agent did not.
+    let (mut backend, _) = scripted();
+    backend.context = Some(None);
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let reading = cx.send_request(read_context(&id)).block_task();
+        let reading = tokio::spawn(reading);
+        // The request is written before the close that follows it.
+        tokio::task::yield_now().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        assert!(reading.await.unwrap().is_err());
+        assert!(
+            cx.send_request(read_context(&id))
+                .block_task()
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reading_is_answered_when_a_failed_restoration_ends_its_session() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (mut backend, _) = scripted();
+    backend.context = Some(None);
+    let behavior = backend.config_behavior.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.clone());
+        cx.send_request(v2::SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "large",
+        ))
+        .block_task()
+        .await?;
+        let saved = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id.clone(), "/work"))
+            .block_task()
+            .await?;
+        *behavior.lock().unwrap() = ConfigBehavior::Exit;
+        let reading = cx.send_request(read_context(&id));
+        let restoring = cx.send_request(RestoreRequest {
+            session_id,
+            checkpoint: saved.checkpoint,
+        });
+        assert!(restoring.block_task().await.is_err());
+        assert!(
+            tokio::time::timeout(TIMEOUT, reading.block_task())
+                .await
+                .expect("the reading is answered")
+                .is_err()
         );
         Ok(())
     })

@@ -21,7 +21,7 @@ use crate::acp::v1::schema::{
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use crate::adapter::{
     AgentCommand, AgentEvent, Answer, AskId, ChangeId, ChoiceOption, ChoiceQuestion, Delivery,
-    PromptId, Question,
+    PromptId, Question, ReadId,
 };
 use serde_json::{Value, json};
 
@@ -202,6 +202,8 @@ enum Control {
     Effort { change: ChangeId, value: String },
     /// Give back a prompt written that it has not taken in.
     Recall { id: PromptId },
+    /// Say what fills the context window.
+    Context { read: ReadId },
 }
 
 impl Control {
@@ -211,7 +213,7 @@ impl Control {
             Self::Model { change, .. }
             | Self::Mode { change, .. }
             | Self::Effort { change, .. } => Some(*change),
-            Self::Initialize | Self::Settings | Self::Recall { .. } => None,
+            Self::Initialize | Self::Settings | Self::Recall { .. } | Self::Context { .. } => None,
         }
     }
 }
@@ -353,7 +355,10 @@ impl Claude {
     /// answer is refused, for the client to ask again, and a subagent still
     /// running in the background was cut off with it, as a compaction is.
     pub fn ended(&mut self) -> Vec<AgentEvent> {
-        let mut events = self.refuse_changes("Claude Code ended before it made the change");
+        let mut events = self.refuse_asked(
+            "Claude Code ended before it made the change",
+            "Claude Code ended before it said what fills the context window",
+        );
         let mut running: Vec<String> = self
             .detached
             .iter()
@@ -381,27 +386,50 @@ impl Claude {
     pub fn unstarted(&mut self, error: String) -> Vec<AgentEvent> {
         let prompted = !self.pending.is_empty();
         let _ = self.exited();
-        let mut events = self.refuse_changes(&error);
+        let mut events = self.refuse_asked(&error, &error);
         if prompted {
             events.push(AgentEvent::TurnFailed { error });
         }
         events
     }
 
-    fn refuse_changes(&mut self, error: &str) -> Vec<AgentEvent> {
-        let mut refused: Vec<ChangeId> = self
+    /// Takes back the readings of the context window Claude Code has not
+    /// answered, to ask another process for them.
+    pub fn take_unread(&mut self) -> Vec<ReadId> {
+        let mut reads: Vec<ReadId> = self
             .controls
-            .drain()
-            .filter_map(|(_, control)| control.change())
-            .collect();
-        refused.sort();
-        refused
-            .into_iter()
-            .map(|change| AgentEvent::ConfigRefused {
-                change,
-                error: error.to_string(),
+            .extract_if(|_, control| matches!(control, Control::Context { .. }))
+            .filter_map(|(_, control)| match control {
+                Control::Context { read } => Some(read),
+                _ => None,
             })
-            .collect()
+            .collect();
+        reads.sort();
+        reads
+    }
+
+    /// Answers what the client asked and Claude Code did not: each change is
+    /// refused with `unchanged` and each reading fails with `unread`.
+    fn refuse_asked(&mut self, unchanged: &str, unread: &str) -> Vec<AgentEvent> {
+        let mut changes = Vec::new();
+        let mut reads = Vec::new();
+        for (_, control) in self.controls.drain() {
+            changes.extend(control.change());
+            if let Control::Context { read } = control {
+                reads.push(read);
+            }
+        }
+        changes.sort();
+        reads.sort();
+        let changes = changes.into_iter().map(|change| AgentEvent::ConfigRefused {
+            change,
+            error: unchanged.to_string(),
+        });
+        let reads = reads.into_iter().map(|read| AgentEvent::ContextRead {
+            read,
+            result: Err(unread.to_string()),
+        });
+        changes.chain(reads).collect()
     }
 
     /// A control request for Claude Code, remembered until it answers.
@@ -454,6 +482,15 @@ impl Claude {
                 let recalled =
                     error.is_none() && answer["cancelled"] == true && self.forget_pending(&id);
                 events.push(AgentEvent::Recalled { id, recalled });
+                return;
+            }
+            (Control::Context { read }, error) => {
+                let result = match error {
+                    Some(error) => Err(error),
+                    None => super::context::breakdown(answer)
+                        .ok_or_else(|| "Claude Code's answer was not understood".into()),
+                };
+                events.push(AgentEvent::ContextRead { read, result });
                 return;
             }
             // Claude Code that cannot say them keeps what the session
@@ -616,6 +653,9 @@ impl Claude {
                 // started for it, and the change is its to take or refuse.
                 vec![ToClaude::Write(request)]
             }
+            AgentCommand::ReadContext { read } => vec![ToClaude::Write(
+                self.control(Control::Context { read }, super::context::request()),
+            )],
             AgentCommand::Answer { ask, answer } => {
                 let Some(call) = self.asks.remove(&ask) else {
                     return Vec::new();
