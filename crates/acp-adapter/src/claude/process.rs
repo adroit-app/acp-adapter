@@ -260,6 +260,12 @@ async fn unable(
                     result: Err(error.clone()),
                 });
             }
+            AgentCommand::Mcp { read, .. } => {
+                let _ = events.send(AgentEvent::McpAnswered {
+                    read,
+                    result: Err(error.clone()),
+                });
+            }
             _ => {}
         }
     }
@@ -298,6 +304,10 @@ pub async fn drive(
                     for out in claude.command(command) {
                         if let ToClaude::Recalled { id, recalled } = out {
                             let _ = events.send(AgentEvent::Recalled { id, recalled });
+                            continue;
+                        }
+                        if let ToClaude::Told(event) = out {
+                            let _ = events.send(*event);
                             continue;
                         }
                         let failed = carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await;
@@ -378,8 +388,8 @@ pub async fn drive(
                     } else {
                         told.extend(claude.exited());
                     }
-                    for read in unread {
-                        for out in claude.command(AgentCommand::ReadContext { read }) {
+                    for command in unread {
+                        for out in claude.command(command) {
                             if carry_out(out, &launch, &config, &mut resume, &mut running, &mut waiting, &mut claude).await {
                                 told.extend(claude.unstarted(could_not_start(&launch)));
                             }
@@ -562,7 +572,7 @@ async fn carry_out(
             }
         }
         // Nothing is asked of Claude Code: `drive` tells the session.
-        ToClaude::Recalled { .. } => {}
+        ToClaude::Recalled { .. } | ToClaude::Told(_) => {}
     }
     false
 }

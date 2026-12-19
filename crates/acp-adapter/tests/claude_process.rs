@@ -427,6 +427,49 @@ async fn a_v2_client_reads_what_fills_claude_code_s_context_before_and_after_a_t
         .expect("the connection failed");
 }
 
+#[cfg(feature = "v2")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_client_turns_one_of_claude_code_s_mcp_servers_off() {
+    use acp_adapter::acp::v2::schema as v2;
+    use acp_adapter::adapter::ext::{McpChangeRequest, McpRequest};
+    use acp_adapter::mcp::{McpChange, McpStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&dir.path().join("args.log"), false);
+    let cwd = dir.path().to_path_buf();
+    let client = Client.v2().connect_with(adapter(config), async move |cx| {
+        let initialize = serde_json::json!({
+            "protocolVersion": 2, "info": { "name": "test", "version": "0" }, "capabilities": {},
+        });
+        let initialize: v2::InitializeRequest = serde_json::from_value(initialize).unwrap();
+        cx.send_request(initialize).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new(cwd))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+        let list = McpRequest {
+            session_id: session_id.clone(),
+        };
+        let before = cx.send_request(list.clone()).block_task().await?.servers;
+        assert_eq!(before[0].status, McpStatus::Connected);
+        cx.send_request(McpChangeRequest {
+            session_id,
+            server: "docs".into(),
+            change: McpChange::Disable,
+        })
+        .block_task()
+        .await?;
+        let after = cx.send_request(list).block_task().await?.servers;
+        assert_eq!(after[0].status, McpStatus::Disabled);
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
 #[cfg(feature = "session-title")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_takes_claude_code_s_title_after_a_turn_and_keeps_one_the_user_sets() {

@@ -22,6 +22,7 @@ use.
 | `_acp-adapter/usage-limits/changed` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
 | `_acp-adapter/session/context` | not served | optional |
+| `_acp-adapter/session/mcp`, `change` | not served | optional |
 | `_meta.acpAdapter.turns`, turns on replay | not served | served |
 | `_acp-adapter/session/checkpoint`, `restore` | not served | optional |
 | `_acp-adapter/session/tui` | not served | optional |
@@ -488,6 +489,71 @@ Claude Code tells it.
 The numbers are the agent's estimates. The request is answered at any time,
 during a turn too, and adds nothing to the conversation; it fails when the
 agent does not answer.
+
+## `_acp-adapter/session/mcp`
+
+The MCP servers of a session's agent, and a change to one. An agent that
+answers has `_meta.acpAdapter.mcp: 1` in the ACP v2 `initialize`; for
+another, the methods are not found. Currently Claude Code answers.
+
+```json
+{ "method": "_acp-adapter/session/mcp", "params": { "sessionId": "…" } }
+```
+
+```json
+{
+  "servers": [
+    {
+      "name": "docs",
+      "status": "connected",
+      "scope": "project",
+      "transport": "stdio",
+      "tools": ["search"],
+      "actions": ["reconnect", "disable"]
+    },
+    {
+      "name": "tracker",
+      "status": "needs_sign_in",
+      "scope": "user",
+      "transport": "http",
+      "actions": ["sign_in", "reconnect", "disable"]
+    }
+  ]
+}
+```
+
+- `status`: `connected`, `connecting`, `needs_sign_in`, `failed`, `disabled`,
+  or `unknown` for what acp-adapter does not know. `error` says why one
+  failed.
+- `scope`, `transport`: where the server is configured and how it is reached,
+  in the agent's words, to show. Absent when the agent does not say.
+- `tools`: the names of the tools it gives the agent. Absent when none.
+- `actions`: the changes to offer for it as it stands.
+
+A server's configuration is not told, as it may hold secrets. A server
+acp-adapter itself gives the agent is neither told nor changed.
+
+```json
+{
+  "method": "_acp-adapter/session/mcp/change",
+  "params": { "sessionId": "…", "server": "tracker", "action": "sign_in" }
+}
+```
+
+`action` is `enable`, `disable`, `reconnect`, `sign_in`, `sign_out` or
+`finish_sign_in`. The answer comes once the agent made the change, and the
+request fails with the agent's reason when it did not. The client lists the
+servers again to see how they stand.
+
+`sign_in` answers with a `signInUrl` for the user to open, or without one
+when none is needed. The sign-in ends in the user's browser, which is sent
+back to an address on the agent's machine; the server connects then. A
+browser on another machine cannot open that address: the client hands it
+over with `finish_sign_in`, as `callbackUrl`.
+
+Both are answered at any time, during a turn too, and add nothing to the
+conversation. Where a change is kept, and whether other sessions follow it,
+is the agent's.
 
 ## Idle-session checkpoints (v2)
 

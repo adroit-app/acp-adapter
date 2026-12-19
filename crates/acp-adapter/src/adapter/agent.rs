@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{
 };
 
 use crate::context::ContextBreakdown;
+use crate::mcp::{McpAnswer, McpAsk};
 use crate::usage::AccountUsage;
 
 /// The id of one prompt, unique in its session. Agents that record the ids
@@ -143,6 +144,12 @@ pub enum AgentCommand {
     ///
     /// [`Backend::tells_context`]: crate::adapter::Backend::tells_context
     ReadContext { read: ReadId },
+    /// Tell the MCP servers, or change one; answered with
+    /// [`AgentEvent::McpAnswered`] naming `read`. Sent only to an agent whose
+    /// backend manages them ([`Backend::manages_mcp`]).
+    ///
+    /// [`Backend::manages_mcp`]: crate::adapter::Backend::manages_mcp
+    Mcp { read: ReadId, ask: McpAsk },
 }
 
 /// What the agent did, as its translation tells it.
@@ -220,6 +227,12 @@ pub enum AgentEvent {
     ContextRead {
         read: ReadId,
         result: Result<ContextBreakdown, String>,
+    },
+    /// What the agent answered about its MCP servers, or why it did not do
+    /// what was asked.
+    McpAnswered {
+        read: ReadId,
+        result: Result<McpAnswer, String>,
     },
 }
 

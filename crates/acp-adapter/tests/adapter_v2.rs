@@ -111,6 +111,10 @@ struct Scripted {
     /// Whether the agent tells what fills its context window, and what: a
     /// reading waits forever when it has nothing to say.
     context: Option<Option<Result<acp_adapter::context::ContextBreakdown, String>>>,
+    /// Answers about the MCP servers, when the agent manages them: its list
+    /// to a listing, and the server and change it was given as a sign-in
+    /// address; never when none.
+    mcp: Option<Option<Vec<acp_adapter::mcp::McpServerState>>>,
     gate: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// Whether each session opened was to suggest prompts, in order.
     suggesting: Arc<Mutex<Vec<bool>>>,
@@ -169,6 +173,10 @@ impl Backend for Scripted {
 
     fn tells_context(&self) -> bool {
         self.context.is_some()
+    }
+
+    fn manages_mcp(&self) -> bool {
+        self.mcp.is_some()
     }
 
     fn supports_tui(&self) -> bool {
@@ -337,6 +345,7 @@ impl Backend for Scripted {
             });
         }
         let context = self.context.clone().flatten();
+        let mcp = self.mcp.clone().flatten();
         let config_behavior = self.config_behavior.clone();
         let interrupted = self.interrupted.clone();
         tokio::spawn(async move {
@@ -359,6 +368,23 @@ impl Backend for Scripted {
                         options: vec![model_option(model.as_str().unwrap_or_default())],
                         change: Some(*change),
                     });
+                    continue;
+                }
+                if let AgentCommand::Mcp { read, ask } = command {
+                    use acp_adapter::mcp::{McpAnswer, McpAsk};
+                    let Some(servers) = mcp.clone() else {
+                        continue;
+                    };
+                    let result = match ask {
+                        McpAsk::List => Ok(McpAnswer::Servers(servers)),
+                        McpAsk::Change { server, .. } if server == "gone" => {
+                            Err("Server not found: gone".into())
+                        }
+                        McpAsk::Change { server, change } => Ok(McpAnswer::Changed {
+                            sign_in_url: Some(format!("{server}: {change:?}")),
+                        }),
+                    };
+                    let _ = events.send(AgentEvent::McpAnswered { read, result });
                     continue;
                 }
                 if let AgentCommand::ReadContext { read } = command {
@@ -543,6 +569,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             given_up: Arc::default(),
             gate: None,
             context: None,
+            mcp: None,
             mcp_servers: true,
             suggesting: Arc::default(),
         },
@@ -3145,6 +3172,120 @@ async fn a_prompt_s_context_is_read_and_one_not_a_list_of_text_is_rejected_as_in
         cx.send_request(prompt(&id, "hi").meta(meta(serde_json::json!(["Plan first."]))))
             .block_task()
             .await?;
+        Ok(())
+    })
+    .await;
+}
+
+fn ask_mcp(session: &v2::SessionId) -> acp_adapter::adapter::ext::McpRequest {
+    serde_json::from_value(serde_json::json!({ "sessionId": session })).unwrap()
+}
+
+fn change_mcp(
+    session: &v2::SessionId,
+    mut change: serde_json::Value,
+) -> acp_adapter::adapter::ext::McpChangeRequest {
+    change["sessionId"] = serde_json::json!(session);
+    serde_json::from_value(change).unwrap()
+}
+
+#[tokio::test]
+async fn a_v2_client_sees_and_changes_the_mcp_servers_also_during_a_turn() {
+    use acp_adapter::mcp::{McpAction, McpServerState, McpStatus};
+    let (mut backend, _) = scripted();
+    backend.mcp = Some(Some(vec![McpServerState {
+        name: "docs".into(),
+        status: McpStatus::NeedsSignIn,
+        error: None,
+        scope: Some("user".into()),
+        transport: Some("http".into()),
+        tools: Vec::new(),
+        actions: vec![McpAction::SignIn],
+    }]));
+    run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert_eq!(initialized.meta.unwrap()["acpAdapter"]["mcp"], 1);
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        cx.send_request(prompt(&id, "hold")).block_task().await?;
+        let told = cx.send_request(ask_mcp(&id)).block_task().await?;
+        assert_eq!(
+            serde_json::to_value(told).unwrap(),
+            serde_json::json!({ "servers": [{
+                "name": "docs", "status": "needs_sign_in", "scope": "user",
+                "transport": "http", "actions": ["sign_in"],
+            }] })
+        );
+        for (change, given) in [
+            (serde_json::json!({ "action": "sign_in" }), "SignIn"),
+            (
+                serde_json::json!({ "action": "finish_sign_in", "callbackUrl": "http://l/?code=c" }),
+                "FinishSignIn { callback_url: \"http://l/?code=c\" }",
+            ),
+        ] {
+            let mut change = change;
+            change["server"] = "docs".into();
+            let changed = cx.send_request(change_mcp(&id, change)).block_task().await?;
+            assert_eq!(
+                serde_json::to_value(changed).unwrap(),
+                serde_json::json!({ "signInUrl": format!("docs: {given}") })
+            );
+        }
+        let refused = cx
+            .send_request(change_mcp(
+                &id,
+                serde_json::json!({ "server": "gone", "action": "enable" }),
+            ))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert_eq!(refused.data, Some("Server not found: gone".into()));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_mcp_request_that_cannot_be_answered_is_an_error_never_a_wait() {
+    // An agent that manages none is not asked, and does not say it does.
+    run(scripted().0, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        assert!(initialized.meta.unwrap()["acpAdapter"]["mcp"].is_null());
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let error = cx
+            .send_request(ask_mcp(&id))
+            .block_task()
+            .await
+            .unwrap_err();
+        assert_eq!(i32::from(error.code), -32601);
+        Ok(())
+    })
+    .await;
+    // Closing the session answers a request the agent did not.
+    let (mut backend, _) = scripted();
+    backend.mcp = Some(None);
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let asking = tokio::spawn(cx.send_request(ask_mcp(&id)).block_task());
+        // The request is written before the close that follows it.
+        tokio::task::yield_now().await;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        assert!(asking.await.unwrap().is_err());
+        assert!(cx.send_request(ask_mcp(&id)).block_task().await.is_err());
         Ok(())
     })
     .await;

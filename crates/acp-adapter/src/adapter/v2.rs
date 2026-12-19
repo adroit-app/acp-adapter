@@ -29,10 +29,10 @@ use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Q
 use crate::adapter::convert;
 use crate::adapter::ext::{
     CONTEXT_BREAKDOWN, CheckpointRequest, CheckpointResponse, ContextRequest, ContextResponse,
-    HeldPrompt, IdleRequest, IdleResponse, PromptMeta, QueueChangedNotification,
-    QueueDeliverRequest, QueueDeliverResponse, QueueListRequest, QueueListResponse,
-    QueueRemoveRequest, QueueRemoveResponse, RestoreRequest, RestoreResponse, TuiRequest,
-    TuiResponse, UsageLimitsChangedNotification,
+    HeldPrompt, IdleRequest, IdleResponse, MCP, McpChangeRequest, McpChangeResponse, McpRequest,
+    McpResponse, PromptMeta, QueueChangedNotification, QueueDeliverRequest, QueueDeliverResponse,
+    QueueListRequest, QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest,
+    RestoreResponse, TuiRequest, TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, HistoryEntry, Open, choice_elicitation,
@@ -41,11 +41,27 @@ use crate::adapter::server::{
 use crate::adapter::session::{
     Activity, ClientView, Effect, Ending, Outcome, Protocol, RequestId, Session, Submit,
 };
+use crate::mcp::{McpAnswer, McpAsk};
 
 /// The v2 implementation of the adapter's ACP Agent, for
 /// [`crate::adapter::Adapter`] to route v2 connections to.
 pub(crate) struct V2Front<B> {
     pub(crate) backend: Arc<B>,
+}
+
+/// Who waits for an answer about the MCP servers.
+enum McpResponder {
+    List(Responder<McpResponse>),
+    Change(Responder<McpChangeResponse>),
+}
+
+impl McpResponder {
+    fn refuse(self, error: crate::acp::Error) -> crate::acp::Result<()> {
+        match self {
+            Self::List(responder) => responder.respond_with_error(error),
+            Self::Change(responder) => responder.respond_with_error(error),
+        }
+    }
 }
 
 enum Inbox {
@@ -90,6 +106,8 @@ enum Inbox {
     Cancel(v2::CancelSessionNotification),
     Idle(IdleRequest, Responder<IdleResponse>),
     Context(ContextRequest, Responder<ContextResponse>),
+    Mcp(McpRequest, Responder<McpResponse>),
+    McpChange(McpChangeRequest, Responder<McpChangeResponse>),
     Checkpoint(CheckpointRequest, Responder<CheckpointResponse>),
     Tui(TuiRequest, Responder<TuiResponse>),
     TuiChecked(Box<tui::Checked>),
@@ -249,6 +267,14 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
+                forward!(McpRequest, Inbox::Mcp),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                forward!(McpChangeRequest, Inbox::McpChange),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
                 forward!(CheckpointRequest, Inbox::Checkpoint),
                 agent_client_protocol::on_receive_request!(),
             )
@@ -359,6 +385,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     prompts: HashMap::new(),
                     configs: HashMap::new(),
                     contexts: HashMap::new(),
+                    mcp: HashMap::new(),
                     removals: HashMap::new(),
                     redeliveries: HashMap::new(),
                     #[cfg(feature = "session-options")]
@@ -435,6 +462,7 @@ struct State<B> {
     prompts: HashMap<RequestId, Responder<v2::PromptResponse>>,
     configs: HashMap<RequestId, (v1::SessionId, Responder<v2::SetSessionConfigOptionResponse>)>,
     contexts: HashMap<RequestId, (v1::SessionId, Responder<ContextResponse>)>,
+    mcp: HashMap<RequestId, (v1::SessionId, McpResponder)>,
     removals: HashMap<RequestId, Responder<QueueRemoveResponse>>,
     redeliveries: HashMap<RequestId, Responder<QueueDeliverResponse>>,
     #[cfg(feature = "session-options")]
@@ -661,6 +689,19 @@ impl<B: Backend> State<B> {
                 None => responder.respond_with_error(not_found(&request.session_id)),
             },
             Inbox::Context(request, responder) => self.read_context(request, responder),
+            Inbox::Mcp(request, responder) => self.ask_mcp(
+                request.session_id,
+                McpAsk::List,
+                McpResponder::List(responder),
+            ),
+            Inbox::McpChange(request, responder) => self.ask_mcp(
+                request.session_id,
+                McpAsk::Change {
+                    server: request.server,
+                    change: request.change,
+                },
+                McpResponder::Change(responder),
+            ),
             Inbox::Checkpoint(request, responder) => self.begin_checkpoint(request, responder),
             Inbox::Tui(request, responder) => self.begin_tui(request, responder),
             Inbox::TuiChecked(checked) => self.tui_checked(*checked),
@@ -924,6 +965,12 @@ impl<B: Backend> State<B> {
                 .as_object_mut()
                 .expect("revision metadata")
                 .insert(CONTEXT_BREAKDOWN.into(), json!(1));
+        }
+        if self.backend.manages_mcp() {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert(MCP.into(), json!(1));
         }
         if self.backend.supports_tui() && self.backend.checkpoint_scope().is_some() {
             meta["acpAdapter"]
@@ -1516,12 +1563,36 @@ impl<B: Backend> State<B> {
         Ok(())
     }
 
+    /// `_acp-adapter/session/mcp` and its `change`: asked of the agent, which
+    /// answers for itself.
+    fn ask_mcp(
+        &mut self,
+        id: v1::SessionId,
+        ask: McpAsk,
+        responder: McpResponder,
+    ) -> crate::acp::Result<()> {
+        if !self.backend.manages_mcp() {
+            return responder.refuse(crate::acp::Error::method_not_found());
+        }
+        if !self.sessions.contains_key(&id) {
+            return responder.refuse(not_found(&id));
+        }
+        let request_id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.mcp.insert(request_id, (id.clone(), responder));
+        self.with_session(&id, |session| session.ask_mcp(request_id, ask));
+        Ok(())
+    }
+
     /// Lets a session go. A reading its agent has not answered never will be,
     /// so it is given up here, whatever ended the session.
     fn forget(&mut self, id: &v1::SessionId) {
         self.sessions.remove(id);
         for (_, (_, responder)) in self.contexts.extract_if(|_, (session, _)| session == id) {
             let _ = responder.respond_with_error(crate::acp::Error::request_cancelled());
+        }
+        for (_, (_, responder)) in self.mcp.extract_if(|_, (session, _)| session == id) {
+            let _ = responder.refuse(crate::acp::Error::request_cancelled());
         }
     }
 
@@ -1667,6 +1738,23 @@ impl<B: Backend> State<B> {
                     Ok(breakdown) => responder.respond(ContextResponse(breakdown)),
                     Err(error) => responder
                         .respond_with_error(crate::acp::Error::internal_error().data(error)),
+                }
+            }
+            Effect::McpAnswered { request, result } => {
+                let Some((_, responder)) = self.mcp.remove(&request) else {
+                    return Ok(());
+                };
+                match (responder, result) {
+                    (McpResponder::List(responder), Ok(McpAnswer::Servers(servers))) => {
+                        responder.respond(McpResponse { servers })
+                    }
+                    (McpResponder::Change(responder), Ok(McpAnswer::Changed { sign_in_url })) => {
+                        responder.respond(McpChangeResponse { sign_in_url })
+                    }
+                    (responder, Err(error)) => {
+                        responder.refuse(crate::acp::Error::internal_error().data(error))
+                    }
+                    (responder, Ok(_)) => responder.refuse(crate::acp::Error::internal_error()),
                 }
             }
             Effect::Removed { request, removed } => match self.removals.remove(&request) {

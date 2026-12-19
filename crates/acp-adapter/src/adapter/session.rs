@@ -21,6 +21,7 @@ use crate::adapter::agent::{
     ReadId,
 };
 use crate::context::ContextBreakdown;
+use crate::mcp::{McpAnswer, McpAsk};
 use crate::usage::AccountUsage;
 
 /// The longest idempotency key a prompt may carry, as ACP v2 bounds it.
@@ -174,6 +175,11 @@ pub enum Effect {
     ContextRead {
         request: RequestId,
         result: Result<ContextBreakdown, String>,
+    },
+    /// Answer a request about the MCP servers.
+    McpAnswered {
+        request: RequestId,
+        result: Result<McpAnswer, String>,
     },
 }
 
@@ -429,6 +435,15 @@ impl Session {
     pub fn read_context(&mut self, request: RequestId) -> Vec<Effect> {
         vec![Effect::Agent(AgentCommand::ReadContext {
             read: ReadId(request.0),
+        })]
+    }
+
+    /// The client asked for the MCP servers, or for a change to one
+    /// (`_acp-adapter/session/mcp`). A turn in flight goes on.
+    pub fn ask_mcp(&mut self, request: RequestId, ask: McpAsk) -> Vec<Effect> {
+        vec![Effect::Agent(AgentCommand::Mcp {
+            read: ReadId(request.0),
+            ask,
         })]
     }
 
@@ -1208,6 +1223,10 @@ impl Session {
             }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::ContextRead { read, result } => effects.push(Effect::ContextRead {
+                request: RequestId(read.0),
+                result,
+            }),
+            AgentEvent::McpAnswered { read, result } => effects.push(Effect::McpAnswered {
                 request: RequestId(read.0),
                 result,
             }),

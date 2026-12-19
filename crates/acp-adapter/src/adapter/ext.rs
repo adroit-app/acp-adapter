@@ -16,6 +16,8 @@
 //! - `_acp-adapter/usage-limits/changed`: how much of the account's usage
 //!   limits is used, as the agent reports it during a session.
 //! - `_acp-adapter/session/context`: what fills the context window.
+//! - `_acp-adapter/session/mcp` and `_acp-adapter/session/mcp/change`: the
+//!   agent's MCP servers, and a change to one.
 
 use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::agent::Delivery;
 use crate::adapter::session::{Held, Redelivery};
 use crate::context::ContextBreakdown;
+use crate::mcp::{McpChange, McpServerState};
 use crate::usage::AccountUsage;
 
 /// The `_meta` key of the idempotency key.
@@ -43,6 +46,10 @@ pub const CONTEXT: &str = "context";
 /// The `_meta.acpAdapter` key that says, in `initialize`, that the agent
 /// tells what fills its context window.
 pub const CONTEXT_BREAKDOWN: &str = "contextBreakdown";
+
+/// The `_meta.acpAdapter` key that says, in `initialize`, that the agent
+/// tells its MCP servers and changes them.
+pub const MCP: &str = "mcp";
 
 /// What a prompt's `_meta` asks of acp-adapter.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,6 +241,39 @@ pub struct ContextRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
 #[serde(transparent)]
 pub struct ContextResponse(pub ContextBreakdown);
+
+/// Asks for the MCP servers of a session's agent, whether a turn runs or not
+/// (ACP v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/mcp", response = McpResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRequest {
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+pub struct McpResponse {
+    pub servers: Vec<McpServerState>,
+}
+
+/// Changes one MCP server (ACP v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_acp-adapter/session/mcp/change", response = McpChangeResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct McpChangeRequest {
+    pub session_id: SessionId,
+    pub server: String,
+    #[serde(flatten)]
+    pub change: McpChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct McpChangeResponse {
+    /// The address the user opens to go on signing in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+}
 
 /// Captures the adapter-owned state of an idle session (ACP v2 only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
