@@ -386,6 +386,50 @@ async fn a_title_the_client_sets_becomes_the_codex_thread_s_name() {
     assert!(log.lines().any(|line| line == "thread/name/set"), "{log}");
 }
 
+#[cfg(feature = "session-title")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_codex_cannot_keep_yet_does_not_say_the_open_session_is_missing() {
+    use acp_adapter::acp::v1::schema::SetSessionTitleRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir.path().join("codex.log"));
+    config.args.push("--unrecorded".into());
+    session_with(config, dir.path(), async |cx, session| {
+        let refused = cx
+            .send_request(SetSessionTitleRequest::new(session, "Release prep"))
+            .block_task()
+            .await
+            .expect_err("Codex has no record of the thread yet");
+        assert_eq!(i32::from(refused.code), -32603);
+        Ok(())
+    })
+    .await;
+}
+
+#[cfg(feature = "session-title")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_for_a_thread_codex_does_not_have_is_refused_as_not_found() {
+    use acp_adapter::acp::v1::schema::SetSessionTitleRequest;
+    let dir = tempfile::tempdir().unwrap();
+    session_with(
+        config(&dir.path().join("codex.log")),
+        dir.path(),
+        async |cx, _| {
+            let refused = cx
+                .send_request(SetSessionTitleRequest::new("thr-gone", "Release prep"))
+                .block_task()
+                .await
+                .expect_err("Codex has no such thread");
+            assert_eq!(i32::from(refused.code), -32002);
+            assert_eq!(
+                refused.data,
+                Some(serde_json::json!({ "sessionId": "thr-gone" }))
+            );
+            Ok(())
+        },
+    )
+    .await;
+}
+
 #[cfg(feature = "session-fork")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forked_thread_replays_its_history_and_runs_turns_on_codex_s_copy() {

@@ -9,11 +9,11 @@
 use serde_json::{Value, json};
 
 /// The version of `agent-client-protocol` acp-adapter is built with.
-pub const SDK_VERSION: &str = "5.6.1";
+pub const SDK_VERSION: &str = "5.10.0";
 
 /// The version of `agent-client-protocol-schema` the SDK pins, which defines
 /// the messages of both protocol versions.
-pub const SCHEMA_VERSION: &str = "1.22.0";
+pub const SCHEMA_VERSION: &str = "1.26.1";
 
 /// What acp-adapter speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
