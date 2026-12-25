@@ -552,6 +552,42 @@ async fn a_session_takes_claude_code_s_title_after_a_turn_and_keeps_one_the_user
     );
 }
 
+#[cfg(feature = "session-title")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_is_kept_for_a_session_not_prompted_yet_and_refused_for_one_that_does_not_exist() {
+    use acp_adapter::acp::v1::schema::SetSessionTitleRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&dir.path().join("args.log"), false);
+    let cwd = dir.path().to_path_buf();
+    let client = Client.v1().connect_with(adapter(config), async move |cx| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let set = cx
+            .send_request(SetSessionTitleRequest::new(session.session_id, "Mine"))
+            .block_task()
+            .await?;
+        assert_eq!(set.title, "Mine");
+        let gone = "7a1d5c02-3f7e-4f0b-8a55-1c9be0d2e613";
+        let refused = cx
+            .send_request(SetSessionTitleRequest::new(gone, "Mine"))
+            .block_task()
+            .await
+            .expect_err("there is no such session");
+        assert_eq!(i32::from(refused.code), -32002);
+        assert_eq!(refused.data, Some(serde_json::json!({ "sessionId": gone })));
+        Ok(())
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_list_lists_the_conversations_claude_code_had_in_a_folder() {
     use acp_adapter::acp::v1::schema::ListSessionsRequest;

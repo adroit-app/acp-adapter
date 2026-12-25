@@ -424,12 +424,16 @@ impl Backend for ClaudeBackend {
         let config_dir = self.config_dir();
         let pending = self.pending_titles.clone();
         Box::pin(async move {
+            let open = cwd.is_some();
             let cwd = cwd.unwrap_or_else(|| PathBuf::from("/"));
             let found = find_transcript(config_dir, cwd, &session).await;
             match found {
                 Some(path) => process::append_title(&path, &session.0, &title)
                     .await
                     .map_err(|error| crate::acp::Error::internal_error().data(error.to_string()))?,
+                None if !open => {
+                    return Err(crate::acp::v1::schema::Error::session_not_found(session).into());
+                }
                 // No turn ran yet: the title is written once one made the
                 // transcript.
                 None => {

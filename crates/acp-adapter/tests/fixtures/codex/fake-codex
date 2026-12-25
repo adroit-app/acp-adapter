@@ -14,7 +14,8 @@
 # With `--usage FILE`, or a `usage.json` in `$CODEX_HOME`, each turn says
 # `account/rateLimits/updated` and `account/rateLimits/read` answers with the
 # file's JSON; a `signed-out` or `api-key` file in `$CODEX_HOME` signs it
-# out or in with an API key.
+# out or in with an API key. With `--unrecorded`, no thread can be renamed, as
+# for one Codex has not recorded yet; `thr-gone` never can.
 #
 # With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
 # tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
@@ -32,12 +33,13 @@ if (my $record = $ENV{FAKE_ENV_LOG}) {
 my $json = JSON::PP->new->canonical;
 if (@ARGV && $ARGV[0] eq '--version') { print "codex-cli 0.174.0\n"; exit 0 }
 if (@ARGV && ($ARGV[0] eq 'login' || $ARGV[0] eq 'logout')) { print "@ARGV\n"; exit 0 }
-my ($log, $signed_out, $usage, $api_key);
+my ($log, $signed_out, $usage, $api_key, $unrecorded);
 my @args = @ARGV;
 for (my $i = 0; $i < @args; $i++) {
     if ($args[$i] eq '--log') { $log = $args[++$i] }
     elsif ($args[$i] eq '--signed-out') { $signed_out = 1 }
     elsif ($args[$i] eq '--usage') { $usage = $args[++$i] }
+    elsif ($args[$i] eq '--unrecorded') { $unrecorded = 1 }
 }
 if (my $home = $ENV{CODEX_HOME}) {
     $usage //= "$home/usage.json" if -e "$home/usage.json";
@@ -203,6 +205,10 @@ while (my $line = <STDIN>) {
         send_message({ id => $id, result => { data => [ { id => 'thr-listed', cwd => '/work', preview => 'Fix the test',
             name => undef, createdAt => 1796489620, updatedAt => 1796489629, turns => [] } ], nextCursor => undef } });
     } elsif ($method eq 'thread/name/set') {
+        if ($unrecorded || $params->{threadId} eq 'thr-gone') {
+            send_message({ id => $id, error => { code => -32600, message => "no rollout found for thread id $params->{threadId}" } });
+            next;
+        }
         send_message({ id => $id, result => {} });
     } elsif ($method eq 'account/rateLimits/read' && $usage) {
         open my $in, '<', $usage or die "$usage: $!";

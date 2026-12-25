@@ -1033,7 +1033,7 @@ async fn a_prompt_is_answered_with_its_message_and_the_turn_runs_then_goes_idle(
 
 #[cfg(feature = "turn-usage")]
 #[tokio::test]
-async fn a_turn_s_token_usage_is_told_as_it_goes_idle() {
+async fn a_turn_s_token_usage_is_told_once_before_it_goes_idle() {
     let (backend, _) = scripted();
     let seen = run(backend, async move |cx| {
         cx.send_request(initialize()).block_task().await?;
@@ -1052,23 +1052,85 @@ async fn a_turn_s_token_usage_is_told_as_it_goes_idle() {
         Ok(())
     })
     .await;
-    let ends: Vec<&Value> = seen
+    let told: Vec<&Value> = seen
         .iter()
         .filter(|update| {
-            update["state"] == "idle" && update["_meta"]["acpAdapter"].get("at").is_some()
+            update["sessionUpdate"] == "token_usage"
+                || (update["sessionUpdate"] == "state_update"
+                    && update["_meta"]["acpAdapter"].get("at").is_some())
         })
         .collect();
-    let [counted, uncounted] = &ends[..] else {
-        panic!("two turns end: {ends:?}")
+    let [_, usage, counted, _, uncounted] = &told[..] else {
+        panic!("one usage, between a turn's start and its end: {told:#?}")
     };
     assert_eq!(
-        counted["usage"],
-        serde_json::json!({ "totalTokens": 150, "inputTokens": 100, "outputTokens": 50 })
+        **usage,
+        serde_json::json!({
+            "sessionUpdate": "token_usage",
+            "usage": { "totalTokens": 150, "inputTokens": 100, "outputTokens": 50 },
+        })
     );
+    assert_eq!(counted["state"], "idle");
+    assert_eq!(uncounted["state"], "idle");
+}
+
+#[cfg(feature = "turn-usage")]
+#[tokio::test]
+async fn a_turn_s_token_usage_is_not_replayed() {
+    let (backend, _) = scripted();
+    let replayed = replay_after(backend, &["usage"]).await;
     assert_eq!(
-        uncounted.get("usage"),
-        None,
-        "a turn the agent did not count says no usage"
+        states(&replayed),
+        [state("running", ""), state("idle", "end_turn")],
+        "{replayed:#?}"
+    );
+    assert!(
+        replayed
+            .iter()
+            .all(|update| update["sessionUpdate"] != "token_usage"),
+        "{replayed:#?}"
+    );
+}
+
+#[tokio::test]
+async fn resuming_a_session_during_its_turn_tells_it_running_and_lets_the_turn_go_on() {
+    let (backend, _) = scripted();
+    let finish = backend.finish.clone();
+    let seen = run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let session = cx
+            .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+            .block_task()
+            .await?;
+        cx.send_request(prompt(&session.session_id, "wait"))
+            .block_task()
+            .await?;
+        cx.send_request(resume(
+            &session.session_id,
+            Some(serde_json::json!({ "type": "start" })),
+        ))
+        .block_task()
+        .await?;
+        finish.lock().unwrap().as_ref().unwrap().send(()).unwrap();
+        let idle = acp_adapter::adapter::ext::IdleRequest {
+            session_id: acp_adapter::acp::v1::schema::SessionId::new(
+                session.session_id.0.to_string(),
+            ),
+        };
+        while !cx.send_request(idle.clone()).block_task().await?.idle {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    })
+    .await;
+    let replayed = seen
+        .iter()
+        .position(|update| update["sessionUpdate"] == "replay_complete")
+        .expect("the replay completes");
+    assert_eq!(
+        states(&seen[replayed..]),
+        [state("running", ""), state("idle", "end_turn")],
+        "{seen:#?}"
     );
 }
 

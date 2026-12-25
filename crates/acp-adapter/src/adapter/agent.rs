@@ -184,7 +184,7 @@ pub enum AgentEvent {
         update: agent_client_protocol::v2::schema::SessionUpdate,
     },
     /// v2: the tokens the turn in flight spent, as the agent counted them,
-    /// told before it ends.
+    /// told once, before it ends.
     #[cfg(feature = "turn-usage")]
     TurnUsage {
         usage: agent_client_protocol::v2::schema::Usage,

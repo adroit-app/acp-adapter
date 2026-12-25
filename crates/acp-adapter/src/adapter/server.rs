@@ -399,8 +399,11 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Keeps `title`, which the user chose, as the session's title where the
     /// agent keeps titles (`session/set_title`), when [`AgentInfo::set_title`]
-    /// says it can. Gives the title as kept. `cwd` is the session's
-    /// working directory when it is open.
+    /// says it can. Gives the title as kept, or the not-found error of
+    /// [`session_not_found`] for a session the agent does not have. `cwd` is
+    /// the session's working directory when it is open on the connection.
+    ///
+    /// [`session_not_found`]: crate::acp::v1::schema::Error::session_not_found
     fn set_title(
         &self,
         _session: SessionId,
@@ -822,6 +825,8 @@ enum Inbox {
 struct Opening {
     /// Tells this opening from a later one under the same id.
     generation: u64,
+    #[cfg(feature = "session-title")]
+    cwd: PathBuf,
     then: Then,
     /// The task opening it, which ends with the connection.
     task: Aborting,
@@ -848,6 +853,8 @@ impl Then {
 
 struct Live {
     session: Session,
+    #[cfg(feature = "session-title")]
+    cwd: PathBuf,
     commands: mpsc::UnboundedSender<AgentCommand>,
     /// The tasks awaiting the client's answer to each open question.
     asks: HashMap<AskId, AbortHandle>,
@@ -967,7 +974,8 @@ impl<B: Backend> State<B> {
             Inbox::SetTitle(request, responder) => {
                 let inbox = self.inbox.clone();
                 let id = request.session_id.clone();
-                match keep_title(self.backend.as_ref(), id.clone(), None, &request.title) {
+                let cwd = self.sessions.get(&id).map(|live| live.cwd.clone());
+                match keep_title(self.backend.as_ref(), id.clone(), cwd, &request.title) {
                     Ok(keeping) => {
                         tokio::spawn(async move {
                             match keeping.await {
@@ -1115,12 +1123,16 @@ impl<B: Backend> State<B> {
             return then.fail(already_open(&proposed));
         }
         self.generation += 1;
+        #[cfg(feature = "session-title")]
+        let cwd = open.cwd.clone();
         let inbox = self.inbox.clone();
         let task = spawn_open(&self.backend, open, self.generation, move |done| {
             let _ = inbox.send(Inbox::Opened(Box::new(done)));
         });
         let opening = Opening {
             generation: self.generation,
+            #[cfg(feature = "session-title")]
+            cwd,
             then,
             task,
         };
@@ -1146,7 +1158,13 @@ impl<B: Backend> State<B> {
             // Its request was given up; the agent it opened ends with it.
             return Ok(());
         }
-        let Opening { then, task, .. } = self.opening.remove(&proposed).expect("just found");
+        let Opening {
+            #[cfg(feature = "session-title")]
+            cwd,
+            then,
+            task,
+            ..
+        } = self.opening.remove(&proposed).expect("just found");
         task.finished();
         let opened = match opened {
             Ok(opened) => opened,
@@ -1199,6 +1217,8 @@ impl<B: Backend> State<B> {
             session_id.clone(),
             Live {
                 session,
+                #[cfg(feature = "session-title")]
+                cwd,
                 commands,
                 asks: HashMap::new(),
             },

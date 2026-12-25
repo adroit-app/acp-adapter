@@ -11,7 +11,7 @@ Every `initialize` response says what this build speaks under
 `_meta.acpAdapter.acp`:
 
 ```json
-{ "_meta": { "acpAdapter": { "acp": { "protocols": [2, 1], "v2Revision": "1.22.0", "sdk": "5.6.1" } } } }
+{ "_meta": { "acpAdapter": { "acp": { "protocols": [2, 1], "v2Revision": "1.26.1", "sdk": "5.10.0" } } } }
 ```
 
 - `protocols`: the ACP versions served, highest first.
@@ -72,7 +72,15 @@ by the first line of the prompt, and the title is told in a
 conversation replaces it. `session/set_title` sets the title for an agent
 that keeps titles, and is advertised as `sessionCapabilities.title` for
 one; from then on the user's title wins over the agent's, and the agent keeps
-it for `session/load`, `session/resume` and `session/list`.
+it for `session/load`, `session/resume` and `session/list`. The session need
+not be open; one the agent does not have is refused with `-32002`.
+
+## Token usage
+
+On v2, for an agent that counts them, the tokens a turn spent are told in one
+`token_usage` update before the `state_update` that ends the turn. It covers
+every model call the agent counts for the turn, so it names no model. A
+replay does not tell it again. A v1 client is not told.
 
 ## Forking
 

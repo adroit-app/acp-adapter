@@ -438,13 +438,24 @@ impl Backend for CodexBackend {
     fn set_title(
         &self,
         session: SessionId,
-        _cwd: Option<PathBuf>,
+        cwd: Option<PathBuf>,
         title: String,
     ) -> BoxFuture<'static, Result<String, crate::acp::Error>> {
         let launch = self.config.launch(std::env::temp_dir());
         Box::pin(async move {
             let params = serde_json::json!({ "threadId": session.0, "name": title });
-            process::call(&launch, "thread/name/set", params).await?;
+            process::call(&launch, "thread/name/set", params)
+                .await
+                .map_err(|error| {
+                    // Codex records a thread at its first turn: one open and
+                    // without a record exists all the same.
+                    if cwd.is_some() && i32::from(error.code) == -32002 {
+                        crate::acp::Error::internal_error()
+                            .data("Codex has not recorded the thread yet")
+                    } else {
+                        error
+                    }
+                })?;
             Ok(title)
         })
     }
