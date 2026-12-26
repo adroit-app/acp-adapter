@@ -7,7 +7,9 @@
 #
 # The target defaults to the host's, the directory to dist. The release runs
 # it after stamping the version, with rustup rather than Nix, so the binary
-# never refers into /nix/store; `just archive` runs it the same way.
+# never refers into /nix/store; `just archive` runs it the same way. With
+# CARGO_BUILD=zigbuild, in the Nix cross shell, it builds for macOS on Linux
+# and checks the program (check-darwin-program.pl) before archiving it.
 set -euo pipefail
 
 version="${1:?usage: archive.sh <version> [<target>] [<dir>]}"
@@ -18,6 +20,9 @@ if [ -z "$target" ]; then
 fi
 
 cargo "${CARGO_BUILD:-build}" --release --locked --target "$target" -p acp-adapter-cli
+if [ "${CARGO_BUILD:-build}" = zigbuild ]; then
+  perl "$(dirname "$0")/check-darwin-program.pl" "target/$target/release/acp-adapter"
+fi
 
 name="acp-adapter-v${version}-${target}"
 mkdir -p "$dir"

@@ -1,6 +1,8 @@
 name: Native verification
 
-# Explicitly requested: routine CI cross-links Darwin on Linux.
+# Explicitly requested: routine CI cross-links Darwin on Linux. Macs are
+# short, so one runs only what depends on the system: ci.yml checks the
+# formatting, the packages and the scripts on Linux.
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +28,8 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
       - uses: nicknovitski/nix-develop@v1
-      - run: just ci
+      - run: just lint
+      - run: just test
       - run: just archive
 
   nix:
