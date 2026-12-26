@@ -109,7 +109,12 @@
           # Cross-link Darwin code on Linux; the SDK is a build input only.
           cross = pkgs.mkShell {
             packages = [
-              (rust.override { targets = [ "aarch64-apple-darwin" ]; })
+              # Without rust-src: with it, rustc writes the standard library's
+              # own paths, in /nix/store, into what it builds.
+              (rust.override {
+                extensions = [ ];
+                targets = [ "aarch64-apple-darwin" ];
+              })
               pkgs.cargo-zigbuild
               pkgs.just
             ];
