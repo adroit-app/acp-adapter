@@ -85,10 +85,10 @@ or resumes its `claude`.
   Its end carries the [summary and usage](acp-extensions.md#subagent-reports)
   Claude Code reports for it.
 - Context usage as the turn goes on, after each message of the model's once
-  the context's size is known, and the turn's cost when it ends. On v2, the
-  `state_update` that ends a turn carries the tokens the turn spent, as its
-  result counts them: input with what was read from and written to the
-  cache, output, and thinking.
+  the context's size is known, and the turn's cost when it ends. On v2, a
+  [`token_usage`](protocol.md#token-usage) before the turn ends tells the
+  tokens it spent, as its result counts them: input with what was read from
+  and written to the cache, output, and thinking.
 - What fills the context window, when the client
   [asks](acp-extensions.md#_acp-adaptersessioncontext): the parts Claude
   Code's `/context` shows, as Claude Code estimates them.

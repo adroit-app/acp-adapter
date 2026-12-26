@@ -428,9 +428,6 @@ struct Live {
     history: Vec<(v1::SessionId, v2::SessionUpdate)>,
     /// Its foreground state as last told, told again on a resume.
     activity: Activity,
-    /// The tokens the turn in flight spent, told with its end.
-    #[cfg(feature = "turn-usage")]
-    turn_usage: Option<v2::Usage>,
     /// The tasks awaiting the client's answer to each open question.
     asks: HashMap<AskId, AbortHandle>,
 }
@@ -534,17 +531,6 @@ fn bound_update(activity: Option<&Activity>, at: Option<u64>) -> Option<v2::Sess
         value["_meta"] = json!({ "acpAdapter": { "at": at } });
     }
     convert::from_json(value)
-}
-
-/// `update`, a turn's end, with the tokens the turn spent when known.
-#[cfg(feature = "turn-usage")]
-fn with_usage(update: v2::SessionUpdate, usage: Option<v2::Usage>) -> v2::SessionUpdate {
-    let Some(usage) = usage else {
-        return update;
-    };
-    let mut value = serde_json::to_value(&update).unwrap_or_default();
-    value["usage"] = serde_json::to_value(usage).unwrap_or_default();
-    convert::from_json(value).unwrap_or(update)
 }
 
 fn now() -> u64 {
@@ -1379,8 +1365,6 @@ impl<B: Backend> State<B> {
                 cwd,
                 history,
                 activity: idle(),
-                #[cfg(feature = "turn-usage")]
-                turn_usage: None,
                 asks: HashMap::new(),
             },
         );
@@ -1777,29 +1761,20 @@ impl<B: Backend> State<B> {
                 self.tell(id, activity)
             }
             #[cfg(feature = "turn-usage")]
-            Effect::TurnUsage(usage) => {
-                if let Some(live) = self.sessions.get_mut(id) {
-                    live.turn_usage = Some(usage);
-                }
-                Ok(())
-            }
+            Effect::TurnUsage(usage) => self.said(
+                id,
+                id.clone(),
+                v2::SessionUpdate::TokenUsage(v2::TokenUsage::new(usage)),
+            ),
             Effect::State(activity) => {
                 let Some(live) = self.sessions.get_mut(id) else {
                     return self.tell(id, activity);
                 };
                 let bound = turn_bound(&live.activity, &activity);
                 live.activity = activity.clone();
-                #[cfg(feature = "turn-usage")]
-                let usage = match (&activity, bound) {
-                    (Activity::Idle(_), true) => live.turn_usage.take(),
-                    (_, true) => live.turn_usage.take().and(None),
-                    _ => None,
-                };
                 let update = bound
                     .then(|| bound_update(Some(&activity), Some(now())))
                     .flatten();
-                #[cfg(feature = "turn-usage")]
-                let update = update.map(|update| with_usage(update, usage));
                 match update {
                     Some(update) => {
                         live.history.push((id.clone(), update.clone()));
@@ -1906,7 +1881,9 @@ fn session_capabilities(
 /// Adds `update` to a session's retained history. Text that goes on the
 /// message the last entry holds is merged into it, so the history keeps one
 /// entry per message, tool call update or plan rather than one per chunk.
-/// Prompt suggestions are no part of the history, and stay out of it.
+/// Prompt suggestions and token usage are no part of the history, and stay
+/// out of it: a client adds up the usage it is told, so telling it again
+/// would count it twice.
 fn retain(
     history: &mut Vec<(v1::SessionId, v2::SessionUpdate)>,
     session: v1::SessionId,
@@ -1915,6 +1892,10 @@ fn retain(
     use v2::SessionUpdate::{AgentMessageChunk, AgentThoughtChunk, UserMessageChunk};
     #[cfg(feature = "prompt-suggestions")]
     if let v2::SessionUpdate::PromptSuggestionsUpdate(_) = update {
+        return;
+    }
+    #[cfg(feature = "turn-usage")]
+    if let v2::SessionUpdate::TokenUsage(_) = update {
         return;
     }
     if let Some((last_session, last)) = history.last_mut()

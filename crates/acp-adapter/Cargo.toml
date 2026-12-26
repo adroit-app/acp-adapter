@@ -19,21 +19,20 @@ tracing.workspace = true
 uuid.workspace = true
 
 [features]
-# Options before setup and initial values, from the SDK's unstable API.
-session-options = ["v2", "agent-client-protocol/unstable_session_options"]
+# Options before setup and initial values.
+session-options = ["v2"]
 # The ACP v2 front. It enables the SDK's `unstable_protocol_v2`, whose API may
 # change in any minor release of the SDK.
 v2 = ["agent-client-protocol/unstable_protocol_v2"]
-# `session/set_title`, which the SDK serves only behind its
-# `unstable_session_set_title`, whose API may change in any minor release.
-session-title = ["agent-client-protocol/unstable_session_set_title"]
+# `session/set_title`.
+session-title = []
 # `session/fork`, which the SDK serves only behind its `unstable_session_fork`,
 # whose API may change in any minor release.
 session-fork = ["agent-client-protocol/unstable_session_fork"]
-# A turn's token usage on the v2 `state_update` that tells it ended, which the
-# SDK carries only behind its `unstable_end_turn_token_usage`, whose API may
-# change in any minor release.
-turn-usage = ["v2", "agent-client-protocol/unstable_end_turn_token_usage"]
+# A turn's token usage as a v2 `token_usage` update before the turn ends, which
+# the SDK carries only behind its `unstable_token_usage`, whose API may change in
+# any minor release.
+turn-usage = ["v2", "agent-client-protocol/unstable_token_usage"]
 # `prompt_suggestions_update`, the prompt the agent predicts the user sends
 # next, which the SDK carries only behind its `unstable_prompt_suggestions`,
 # whose API may change in any minor release.

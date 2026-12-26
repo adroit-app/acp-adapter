@@ -316,6 +316,15 @@ async fn call_with_stderr(
         }
     };
     match message.get("error") {
+        Some(error)
+            if let Some(thread) = request["params"]["threadId"].as_str()
+                && lacks_thread(
+                    error["code"].as_i64(),
+                    error["message"].as_str().unwrap_or_default(),
+                ) =>
+        {
+            Err(crate::acp::v1::schema::Error::session_not_found(thread.to_string()).into())
+        }
         Some(error) => Err(crate::acp::Error::internal_error().data(
             error["message"]
                 .as_str()
@@ -324,6 +333,20 @@ async fn call_with_stderr(
         )),
         None => Ok(message["result"].clone()),
     }
+}
+
+/// Whether an app server error says Codex has no such thread. Codex gives it
+/// no code of its own, so its message is what tells.
+fn lacks_thread(code: Option<i64>, message: &str) -> bool {
+    matches!(code, Some(-32600 | -32602))
+        && [
+            "thread not found:",
+            "thread not loaded:",
+            "no rollout found for",
+            "invalid thread id:",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
 }
 
 /// What `program --version`, run with `env`, prints.
@@ -487,19 +510,8 @@ pub async fn read_options(
             )
             .await
             .map_err(|error| {
-                if matches!(error.code, Some(-32600 | -32602))
-                    && [
-                        "thread not found:",
-                        "thread not loaded:",
-                        "no rollout found for",
-                    ]
-                    .iter()
-                    .any(|prefix| error.message.starts_with(prefix))
-                {
-                    crate::acp::v2::schema::Error::session_not_found(
-                        crate::acp::v2::schema::SessionId::new(thread),
-                    )
-                    .into()
+                if lacks_thread(error.code, &error.message) {
+                    crate::acp::v1::schema::Error::session_not_found(thread.to_string()).into()
                 } else {
                     failed(error.message)
                 }

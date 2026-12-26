@@ -16,7 +16,7 @@ acp-adapter = { path = "crates/acp-adapter", version = "0.0.0" }
 # change in any minor release, and it pins its schema crate exactly in turn.
 # Moving it moves acp-adapter, the programs embedding it and the hosts serving
 # it together.
-agent-client-protocol = "=5.6.1"
+agent-client-protocol = "=5.10.0"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 futures = "0.3.34"
