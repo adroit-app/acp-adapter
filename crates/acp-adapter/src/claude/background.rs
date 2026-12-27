@@ -157,17 +157,7 @@ fn terminal(status: &Value) -> bool {
 }
 
 fn supported(version: &str) -> bool {
-    let mut parts = version.split('.').map(str::parse::<u64>);
-    let Some(Ok(major)) = parts.next() else {
-        return false;
-    };
-    let Some(Ok(minor)) = parts.next() else {
-        return false;
-    };
-    let Some(Ok(patch)) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none() && (major, minor, patch) >= (2, 1, 203)
+    crate::claude::version::at_least(version, (2, 1, 203))
 }
 
 impl Background {

@@ -20,6 +20,7 @@ pub mod tools;
 pub mod transcript;
 pub mod translate;
 pub mod usage;
+mod version;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -516,6 +517,16 @@ impl Backend for ClaudeBackend {
                 }
                 _ => (transcript::History::default(), None),
             };
+            let mut args = config.args;
+            // Claude Code otherwise records the system prompt of a conversation's
+            // first request and sends that on every resume, whatever is appended
+            // then. Asked for each session: the user may update Claude Code while
+            // the adapter runs.
+            if open.instructions.is_some()
+                && process::takes_snapshot(&config.program, &args, &env, &open.cwd).await
+            {
+                args.extend(["--system-prompt-snapshot", "off"].map(OsString::from));
+            }
             let (commands, commanded) = mpsc::unbounded_channel();
             let (events, received) = mpsc::unbounded_channel();
             let launch = process::Launch {
@@ -528,7 +539,7 @@ impl Backend for ClaudeBackend {
                 permission_mode: config.permission_mode,
                 permission_helper: config.permission_helper,
                 mcp_servers: open.mcp_servers,
-                args: config.args,
+                args,
                 config_dir: config_dir.clone(),
                 env,
                 pending_titles,

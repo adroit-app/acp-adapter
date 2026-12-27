@@ -46,8 +46,7 @@ pub struct Launch {
     /// written once a turn made one.
     pub pending_titles: PendingTitles,
     /// The session's standing instructions, appended to Claude Code's system
-    /// prompt. Claude Code does not keep them with the conversation, so every
-    /// start passes them again.
+    /// prompt by every start.
     pub instructions: Option<String>,
 }
 
@@ -580,6 +579,9 @@ async fn carry_out(
 /// How long `claude auth …` may take before its answer is given up on.
 const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long Claude Code may take to say its version.
+const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Asks `program auth status --json` whether Claude Code is signed in. A
 /// program that cannot be run, or that does not answer in time, leaves it
 /// unknown.
@@ -604,6 +606,33 @@ pub(super) async fn sign_in_with_args(
     match tokio::time::timeout(AUTH_TIMEOUT, output).await {
         Ok(Ok(output)) => crate::claude::auth::sign_in(&String::from_utf8_lossy(&output.stdout)),
         _ => crate::claude::auth::SignIn::Unknown,
+    }
+}
+
+/// Whether `program`, run with `args` and `env` in `cwd` as the session runs
+/// it, takes `--system-prompt-snapshot`, as its `--version` tells. One that
+/// does not say is taken not to: without the option it at least starts.
+pub(super) async fn takes_snapshot(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> bool {
+    let mut command = Command::new(program);
+    crate::command::set(&mut command, env);
+    let output = command
+        .args(args)
+        .arg("--version")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(VERSION_TIMEOUT, output).await {
+        Ok(Ok(output)) => {
+            crate::claude::version::takes_snapshot(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => false,
     }
 }
 
