@@ -61,7 +61,7 @@ pub struct Start {
     /// signed in.
     pub check_sign_in: bool,
     /// The session's standing instructions, given as the thread's developer
-    /// instructions whether it starts, resumes or forks.
+    /// instructions, and with each prompt of a thread gone on with.
     pub instructions: Option<String>,
 }
 
@@ -748,7 +748,7 @@ impl Codex {
                     "input": input,
                     "clientUserMessageId": id.0,
                 }));
-                Self::give_context(&mut params, &id, &context);
+                self.give_context(&mut params, &id, &context);
                 ("turn/start", params, true)
             }
             Err((method, params)) => (method, params, false),
@@ -799,7 +799,7 @@ impl Codex {
                 "input": input,
                 "clientUserMessageId": id.0,
             });
-            Self::give_context(&mut params, &id, &self.handed[index].context);
+            self.give_context(&mut params, &id, &self.handed[index].context);
             let request = self.request(Call::Steer(id), "turn/steer", params);
             step.send.push(request);
         }
@@ -815,8 +815,14 @@ impl Codex {
     /// across a resume, and padded so Codex, ordering by key, keeps the order
     /// it was given in; and every prompt without context clears it, since
     /// the adapter cannot know what Codex kept.
-    fn give_context(params: &mut Value, prompt: &PromptId, context: &[String]) {
-        let given: serde_json::Map<_, _> = context
+    ///
+    /// A thread gone on with is given its standing instructions the same way:
+    /// Codex tells the model a thread's developer instructions only as the
+    /// thread starts or is compacted, not those it is resumed or forked with.
+    /// Their key stays the same, so the model is told them only when they
+    /// changed.
+    fn give_context(&self, params: &mut Value, prompt: &PromptId, context: &[String]) {
+        let mut given: serde_json::Map<_, _> = context
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -826,6 +832,17 @@ impl Codex {
                 )
             })
             .collect();
+        if let Some(instructions) = &self.start.instructions
+            && self.start.thread.is_some()
+        {
+            let value = format!(
+                "These standing instructions replace any given earlier in this conversation.\n\n{instructions}"
+            );
+            given.insert(
+                "standing_instructions".into(),
+                json!({ "kind": "application", "value": value }),
+            );
+        }
         params["additionalContext"] = Value::Object(given);
     }
 

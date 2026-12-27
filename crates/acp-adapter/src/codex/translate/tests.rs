@@ -85,6 +85,76 @@ fn a_session_s_instructions_are_the_thread_s_developer_instructions_however_it_o
     assert!(sent[2]["params"].get("developerInstructions").is_none());
 }
 
+/// A translation whose thread `thr-1`, gone on with, has `instructions`.
+fn gone_on_with(fork: bool, instructions: Option<&str>) -> Codex {
+    opened(Start {
+        thread: Some("thr-1".into()),
+        fork,
+        instructions: instructions.map(Into::into),
+        ..start()
+    })
+    .0
+}
+
+/// The instructions given with the request `method` of `step`, if any.
+fn instructed(step: &Step, method: &str) -> Value {
+    sent_request(step, method)["params"]["additionalContext"]["standing_instructions"].clone()
+}
+
+#[test]
+fn a_thread_gone_on_with_is_told_its_instructions_with_every_prompt_beside_the_prompt_s_context() {
+    for fork in [false, true] {
+        let mut codex = gone_on_with(fork, Some("Keep your plan."));
+        let first = with_context(&mut codex, "p1", "hi", &["Plan first."]);
+        let told = instructed(&first, "turn/start");
+        assert_eq!(told["kind"], "application");
+        let text = told["value"].as_str().unwrap();
+        assert!(text.ends_with("Keep your plan."), "{text}");
+        assert!(text.contains("replace"), "{text}");
+        assert_eq!(
+            sent_request(&first, "turn/start")["params"]["additionalContext"]["context_p1_0000000000"]
+                ["value"],
+            "Plan first."
+        );
+
+        run_through(&mut codex, &first, "t1");
+        let second = prompt(&mut codex, "p2", "go on");
+        assert_eq!(
+            instructed(&second, "turn/start"),
+            told,
+            "Codex tells the model again what one prompt left out"
+        );
+    }
+}
+
+#[test]
+fn a_prompt_steered_into_a_turn_keeps_the_instructions_a_thread_was_told() {
+    let mut codex = gone_on_with(false, Some("Keep your plan."));
+    let first = prompt(&mut codex, "p1", "hi");
+    let id = first.send[0]["id"].clone();
+    codex.message(&json!({ "id": id, "result": { "turn": { "id": "t1", "status": "inProgress", "items": [] } } }));
+    codex.message(&json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "t1" } } }));
+    let steered = prompt(&mut codex, "p2", "also this");
+    let told = instructed(&steered, "turn/steer");
+    assert!(told["value"].is_string(), "{steered:?}");
+    assert_eq!(told, instructed(&first, "turn/start"));
+}
+
+#[test]
+fn a_thread_started_or_gone_on_with_without_instructions_is_told_none_with_a_prompt() {
+    let (new, _) = opened(Start {
+        instructions: Some("Keep your plan.".into()),
+        ..start()
+    });
+    for mut codex in [new, gone_on_with(false, None)] {
+        let step = prompt(&mut codex, "p1", "hi");
+        assert_eq!(
+            sent_request(&step, "turn/start")["params"]["additionalContext"],
+            json!({})
+        );
+    }
+}
+
 #[test]
 fn a_session_that_goes_on_with_a_thread_resumes_it() {
     let (_, sent) = opened(Start {
