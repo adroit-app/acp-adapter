@@ -73,7 +73,11 @@ operation is given none.
 
 A session's [standing instructions](acp-extensions.md#standing-instructions)
 are the thread's developer instructions, which Codex gives the model as a
-developer message, whether the thread starts, resumes or forks.
+developer message. A thread loaded or forked with instructions is told them
+with its next prompt, as replacing any given before, and not again while they
+stay the same; of very long ones, Codex then leaves out the middle. A thread
+loaded or forked without any still has those it was given before in its
+history.
 
 ## What the client sees
 
