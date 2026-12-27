@@ -23,7 +23,10 @@ acp-adapter sets it on every process it starts for that configuration:
   (`ClaudeConfig::login_command`, `CodexConfig::login_command`,
   `GooseConfig::login_command`, and `wrap::login_command` for an agent that
   speaks ACP), which a program running the sign-in in a terminal runs as
-  `LoginCommand::command` gives it;
+  `LoginCommand::command` gives it. Antigravity's own,
+  `antigravity::login_command`, is a process command to run as it is: it
+  signs in with the configuration's program and arguments, which need not
+  be UTF-8;
 - the usage read, through the configuration's account
   (`ClaudeConfig::account`, `CodexConfig::account`), whose `env` holds it.
 
