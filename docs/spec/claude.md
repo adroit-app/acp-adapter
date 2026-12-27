@@ -60,7 +60,8 @@ conversation does not replay it as the user's.
 
 A session's [standing instructions](acp-extensions.md#standing-instructions)
 are appended to Claude Code's system prompt, each time acp-adapter starts
-or resumes its `claude`.
+or resumes its `claude`. A conversation loaded or forked with instructions
+follows those, not the ones it was given before.
 
 ## What the client sees
 

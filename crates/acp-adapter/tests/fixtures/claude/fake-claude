@@ -29,6 +29,8 @@
 # `rate_limit_event`, and a `get_usage` control request is answered with the
 # file's JSON.
 #
+# `--version` prints the release `$FAKE_VERSION` names, or one of its own.
+#
 # With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
 # tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
@@ -44,6 +46,7 @@ if (my $record = $ENV{FAKE_ENV_LOG}) {
     close $out;
 }
 my $json = JSON::PP->new->canonical;
+if (@ARGV && $ARGV[-1] eq '--version') { print $ENV{FAKE_VERSION} // '2.1.358 (Claude Code)', "\n"; exit 0 }
 # `claude auth …`: signed in; logout and login succeed.
 my ($auth) = grep { $ARGV[$_] eq 'auth' && defined $ARGV[$_+1] && $ARGV[$_+1] =~ /^(status|login|logout)$/ } 0..$#ARGV;
 if (defined $auth) {

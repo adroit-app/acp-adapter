@@ -36,11 +36,56 @@ async fn two_prompts(config: ClaudeConfig, cwd: &Path) -> Vec<String> {
     answers(config, cwd, vec![vec!["one".into()], vec!["two".into()]]).await
 }
 
+/// The arguments of each start of Claude Code `version` for a session with
+/// `instructions`: its first, and the one that resumes it.
+async fn starts_instructed(version: &str, instructions: Option<&str>) -> Vec<String> {
+    starts_run_as(version, instructions, |_, _| ()).await
+}
+
+/// [`starts_instructed`], of a Claude Code run as `configure` changes it for the
+/// session's folder.
+async fn starts_run_as(
+    version: &str,
+    instructions: Option<&str>,
+    configure: impl FnOnce(&mut ClaudeConfig, &Path),
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let mut config = config(&log, true);
+    configure(&mut config, dir.path());
+    config.env = acp_adapter::command::env([("FAKE_VERSION", version)]);
+    let session = NewSessionRequest::new(dir.path()).meta(instructions.map(|text| {
+        serde_json::from_value(serde_json::json!({ "acpAdapter": { "instructions": text } }))
+            .unwrap()
+    }));
+    answers_on(
+        config,
+        session,
+        vec![vec!["one".into()], vec!["two".into()]],
+    )
+    .await;
+    let starts: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    starts
+}
+
 /// What Claude Code says to each of `prompts`, sent in turn on one session.
 async fn answers(config: ClaudeConfig, cwd: &Path, prompts: Vec<Vec<ContentBlock>>) -> Vec<String> {
+    answers_on(config, NewSessionRequest::new(cwd), prompts).await
+}
+
+/// [`answers`], on the session `session` asks for.
+async fn answers_on(
+    config: ClaudeConfig,
+    session: NewSessionRequest,
+    prompts: Vec<Vec<ContentBlock>>,
+) -> Vec<String> {
     let said = Arc::new(Mutex::new(Vec::new()));
     let seen = said.clone();
-    let cwd = cwd.to_path_buf();
     let client = Client
         .v1()
         .on_receive_notification(
@@ -58,10 +103,7 @@ async fn answers(config: ClaudeConfig, cwd: &Path, prompts: Vec<Vec<ContentBlock
             cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let session = cx
-                .send_request(NewSessionRequest::new(cwd))
-                .block_task()
-                .await?;
+            let session = cx.send_request(session).block_task().await?;
             for prompt in prompts {
                 let response = cx
                     .send_request(PromptRequest::new(session.session_id.clone(), prompt))
@@ -130,6 +172,58 @@ async fn claude_code_that_ended_is_resumed_for_the_next_prompt() {
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(starts[0].contains("--session-id"));
     assert!(starts[1].contains("--resume"));
+}
+
+const UNRECORDED: &str = "--system-prompt-snapshot off";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_given_instructions_is_kept_from_recording_them_on_every_start() {
+    for version in ["2.1.257 (Claude Code)", "2.1.358 (Claude Code)"] {
+        for start in starts_instructed(version, Some("Keep your plan.")).await {
+            assert!(
+                start.contains("--append-system-prompt Keep your plan."),
+                "{version}: {start}"
+            );
+            assert!(start.contains(UNRECORDED), "{version}: {start}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_another_program_finds_in_the_session_s_folder_is_kept_from_recording_too() {
+    let through_env = |config: &mut ClaudeConfig, cwd: &Path| {
+        std::os::unix::fs::symlink(&config.program, cwd.join("claude")).unwrap();
+        config.program = "/usr/bin/env".into();
+        config.args.insert(0, "./claude".into());
+    };
+    let starts = starts_run_as(
+        "2.1.358 (Claude Code)",
+        Some("Keep your plan."),
+        through_env,
+    );
+    for start in starts.await {
+        assert!(start.contains(UNRECORDED), "{start}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_that_may_not_know_the_record_is_given_the_instructions_alone() {
+    for version in ["2.1.252 (Claude Code)", "some wrapper"] {
+        for start in starts_instructed(version, Some("Keep your plan.")).await {
+            assert!(
+                start.contains("--append-system-prompt Keep your plan."),
+                "{version}: {start}"
+            );
+            assert!(!start.contains(UNRECORDED), "{version}: {start}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_without_instructions_keeps_its_own_record() {
+    for start in starts_instructed("2.1.358 (Claude Code)", None).await {
+        assert!(!start.contains("--system-prompt-snapshot"), "{start}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
