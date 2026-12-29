@@ -29,6 +29,21 @@ pub const TODO_WRITE: &str = "TodoWrite";
 /// The tool that asks the user questions with options.
 pub const ASK_USER_QUESTION: &str = "AskUserQuestion";
 
+/// The input keys that hold the path of the file a call touches.
+pub const PATH_KEYS: [&str; 2] = ["file_path", "notebook_path"];
+
+/// The input key that holds what a call of tool `name` writes or runs, for a
+/// tool whose input is as long as that is.
+pub fn written_key(name: &str) -> Option<&'static str> {
+    match name {
+        "Write" => Some("content"),
+        "Edit" | "MultiEdit" => Some("new_string"),
+        "NotebookEdit" => Some("new_source"),
+        "Bash" => Some("command"),
+        _ => None,
+    }
+}
+
 fn path_in(cwd: &Path, path: &str) -> PathBuf {
     let path = Path::new(path);
     if path.is_absolute() {
@@ -44,8 +59,9 @@ fn text(input: &Value, key: &str) -> Option<String> {
 
 /// Describes a call of tool `name` with `input`, in `cwd`.
 pub fn describe(name: &str, input: &Value, cwd: &Path) -> Described {
-    let file = text(input, "file_path")
-        .or_else(|| text(input, "notebook_path"))
+    let file = PATH_KEYS
+        .iter()
+        .find_map(|key| text(input, key))
         .map(|path| path_in(cwd, &path));
     let located = |line: Option<u32>| {
         file.iter()

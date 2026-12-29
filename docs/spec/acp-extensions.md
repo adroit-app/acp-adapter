@@ -20,6 +20,7 @@ use.
 | `_meta.acpAdapter.at` on user messages | not served | served |
 | `_meta.acpAdapter.startedAt`, `endedAt` on thoughts | not served | served |
 | `_acp-adapter/usage-limits/changed` | served | served |
+| `_acp-adapter/session/activity` | served | served |
 | `_acp-adapter/session/idle` | not served | served |
 | `_acp-adapter/session/context` | not served | optional |
 | `_acp-adapter/session/mcp`, `change` | not served | optional |
@@ -443,6 +444,45 @@ spec; a session whose agent reports none sends none.
   "params": { "sessionId": "…", "agent": "claude", "account": "/home/me/.claude", "limits": [] }
 }
 ```
+
+## `_acp-adapter/session/activity`
+
+What a session's agent is doing while nothing of it is told yet: thinking,
+or writing the input of a tool call it has not made. Each notification tells
+the whole current value, which replaces the one before; `null` tells that it
+ended. It is not part of the conversation: it is never recorded or replayed.
+Which agents tell it is in each agent's spec; a session whose agent does not
+sends none.
+
+```json
+{ "method": "_acp-adapter/session/activity", "params": { "sessionId": "…", "activity": { "type": "thinking", "startedAt": 1796489629100, "tokens": 350 } } }
+```
+
+```json
+{ "method": "_acp-adapter/session/activity", "params": { "sessionId": "…", "activity": { "type": "tool_input", "name": "Write", "kind": "edit", "path": "/work/mock.html", "lines": 312, "startedAt": 1796489629100 } } }
+```
+
+```json
+{ "method": "_acp-adapter/session/activity", "params": { "sessionId": "…", "activity": null } }
+```
+
+- `startedAt`: when that thinking or that input began, in milliseconds since
+  the epoch.
+- `tokens`: how many tokens the thinking took so far, as the agent estimates
+  them. Absent when it does not say.
+- `name`: the tool, by the agent's name for it.
+- `kind`: the ACP tool kind the call itself will have.
+- `path`: the file the call touches, as the call itself will locate it.
+  Absent until the whole path is written, and for a tool that touches none.
+- `lines`: how many lines of the content or the command are written so far.
+  Absent until the first, and for a tool that writes neither.
+
+It is told when an activity begins, when its `path` becomes known, and as it
+grows at most about once a second. It ends when the text or the tool call
+itself is told, when the agent stops, and when the turn ends, fails or is
+cancelled; the end is told once, and before the turn is told ended. A
+subagent's thinking and tool calls are not told. Thinking whose text is told
+as a thought is told here too; the client decides which to show.
 
 ## `_acp-adapter/session/context`
 

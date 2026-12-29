@@ -28,11 +28,12 @@ use crate::acp::v1::schema as v1;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 use crate::adapter::convert;
 use crate::adapter::ext::{
-    CONTEXT_BREAKDOWN, CheckpointRequest, CheckpointResponse, ContextRequest, ContextResponse,
-    HeldPrompt, IdleRequest, IdleResponse, MCP, McpChangeRequest, McpChangeResponse, McpRequest,
-    McpResponse, PromptMeta, QueueChangedNotification, QueueDeliverRequest, QueueDeliverResponse,
-    QueueListRequest, QueueListResponse, QueueRemoveRequest, QueueRemoveResponse, RestoreRequest,
-    RestoreResponse, TuiRequest, TuiResponse, UsageLimitsChangedNotification,
+    ActivityNotification, CONTEXT_BREAKDOWN, CheckpointRequest, CheckpointResponse, ContextRequest,
+    ContextResponse, HeldPrompt, IdleRequest, IdleResponse, MCP, McpChangeRequest,
+    McpChangeResponse, McpRequest, McpResponse, PromptMeta, QueueChangedNotification,
+    QueueDeliverRequest, QueueDeliverResponse, QueueListRequest, QueueListResponse,
+    QueueRemoveRequest, QueueRemoveResponse, RestoreRequest, RestoreResponse, TuiRequest,
+    TuiResponse, UsageLimitsChangedNotification,
 };
 use crate::adapter::server::{
     Aborting, AgentLink, Backend, Done, GivenUp, HistoryEntry, Open, choice_elicitation,
@@ -1840,6 +1841,10 @@ impl<B: Backend> State<B> {
                     prompts,
                 })
             }
+            Effect::Doing(activity) => self.cx.send_notification(ActivityNotification {
+                session_id: id.clone(),
+                activity,
+            }),
             Effect::UsageLimits(usage) => {
                 self.cx.send_notification(UsageLimitsChangedNotification {
                     session_id: id.clone(),

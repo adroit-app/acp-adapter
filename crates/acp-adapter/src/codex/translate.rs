@@ -18,7 +18,7 @@ use crate::acp::v1::schema::{
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use crate::acp::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
-use crate::adapter::{AgentCommand, AgentEvent, AskId, Ending, HistoryEntry, PromptId};
+use crate::adapter::{AgentCommand, AgentEvent, AskId, Doing, Ending, HistoryEntry, PromptId};
 use crate::codex::options::{self, Options};
 use serde_json::{Value, json};
 
@@ -197,6 +197,8 @@ pub struct Codex {
     /// v2: when each reasoning item running started.
     #[cfg(feature = "v2")]
     reasoning_started: HashMap<String, u64>,
+    /// The thread's own reasoning item that the client was told runs.
+    reasoning_item: Option<String>,
     tools: HashMap<String, Tool>,
     compactions: HashMap<String, (SessionId, u64)>,
     /// The subagents' threads, with the state each was last told in.
@@ -332,6 +334,7 @@ impl Codex {
             thoughts: HashMap::new(),
             #[cfg(feature = "v2")]
             reasoning_started: HashMap::new(),
+            reasoning_item: None,
             tools: HashMap::new(),
             compactions: HashMap::new(),
             children: HashMap::new(),
@@ -683,6 +686,7 @@ impl Codex {
         }
         let ended_something = self.phase == Phase::Open || self.in_turn || self.sending.is_some();
         self.phase = Phase::Gone;
+        self.stop_reasoning(&mut step);
         let now = (self.clock)();
         for (id, (session, started)) in self.compactions.drain() {
             step.events.push(update(
@@ -1251,6 +1255,33 @@ impl Codex {
         }
     }
 
+    /// Tells when the thread's own reasoning items start and end; what comes
+    /// after one ends it too, for one Codex cut off.
+    fn follow_reasoning(&mut self, method: &str, params: &Value, step: &mut Step) {
+        let item = &params["item"];
+        let id = item["id"].as_str();
+        match method {
+            "item/started" if item["type"] == "reasoning" => {
+                self.reasoning_item = id.map(str::to_string);
+                step.events.push(AgentEvent::Doing(Some(Doing::Thinking {
+                    started_at: params["startedAtMs"].as_u64().unwrap_or_else(self.clock),
+                    tokens: None,
+                })));
+            }
+            "item/completed" if id != self.reasoning_item.as_deref() => {}
+            "item/started" | "item/completed" | "item/agentMessage/delta" | "turn/completed" => {
+                self.stop_reasoning(step);
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_reasoning(&mut self, step: &mut Step) {
+        if self.reasoning_item.take().is_some() {
+            step.events.push(AgentEvent::Doing(None));
+        }
+    }
+
     fn notification(&mut self, method: &str, params: &Value, step: &mut Step) {
         if method == "skills/changed" {
             let skills = self.skills_request(true);
@@ -1271,6 +1302,9 @@ impl Codex {
             return;
         };
         let own = session == self.session;
+        if own {
+            self.follow_reasoning(method, params, step);
+        }
         match method {
             "turn/started" if own => {
                 if let Some(turn) = params["turn"]["id"].as_str() {

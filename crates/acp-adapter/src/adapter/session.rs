@@ -17,8 +17,8 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::schema::{PromptSuggestion, PromptSuggestionsUpdate};
 
 use crate::adapter::agent::{
-    AgentCommand, AgentEvent, Answer, AskId, ChangeId, Delivering, Delivery, PromptId, Question,
-    ReadId,
+    AgentCommand, AgentEvent, Answer, AskId, ChangeId, Delivering, Delivery, Doing, PromptId,
+    Question, ReadId,
 };
 use crate::context::ContextBreakdown;
 use crate::mcp::{McpAnswer, McpAsk};
@@ -171,6 +171,8 @@ pub enum Effect {
     },
     /// Tell the client how much of the account's usage limits is used.
     UsageLimits(AccountUsage),
+    /// Tell the client what the agent is at, or that it no longer is.
+    Doing(Option<Doing>),
     /// Answer a request for what fills the context window.
     ContextRead {
         request: RequestId,
@@ -292,6 +294,8 @@ pub struct Session {
     retries: HashMap<String, u32>,
     /// The session's title, and whether the user set it.
     title: Option<(String, bool)>,
+    /// What the client was last told the agent is at.
+    doing: Option<Doing>,
     /// The config options the agent offers, as they last stood.
     config_options: Vec<SessionConfigOption>,
     configuring: HashSet<ChangeId>,
@@ -327,6 +331,7 @@ impl Session {
             paused: false,
             retries: HashMap::new(),
             title: None,
+            doing: None,
             config_options: Vec::new(),
             configuring: HashSet::new(),
             #[cfg(feature = "prompt-suggestions")]
@@ -929,12 +934,21 @@ impl Session {
         effects
     }
 
+    /// The agent is at `doing` now; tells the client if that is news.
+    fn does(&mut self, doing: Option<Doing>, effects: &mut Vec<Effect>) {
+        if self.doing != doing {
+            self.doing = doing.clone();
+            effects.push(Effect::Doing(doing));
+        }
+    }
+
     /// Stops the turn in flight, once, and closes its questions.
     fn interrupt(&mut self, effects: &mut Vec<Effect>) {
         if self.turn.is_none() || self.cancelling {
             return;
         }
         self.cancelling = true;
+        self.does(None, effects);
         effects.push(Effect::Agent(AgentCommand::Interrupt));
         for ask in self.withdraw_asks(effects) {
             effects.push(Effect::Agent(AgentCommand::Answer {
@@ -1225,6 +1239,10 @@ impl Session {
                     result: Err(error),
                 });
             }
+            // What a cancelled turn is still at is nothing to the client.
+            AgentEvent::Doing(doing) => {
+                self.does(doing.filter(|_| !self.cancelling), &mut effects);
+            }
             AgentEvent::UsageLimits(usage) => effects.push(Effect::UsageLimits(usage)),
             AgentEvent::ContextRead { read, result } => effects.push(Effect::ContextRead {
                 request: RequestId(read.0),
@@ -1489,6 +1507,7 @@ impl Session {
 
     /// Ends the turn in flight with `outcome` and sends the next held prompt.
     fn finish(&mut self, outcome: Outcome, effects: &mut Vec<Effect>) {
+        self.does(None, effects);
         let Some(turn) = self.turn.take() else {
             return;
         };

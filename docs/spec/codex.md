@@ -83,6 +83,9 @@ history.
 
 - The agent's text and the reasoning summaries Codex writes, as they
   stream; the tokens a turn spent reasoning show as a count on its usage.
+- That Codex is reasoning, from when it says it started until it says it
+  ended, as the session's
+  [activity](acp-extensions.md#_acp-adaptersessionactivity).
 - Each command, file change, MCP or tool call, web search and image view as
   a tool call with an ACP kind and a title; a file change as diffs; a
   command's output as a fenced code block (a file Codex reads, in its

@@ -15,6 +15,8 @@
 //! - `_acp-adapter/queue/changed`: sent whenever the queued prompts change.
 //! - `_acp-adapter/usage-limits/changed`: how much of the account's usage
 //!   limits is used, as the agent reports it during a session.
+//! - `_acp-adapter/session/activity`: what the agent is thinking or writing
+//!   while nothing of it is told yet.
 //! - `_acp-adapter/session/context`: what fills the context window.
 //! - `_acp-adapter/session/mcp` and `_acp-adapter/session/mcp/change`: the
 //!   agent's MCP servers, and a change to one.
@@ -23,7 +25,7 @@ use agent_client_protocol::v1::schema::{ContentBlock, Meta, SessionId};
 use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::agent::Delivery;
+use crate::adapter::agent::{Delivery, Doing};
 use crate::adapter::session::{Held, Redelivery};
 use crate::context::ContextBreakdown;
 use crate::mcp::{McpChange, McpServerState};
@@ -194,6 +196,17 @@ pub struct UsageLimitsChangedNotification {
     pub usage: AccountUsage,
 }
 
+/// What a session's agent is at while nothing of it is told yet. Each tells
+/// the whole of it, so it replaces the one before; null once it ended. It is
+/// no part of the conversation: it is never recorded or replayed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_acp-adapter/session/activity")]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityNotification {
+    pub session_id: SessionId,
+    pub activity: Option<Doing>,
+}
+
 /// Describes how to resume an idle conversation in its native UI (ACP v2 only).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "_acp-adapter/session/tui", response = TuiResponse)]
@@ -319,7 +332,61 @@ pub struct RestoreResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::ToolKind;
     use serde_json::json;
+
+    #[test]
+    fn an_activity_reads_as_the_extension_s_format_says() {
+        for (activity, expected) in [
+            (
+                Some(Doing::Thinking {
+                    started_at: 5,
+                    tokens: Some(350),
+                }),
+                json!({ "type": "thinking", "startedAt": 5, "tokens": 350 }),
+            ),
+            (
+                Some(Doing::Thinking {
+                    started_at: 5,
+                    tokens: None,
+                }),
+                json!({ "type": "thinking", "startedAt": 5 }),
+            ),
+            (
+                Some(Doing::ToolInput {
+                    name: "Write".into(),
+                    kind: ToolKind::Edit,
+                    path: Some("/work/mock.html".into()),
+                    lines: Some(312),
+                    started_at: 5,
+                }),
+                json!({
+                    "type": "tool_input", "name": "Write", "kind": "edit",
+                    "path": "/work/mock.html", "lines": 312, "startedAt": 5,
+                }),
+            ),
+            (
+                Some(Doing::ToolInput {
+                    name: "mcp__x__y".into(),
+                    kind: ToolKind::Other,
+                    path: None,
+                    lines: None,
+                    started_at: 5,
+                }),
+                json!({ "type": "tool_input", "name": "mcp__x__y", "kind": "other", "startedAt": 5 }),
+            ),
+            (None, json!(null)),
+        ] {
+            let notification = ActivityNotification {
+                session_id: SessionId::new("s"),
+                activity,
+            };
+            assert_eq!(
+                serde_json::to_value(notification).unwrap(),
+                json!({ "sessionId": "s", "activity": expected })
+            );
+        }
+    }
 
     fn meta(value: serde_json::Value) -> Meta {
         serde_json::from_value(value).unwrap()

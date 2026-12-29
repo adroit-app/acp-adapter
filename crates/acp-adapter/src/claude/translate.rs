@@ -25,6 +25,7 @@ use crate::adapter::{
 };
 use serde_json::{Value, json};
 
+use crate::claude::doing::Block;
 use crate::claude::options::{self, Options};
 use crate::claude::{auth, tools, usage};
 use crate::links::file_path;
@@ -140,6 +141,8 @@ pub struct Claude {
     /// notification that comes next.
     #[cfg(feature = "v2")]
     output: Option<Vec<u8>>,
+    /// The block of the session's own that the client was told streams.
+    block: Option<Block>,
     /// The thinking tokens the turn's messages counted so far.
     thinking_tokens: u64,
     /// The tokens the context holds after the latest message.
@@ -273,6 +276,7 @@ impl Claude {
             shells: HashMap::new(),
             #[cfg(feature = "v2")]
             output: None,
+            block: None,
             thinking_tokens: 0,
             context_used: 0,
             context_size: None,
@@ -400,6 +404,7 @@ impl Claude {
             "Claude Code ended before it said what fills the context window",
             "Claude Code ended before it answered about its MCP servers",
         );
+        self.stop_doing(&mut events);
         let mut running: Vec<String> = self
             .detached
             .iter()
@@ -884,6 +889,7 @@ impl Claude {
         self.interrupted.clear();
         self.in_turn = false;
         let mut events = Vec::new();
+        self.stop_doing(&mut events);
         self.abandon_compaction(&mut events);
         #[cfg(feature = "v2")]
         if had_configuration {
@@ -1066,6 +1072,7 @@ impl Claude {
             },
             _ => {}
         }
+        self.follow(message, &mut events);
         #[cfg(feature = "v2")]
         if let Some(work) = self.background.receive(message, self.in_turn) {
             let before_end = events
@@ -1093,6 +1100,60 @@ impl Claude {
             events.push(AgentEvent::ConfigurationReady { ready: true });
         }
         events
+    }
+
+    /// Follows the block of the session's own that streams, for what
+    /// `message` says of it beside the `events` it was translated to.
+    fn follow(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        if !message["parent_tool_use_id"].is_null() {
+            return;
+        }
+        let event = &message["event"];
+        let index = event["index"].as_u64();
+        match message["type"].as_str() {
+            Some("stream_event") => match event["type"].as_str() {
+                Some("content_block_start") => {
+                    let block = Block::started(index, &event["content_block"], (self.clock)());
+                    match block {
+                        Some(block) => {
+                            events.push(AgentEvent::Doing(Some(block.doing().clone())));
+                            self.block = Some(block);
+                        }
+                        None => self.stop_doing(events),
+                    }
+                }
+                Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
+                    self.stop_doing(events);
+                }
+                Some("content_block_delta") => {
+                    if let Some(block) = self.block.as_mut().filter(|block| block.is_at(index)) {
+                        let told = block.delta(&event["delta"], &self.cwd, (self.clock)());
+                        events.extend(told.map(|doing| AgentEvent::Doing(Some(doing))));
+                    }
+                }
+                Some("content_block_stop") => {
+                    if self.block.as_ref().is_some_and(|block| block.is_at(index)) {
+                        self.stop_doing(events);
+                    }
+                }
+                Some("message_start" | "message_stop") => self.stop_doing(events),
+                _ => {}
+            },
+            // The whole message tells a call before its block stops, and
+            // all of a message that comes in place of one cut off.
+            Some("assistant") if !events.is_empty() => self.stop_doing(events),
+            // The request failed with its message cut off; the next try may
+            // be a while.
+            Some("system") if message["subtype"] == "api_retry" => self.stop_doing(events),
+            _ => {}
+        }
+    }
+
+    /// Tells that the block streaming, if any, no longer is.
+    fn stop_doing(&mut self, events: &mut Vec<AgentEvent>) {
+        if self.block.take().is_some() {
+            events.push(AgentEvent::Doing(None));
+        }
     }
 
     fn user(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
@@ -1830,6 +1891,7 @@ impl Claude {
         let own = !self.in_turn && (self.own_turn || !self.interrupted.is_empty());
         self.own_turn = false;
         self.in_turn = false;
+        self.stop_doing(events);
         self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
             models
