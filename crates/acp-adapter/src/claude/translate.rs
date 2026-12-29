@@ -37,8 +37,9 @@ pub enum ToClaude {
     /// Write this message to Claude Code's stdin, starting Claude Code first
     /// if it is not running.
     Write(Value),
-    /// Stop the turn in flight.
-    Interrupt,
+    /// Write this message, which stops the turn in flight, to a Claude Code
+    /// that runs; one that does not has nothing to stop.
+    Interrupt(Value),
     /// Answer the permission prompt tool's call `ask` with `reply`, the
     /// tool's result.
     Reply { ask: AskId, reply: Value },
@@ -112,6 +113,10 @@ pub struct Claude {
     /// Prompts written that Claude Code was asked to give back and has not
     /// answered for.
     recalling: HashSet<PromptId>,
+    /// Prompts written that a cancel was to stop before Claude Code took them.
+    interrupted: HashSet<PromptId>,
+    /// A turn Claude Code started itself runs, and has taken in no prompt.
+    own_turn: bool,
     tools: HashMap<String, Tool>,
     /// The child session of each subagent, by the tool use that started it.
     subagents: HashMap<String, SessionId>,
@@ -254,6 +259,8 @@ impl Claude {
             cwd,
             pending: VecDeque::new(),
             recalling: HashSet::new(),
+            interrupted: HashSet::new(),
+            own_turn: false,
             tools: HashMap::new(),
             subagents: HashMap::new(),
             detached: HashMap::new(),
@@ -351,9 +358,33 @@ impl Claude {
         // is not reached for even when a client cannot show one for a while.
         #[cfg(feature = "prompt-suggestions")]
         if self.prompt_suggestions {
-            return json!({ "subtype": "initialize", "promptSuggestions": true });
+            return json!({
+                "subtype": "initialize", "perTaskStopAffordance": true, "promptSuggestions": true,
+            });
         }
-        json!({ "subtype": "initialize" })
+        // Without it an interrupt ends every background subagent too.
+        json!({ "subtype": "initialize", "perTaskStopAffordance": true })
+    }
+
+    /// Asks Claude Code to stop its turn, whoever started it, and to go on
+    /// running. A signal would end the process, and with it the background
+    /// work the user left running and the account of what runs.
+    ///
+    /// What Claude Code queued for itself, such as a finished task it is still
+    /// to answer, goes too, or it would start the next turn at once. A prompt
+    /// it has not taken would go with it untold, its turn never ending, so
+    /// then the queue is left, and the prompt is interrupted once it starts.
+    fn interrupt_request(&mut self) -> Value {
+        self.controlled += 1;
+        let mut request = json!({ "subtype": "interrupt" });
+        if self.pending.is_empty() {
+            request["cancel_queued"] = json!(true);
+        }
+        json!({
+            "type": "control_request",
+            "request_id": format!("acp-adapter-{}", self.controlled),
+            "request": request,
+        })
     }
 
     fn settings_request(&mut self) -> Value {
@@ -661,7 +692,11 @@ impl Claude {
                 delivery,
                 context,
             } => self.write_prompt(id, &prompt, &context, Some(delivery)),
-            AgentCommand::Interrupt => vec![ToClaude::Interrupt],
+            AgentCommand::Interrupt => {
+                self.interrupted
+                    .extend(self.pending.iter().map(|(id, _)| id.clone()));
+                vec![ToClaude::Interrupt(self.interrupt_request())]
+            }
             AgentCommand::Withdraw { ids } => ids
                 .into_iter()
                 .map(|id| {
@@ -779,6 +814,7 @@ impl Claude {
     fn forget_pending(&mut self, id: &PromptId) -> bool {
         let before = self.pending.len();
         self.pending.retain(|(pending, _)| pending != id);
+        self.interrupted.remove(id);
         self.pending.len() != before
     }
 
@@ -845,6 +881,7 @@ impl Claude {
         self.forget_process();
         self.pending.clear();
         self.recalling.clear();
+        self.interrupted.clear();
         self.in_turn = false;
         let mut events = Vec::new();
         self.abandon_compaction(&mut events);
@@ -894,6 +931,7 @@ impl Claude {
         self.thinking.clear();
         self.thinking_tokens = 0;
         self.usage_asked = false;
+        self.own_turn = false;
     }
 
     fn update(&self, session: SessionId, update: SessionUpdate) -> AgentEvent {
@@ -904,6 +942,11 @@ impl Claude {
         if let Some(index) = self.pending.iter().position(|(pending, _)| pending.0 == id) {
             let (id, _) = self.pending.remove(index).expect("found");
             self.in_turn = true;
+            self.own_turn = false;
+            if self.interrupted.remove(&id) {
+                let request = self.interrupt_request();
+                self.outbox.push(request);
+            }
             events.push(AgentEvent::Taken { id });
         }
     }
@@ -913,6 +956,7 @@ impl Claude {
         let mut events = Vec::new();
         match message["type"].as_str() {
             Some("system") if message["subtype"] == "init" => {
+                self.own_turn |= !self.in_turn && self.pending.is_empty();
                 // Each turn starts with the model and the mode it runs in.
                 let before = self.options.offered();
                 self.options.running(message["model"].as_str());
@@ -1780,6 +1824,11 @@ impl Claude {
     }
 
     fn result(&mut self, message: &Value, events: &mut Vec<AgentEvent>) {
+        // A prompt that waits behind a turn of Claude Code's own is yet to
+        // start: this result ends that turn, not the prompt's. A cancelled one
+        // is known to start, whichever turns come before it.
+        let own = !self.in_turn && (self.own_turn || !self.interrupted.is_empty());
+        self.own_turn = false;
         self.in_turn = false;
         self.abandon_compaction(events);
         if let Some(size) = message["modelUsage"].as_object().and_then(|models| {
@@ -1804,6 +1853,9 @@ impl Claude {
         let sign_in = self.sign_in.take();
         if let Some(error) = auth::sign_in_result(message).or(sign_in) {
             events.push(AgentEvent::SignInRequired { error });
+            return;
+        }
+        if own {
             return;
         }
         let subtype = message["subtype"].as_str().unwrap_or_default();

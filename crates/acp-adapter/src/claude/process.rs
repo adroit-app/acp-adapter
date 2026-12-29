@@ -196,18 +196,6 @@ impl Running {
             prompted: false,
         })
     }
-
-    /// Stops the turn in flight. Claude Code ends on an interrupt, and is
-    /// resumed for the next prompt.
-    fn interrupt(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // SAFETY: kill only sends a signal to the child it names.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
-            return;
-        }
-        let _ = self.child.start_kill();
-    }
 }
 
 /// What a session's Claude Code runs with: a private directory, the bridge
@@ -357,17 +345,17 @@ pub async fn drive(
                     // before each start instead.
                     resume |= prompted && launch.fork.is_none();
                     waiting.clear();
-                    // A reading asked as Claude Code ended on its own, as
-                    // after an interrupt, goes to a new one. One that never
-                    // took a prompt is not started again for it, so that a
-                    // Claude Code that cannot start fails the reading.
+                    // A reading asked as Claude Code ended on its own goes to
+                    // a new one. One that never took a prompt is not started
+                    // again for it, so that a Claude Code that cannot start
+                    // fails the reading.
                     let unread = if took { claude.take_unread() } else { Vec::new() };
                     let mut told = claude.ended();
                     if took && claude.between_turns_untaken() {
-                        // It ended between turns, as after an interrupt, with
-                        // a prompt it never read: a new one reads it. One
-                        // that never took a prompt is not started again, so
-                        // a Claude Code that cannot start fails the turn.
+                        // It ended between turns, with a prompt it never
+                        // read: a new one reads it. One that never took a
+                        // prompt is not started again, so a Claude Code that
+                        // cannot start fails the turn.
                         let mut failed = false;
                         let mut given_back = Vec::new();
                         for out in claude.restarted() {
@@ -560,9 +548,9 @@ async fn carry_out(
                 process.write(&message).await;
             }
         }
-        ToClaude::Interrupt => {
+        ToClaude::Interrupt(message) => {
             if let Some(process) = running.as_mut() {
-                process.interrupt();
+                process.write(&message).await;
             }
         }
         ToClaude::Reply { ask, reply } => {

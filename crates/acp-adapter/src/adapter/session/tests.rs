@@ -2633,3 +2633,49 @@ fn v2_a_prompt_s_context_is_not_in_the_user_s_message() {
         prompt: text("hi")
     }));
 }
+
+#[cfg(feature = "v2")]
+#[test]
+fn cancel_between_turns_stops_the_work_the_agent_runs_but_cannot_name() {
+    for (work, stops) in [
+        (Some(vec![unreported_work("native_running")]), true),
+        (Some(vec![unreported_work("uncertain")]), true),
+        (
+            Some(vec![named_work(), unreported_work("native_running")]),
+            true,
+        ),
+        (Some(vec![named_work()]), false),
+        (Some(Vec::new()), false),
+        (None, false),
+    ] {
+        let mut session = session();
+        session.agent(AgentEvent::Background { work: work.clone() });
+        let expected: &[AgentCommand] = if stops {
+            &[AgentCommand::Interrupt]
+        } else {
+            &[]
+        };
+        assert_eq!(commands(&session.cancel()), expected, "{work:?}");
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn a_prompt_after_a_cancel_between_turns_runs_and_ends_as_any_other() {
+    let mut session = session();
+    session.agent(AgentEvent::Background {
+        work: Some(vec![unreported_work("native_running")]),
+    });
+    session.cancel();
+    session.prompt(RequestId(1), submit("next"));
+    assert_eq!(
+        responses(&session.agent(ended())),
+        [(1, Outcome::Stopped(StopReason::EndTurn))]
+    );
+}
+
+#[cfg(feature = "v2")]
+fn named_work() -> agent_client_protocol::v2::schema::BackgroundWork {
+    use agent_client_protocol::v2::schema::{BackgroundTerminal, BackgroundWork};
+    BackgroundWork::Terminal(BackgroundTerminal::new("shell".to_string()))
+}

@@ -6,11 +6,11 @@ What an ACP client gets from a Claude Code session behind acp-adapter.
 
 acp-adapter starts the user's own `claude` when a session opens, signed in
 as the user signed it in, and keeps it for the session. A Claude Code that
-ended, as after a cancel, is resumed for the next prompt or config change;
-the conversation continues. Every `claude` acp-adapter starts — for a
-session, the sign-in status, signing in and out, and the usage read — runs
-with the environment its configuration sets ([environment.md](environment.md)),
-in the configuration directory given (`ClaudeConfig::config_dir`, as
+ended is resumed for the next prompt or config change; the conversation
+continues. Every `claude` acp-adapter starts — for a session, the sign-in
+status, signing in and out, and the usage read — runs with the environment
+its configuration sets ([environment.md](environment.md)), in the
+configuration directory given (`ClaudeConfig::config_dir`, as
 `CLAUDE_CONFIG_DIR`, over the one that environment names), and the
 transcripts are read from that directory.
 
@@ -250,6 +250,16 @@ Other work Claude Code runs in the background is listed as a
 Claude Code tells it, and what its latest progress report says: the
 summary Claude Code or an MCP server gives, the tool it called last and
 what it has spent.
+
+A [cancel](acp-extensions.md#background-work-v2) stops Claude Code's turn,
+or the one it started of its own accord, such as to answer a background
+shell that finished, and drops what it was still to answer. Shells and
+subagents in the background run on, and so does the Claude Code process.
+Scheduled wakeups stay scheduled. A prompt cancelled while it waits behind a
+turn Claude Code started itself does not run either.
+
+Claude Code that keeps running after its turn only for a background
+subagent is told by that subagent alone, not as unreported work.
 
 Older Claude Code versions that cannot account for background work leave
 it unreported rather than claiming an empty list. The session process is

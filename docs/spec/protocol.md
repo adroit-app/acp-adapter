@@ -39,7 +39,8 @@ The library states the same through `acp_adapter::acp_revision()`.
 - `idempotencyKey` recognises a resent prompt: it is answered with the
   message id the first was taken as, and runs once.
 - `session/cancel` drops held prompts, which are answered `-32800`, and
-  stops the turn, which ends `idle` with `cancelled`.
+  stops the turn, which ends `idle` with `cancelled`. Between turns it stops
+  [work the agent cannot name](acp-extensions.md#background-work-v2).
 - `session/close` does the same and ends the session; its turn ends at
   once. Closing a session still opening stops it opening, and the request
   that opened it is answered `-32800`.

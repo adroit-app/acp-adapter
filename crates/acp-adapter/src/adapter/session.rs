@@ -1023,6 +1023,10 @@ impl Session {
             self.withheld = true;
         }
         self.interrupt(&mut effects);
+        #[cfg(feature = "v2")]
+        if self.turn.is_none() && self.background().is_some_and(|work| unnamed(&work)) {
+            effects.push(Effect::Agent(AgentCommand::Interrupt));
+        }
         if self.turn.is_none() {
             self.cancel_asks(&mut effects);
         }
@@ -1635,12 +1639,23 @@ pub(crate) fn unknown_background() -> agent_client_protocol::v2::schema::Backgro
     unreported_work("coverage_lost")
 }
 
+/// Whether `work` holds work the agent runs that it cannot name.
+#[cfg(feature = "v2")]
+fn unnamed(work: &[agent_client_protocol::v2::schema::BackgroundWork]) -> bool {
+    use agent_client_protocol::v2::schema::BackgroundWork;
+    work.iter()
+        .any(|item| matches!(item, BackgroundWork::Other(other) if other.kind == UNREPORTED_WORK))
+}
+
+#[cfg(feature = "v2")]
+const UNREPORTED_WORK: &str = "_acp-adapter/unreported-work";
+
 /// Work that was observed but cannot be accounted for, and why.
 #[cfg(feature = "v2")]
 pub(crate) fn unreported_work(reason: &str) -> agent_client_protocol::v2::schema::BackgroundWork {
     use agent_client_protocol::v2::schema::{BackgroundWork, OtherBackgroundWork};
     BackgroundWork::Other(OtherBackgroundWork::new(
-        "_acp-adapter/unreported-work",
+        UNREPORTED_WORK,
         [("reason".to_string(), serde_json::json!(reason))]
             .into_iter()
             .collect(),
