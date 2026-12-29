@@ -68,6 +68,11 @@ follows those, not the ones it was given before.
 - The agent's text and the thinking it writes out, as they stream. Thinking
   Claude Code only counts, without text, shows as a count on the turn's
   usage, not as a thought.
+- That Claude Code is thinking, and that it is writing a tool call's input,
+  while neither shows yet, as the session's
+  [activity](acp-extensions.md#_acp-adaptersessionactivity): with its
+  estimate of the thinking's tokens, and with the file and the lines written
+  so far.
 - Each tool call with an ACP kind, a title, the files it touches and, for
   edits, the change as a diff; then its result. Results that are not prose —
   a command's output, a file's contents, a search listing — show as a fenced

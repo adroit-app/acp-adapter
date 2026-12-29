@@ -16,11 +16,12 @@ use acp_adapter::acp::v1::schema::{
 };
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::ext::{
-    QueueDeliverRequest, QueueListRequest, QueueRemoveRequest, UsageLimitsChangedNotification,
+    ActivityNotification, QueueDeliverRequest, QueueListRequest, QueueRemoveRequest,
+    UsageLimitsChangedNotification,
 };
 use acp_adapter::adapter::{
     Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, Answer, AskId, Backend, Delivering,
-    Delivery, Open, Opened, PromptId, Question, Redelivery,
+    Delivery, Doing, Open, Opened, PromptId, Question, Redelivery,
 };
 use acp_adapter::usage::{AccountUsage, Severity, UsageLimit, Window};
 use tokio::sync::mpsc;
@@ -211,6 +212,12 @@ impl Backend for Scripted {
                                     CompactionStatus::Completed,
                                 )),
                             });
+                        }
+                        if text == "think" {
+                            let _ = events.send(AgentEvent::Doing(Some(Doing::Thinking {
+                                started_at: 5,
+                                tokens: None,
+                            })));
                         }
                         if text == "usage" {
                             let _ = events.send(AgentEvent::UsageLimits(five_hours_used(42.0)));
@@ -1338,4 +1345,50 @@ async fn a_client_that_offers_prompt_suggestions_is_offered_one_until_its_next_p
             "offered: {offered}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_v1_client_is_told_what_the_agent_is_doing_and_that_it_ended_with_the_turn() {
+    let (backend, _) = scripted(false);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: ActivityNotification, _cx| {
+                seen.lock().unwrap().push(notification.activity);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), async |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new("/tmp"))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(
+                session.session_id.clone(),
+                vec!["think".into()],
+            ))
+            .block_task()
+            .await?;
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    assert_eq!(
+        *told.lock().unwrap(),
+        [
+            Some(Doing::Thinking {
+                started_at: 5,
+                tokens: None
+            }),
+            None
+        ]
+    );
 }

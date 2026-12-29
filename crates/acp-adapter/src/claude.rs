@@ -11,6 +11,7 @@ pub mod auth;
 mod background;
 pub mod commands;
 pub mod context;
+mod doing;
 mod launch_permissions;
 pub mod mcp;
 mod options;

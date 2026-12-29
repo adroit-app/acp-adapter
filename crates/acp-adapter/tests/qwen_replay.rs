@@ -67,6 +67,7 @@ fn record(event: &AgentEvent) -> Value {
         AgentEvent::TurnUsage { usage } => json!({ "turnUsage": usage }),
         #[cfg(feature = "prompt-suggestions")]
         AgentEvent::Suggested { prompt } => json!({ "suggested": prompt }),
+        AgentEvent::Doing(doing) => json!({ "doing": doing }),
         AgentEvent::UsageLimits(usage) => json!({ "usageLimits": usage }),
         AgentEvent::ContextRead { result, .. } => json!({ "context": result }),
         AgentEvent::McpAnswered { result, .. } => json!({ "mcp": format!("{result:?}") }),

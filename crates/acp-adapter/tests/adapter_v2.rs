@@ -13,8 +13,8 @@ use acp_adapter::acp::v1::schema::{
 use acp_adapter::acp::v2::schema as v2;
 use acp_adapter::acp::{BoxFuture, Client};
 use acp_adapter::adapter::{
-    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, AskId, Backend, GivenUp, Open, Opened,
-    Question,
+    Adapter, AgentCommand, AgentEvent, AgentInfo, AgentLink, AskId, Backend, Doing, GivenUp, Open,
+    Opened, Question,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -440,6 +440,12 @@ impl Backend for Scripted {
                                 ),
                             ),
                         });
+                    }
+                    if text == "think" {
+                        let _ = events.send(AgentEvent::Doing(Some(Doing::Thinking {
+                            started_at: 5,
+                            tokens: None,
+                        })));
                     }
                     if text == "chunks" {
                         let _ = events.send(AgentEvent::Update {
@@ -3289,4 +3295,79 @@ async fn an_mcp_request_that_cannot_be_answered_is_an_error_never_a_wait() {
         Ok(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_v2_client_is_told_what_the_agent_is_doing_live_and_never_on_replay() {
+    use acp_adapter::adapter::ext::ActivityNotification;
+    let (backend, _) = scripted();
+    let seen = Seen::default();
+    let (updates, activities) = (seen.clone(), seen.clone());
+    let client = Client
+        .v2()
+        .on_receive_notification(
+            async move |notification: v2::UpdateSessionNotification, _cx| {
+                let update = serde_json::to_value(&notification.update).unwrap();
+                if update["state"] == "idle" {
+                    updates.lock().unwrap().push("idle".into());
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: ActivityNotification, _cx| {
+                let activity = serde_json::to_value(&notification.activity).unwrap();
+                activities.lock().unwrap().push(activity);
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(Adapter::new(backend), {
+            let seen = seen.clone();
+            async move |cx| {
+                cx.send_request(initialize()).block_task().await?;
+                let session = cx
+                    .send_request(v2::NewSessionRequest::new(v2::AbsolutePath::new("/tmp")))
+                    .block_task()
+                    .await?
+                    .session_id;
+                // The session said it was idle as it opened.
+                while seen.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                seen.lock().unwrap().clear();
+                cx.send_request(prompt(&session, "think"))
+                    .block_task()
+                    .await?;
+                while seen.lock().unwrap().last() != Some(&"idle".into()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        serde_json::json!({ "type": "thinking", "startedAt": 5 }),
+                        Value::Null,
+                        "idle".into(),
+                    ]
+                );
+                seen.lock().unwrap().clear();
+                cx.send_request(resume(
+                    &session,
+                    Some(serde_json::json!({ "type": "start" })),
+                ))
+                .block_task()
+                .await?;
+                Ok(())
+            }
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let replayed = seen.lock().unwrap().clone();
+    assert!(
+        replayed.iter().all(|seen| seen == "idle"),
+        "the replay tells no activity: {replayed:?}"
+    );
 }

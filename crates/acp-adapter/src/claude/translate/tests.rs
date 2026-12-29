@@ -4150,3 +4150,367 @@ fn claude_code_kept_running_by_a_listed_subagent_alone_is_no_unreported_work() {
         "running with nothing listed cannot be accounted for"
     );
 }
+
+/// A translation whose clock the test sets, fed the events Claude Code
+/// streams of the message `m1`.
+struct Streaming {
+    claude: Claude,
+}
+
+thread_local! {
+    static STREAM_CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Streaming {
+    fn new() -> Self {
+        Self {
+            claude: Claude::with_clock(SessionId::new("s"), PathBuf::from("/work"), || {
+                STREAM_CLOCK.get()
+            }),
+        }
+    }
+
+    /// What the agent is told to be at, once Claude Code printed `message`
+    /// at `now`.
+    fn message(&mut self, now: u64, message: Value) -> Vec<Value> {
+        STREAM_CLOCK.set(now);
+        doings(&self.claude.message(&message))
+    }
+
+    fn event(&mut self, now: u64, event: Value) -> Vec<Value> {
+        self.message(
+            now,
+            json!({ "type": "stream_event", "api_message_id": "m1",
+            "parent_tool_use_id": null, "event": event }),
+        )
+    }
+
+    fn start(&mut self, now: u64, index: u64, block: Value) -> Vec<Value> {
+        self.event(
+            now,
+            json!({ "type": "content_block_start", "index": index, "content_block": block }),
+        )
+    }
+
+    fn think(&mut self, now: u64, index: u64) -> Vec<Value> {
+        self.start(
+            now,
+            index,
+            json!({ "type": "thinking", "thinking": "", "signature": "" }),
+        )
+    }
+
+    fn call(&mut self, now: u64, index: u64, name: &str) -> Vec<Value> {
+        self.start(
+            now,
+            index,
+            json!({ "type": "tool_use", "id": "t1", "name": name, "input": {} }),
+        )
+    }
+
+    fn delta(&mut self, now: u64, index: u64, delta: Value) -> Vec<Value> {
+        self.event(
+            now,
+            json!({ "type": "content_block_delta", "index": index, "delta": delta }),
+        )
+    }
+
+    fn input(&mut self, now: u64, fragment: &str) -> Vec<Value> {
+        self.delta(
+            now,
+            0,
+            json!({ "type": "input_json_delta", "partial_json": fragment }),
+        )
+    }
+
+    fn stop(&mut self, now: u64, index: u64) -> Vec<Value> {
+        self.event(now, json!({ "type": "content_block_stop", "index": index }))
+    }
+}
+
+fn doings(events: &[AgentEvent]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Doing(doing) => Some(serde_json::to_value(doing).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn thinking_is_told_as_it_begins_and_grows_by_what_each_delta_adds_until_it_stops() {
+    let mut stream = Streaming::new();
+    assert_eq!(
+        stream.think(1000, 0),
+        [json!({ "type": "thinking", "startedAt": 1000 })]
+    );
+    let tokens = |tokens: Value| json!({ "type": "thinking_delta", "thinking": "", "estimated_tokens": tokens });
+    assert_eq!(
+        stream.delta(2100, 0, tokens(json!(50))),
+        [json!({ "type": "thinking", "startedAt": 1000, "tokens": 50 })]
+    );
+    assert_eq!(
+        stream.delta(3200, 0, tokens(json!(150))),
+        [json!({ "type": "thinking", "startedAt": 1000, "tokens": 200 })]
+    );
+    assert!(
+        stream.delta(4300, 0, tokens(Value::Null)).is_empty(),
+        "a delta that estimates nothing changes nothing"
+    );
+    assert_eq!(stream.stop(4400, 0), [Value::Null]);
+    assert!(
+        stream
+            .event(4500, json!({ "type": "message_stop" }))
+            .is_empty()
+    );
+}
+
+#[test]
+fn thinking_whose_text_streams_is_told_as_well() {
+    let mut stream = Streaming::new();
+    assert_eq!(stream.think(1000, 0).len(), 1);
+    assert!(
+        stream
+            .delta(
+                1100,
+                0,
+                json!({ "type": "thinking_delta", "thinking": "hmm" })
+            )
+            .is_empty()
+    );
+    assert_eq!(stream.stop(1200, 0), [Value::Null]);
+}
+
+#[test]
+fn a_call_being_written_tells_its_tool_then_its_path_then_its_lines() {
+    let mut stream = Streaming::new();
+    assert_eq!(
+        stream.call(1000, 0, "Write"),
+        [json!({ "type": "tool_input", "name": "Write", "kind": "edit", "startedAt": 1000 })]
+    );
+    assert!(stream.input(1010, "").is_empty());
+    assert!(stream.input(1070, "{\"file_path\": \"/wo").is_empty());
+    assert_eq!(
+        stream.input(1130, "rk/mock.html\", \"cont"),
+        [
+            json!({ "type": "tool_input", "name": "Write", "kind": "edit",
+            "path": "/work/mock.html", "startedAt": 1000 })
+        ],
+        "told as it is known, however soon"
+    );
+    assert!(
+        stream.input(1190, "ent\": \"one\\ntwo").is_empty(),
+        "growth waits for the second to pass"
+    );
+    assert_eq!(
+        stream.input(2130, "\\nthree"),
+        [
+            json!({ "type": "tool_input", "name": "Write", "kind": "edit",
+            "path": "/work/mock.html", "lines": 3, "startedAt": 1000 })
+        ]
+    );
+}
+
+#[test]
+fn a_call_is_no_longer_being_written_once_the_call_itself_is_told() {
+    let mut stream = Streaming::new();
+    stream.call(1000, 0, "Bash");
+    STREAM_CLOCK.set(1500);
+    let events = stream.claude.message(&json!({
+        "type": "assistant", "parent_tool_use_id": null,
+        "message": { "id": "m1", "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } },
+        ] },
+    }));
+    assert!(matches!(
+        events[..],
+        [
+            AgentEvent::Update {
+                update: SessionUpdate::ToolCall(_),
+                ..
+            },
+            AgentEvent::Doing(None)
+        ]
+    ));
+    assert!(stream.stop(1501, 0).is_empty(), "told once");
+}
+
+/// The lines counted of `tool`'s input, written in `fragments`.
+fn lines_of(tool: &str, fragments: &[&str]) -> Value {
+    let mut stream = Streaming::new();
+    stream.call(0, 0, tool);
+    let mut last = Value::Null;
+    for (nth, fragment) in fragments.iter().enumerate() {
+        if let Some(told) = stream.input((nth as u64 + 1) * 1000, fragment).pop() {
+            last = told["lines"].clone();
+        }
+    }
+    last
+}
+
+#[test]
+fn lines_are_those_of_the_text_the_input_s_json_stands_for() {
+    for (fragments, lines) in [
+        (vec![r#"{"content":"a"#], json!(1)),
+        (vec![r#"{"content":"a\nb"#], json!(2)),
+        (vec![r#"{"content":"a\n"#], json!(1)),
+        (vec![r#"{"content":"a\n\n"#], json!(2)),
+        (vec![r#"{"content":"C:\\new\\names"#], json!(1)),
+        (vec![r#"{"content":"a\\\nb"#], json!(2)),
+        (vec![r#"{"content":"a\"\nb"#], json!(2)),
+        (vec![r#"{"content":"a\u000ab"#], json!(2)),
+        (vec![r#"{"content":"日本\n語"#], json!(2)),
+        // An escape is split wherever a delta happens to end.
+        (vec![r#"{"content":"a\"#, r"nb"], json!(2)),
+        (vec![r#"{"content":"a\"#, r"\nb"], json!(1)),
+        (vec![r#"{"content":"a\u00"#, r"0ab"], json!(2)),
+        (vec![r#"{"cont"#, r#"ent" : "a\nb"#], json!(2)),
+        // Only the content's own lines count.
+        (
+            vec![r#"{"file_path":"a\nb","content":"a","x":"b\nc\nd"}"#],
+            json!(1),
+        ),
+        (vec![r#"{"file_path":"/a""#], Value::Null),
+    ] {
+        assert_eq!(lines_of("Write", &fragments), lines, "{fragments:?}");
+    }
+}
+
+#[test]
+fn lines_are_counted_of_what_each_tool_writes_and_of_nothing_else() {
+    for (tool, input, lines) in [
+        (
+            "Bash",
+            r#"{"command":"a\nb","description":"c\nd"}"#,
+            json!(2),
+        ),
+        (
+            "Edit",
+            r#"{"file_path":"/a","old_string":"a\nb\nc","new_string":"d\ne"}"#,
+            json!(2),
+        ),
+        (
+            "MultiEdit",
+            r#"{"file_path":"/a","edits":[{"old_string":"a","new_string":"b\nc"},{"old_string":"d","new_string":"e"}]}"#,
+            json!(3),
+        ),
+        (
+            "NotebookEdit",
+            r#"{"notebook_path":"/a.ipynb","new_source":"a\nb"}"#,
+            json!(2),
+        ),
+        ("Read", r#"{"file_path":"/a"}"#, Value::Null),
+        ("mcp__x__y", r#"{"content":"a\nb"}"#, Value::Null),
+    ] {
+        assert_eq!(lines_of(tool, &[input]), lines, "{tool}");
+    }
+}
+
+#[test]
+fn a_path_is_the_one_the_call_itself_is_told_with() {
+    for (tool, input, path) in [
+        (
+            "Edit",
+            r#"{"file_path":"src/lib.rs"}"#,
+            json!("/work/src/lib.rs"),
+        ),
+        ("Read", r#"{"file_path":"/a/\u65e5\"b"}"#, json!("/a/日\"b")),
+        (
+            "NotebookEdit",
+            r#"{"notebook_path":"/a.ipynb"}"#,
+            json!("/a.ipynb"),
+        ),
+        ("Grep", r#"{"path":"/a"}"#, Value::Null),
+        ("mcp__x__y", r#"{"file_path":"/a"}"#, Value::Null),
+    ] {
+        let mut stream = Streaming::new();
+        stream.call(0, 0, tool);
+        let told = stream.input(10, input).pop().unwrap_or_default();
+        // The host's separator joins a relative path.
+        let told = serde_json::from_str::<Value>(
+            &told["path"]
+                .to_string()
+                .replace(std::path::MAIN_SEPARATOR_STR, "/"),
+        );
+        assert_eq!(told.unwrap_or_default(), path, "{tool}");
+    }
+}
+
+#[test]
+fn whatever_cuts_a_block_off_ends_what_was_being_written() {
+    let cuts = [
+        json!({ "type": "stream_event", "event": { "type": "message_stop" } }),
+        json!({ "type": "stream_event", "event": { "type": "message_start", "message": { "id": "m2" } } }),
+        json!({ "type": "stream_event", "event": { "type": "content_block_delta", "index": 1,
+            "delta": { "type": "text_delta", "text": "Done" } } }),
+        json!({ "type": "system", "subtype": "api_retry" }),
+        json!({ "type": "assistant", "message": { "id": "m2", "content": [{ "type": "text", "text": "Hi" }] } }),
+        json!({ "type": "result", "subtype": "success", "is_error": false }),
+        json!({ "type": "result", "subtype": "error_during_execution", "is_error": true }),
+    ];
+    for cut in cuts {
+        let mut stream = Streaming::new();
+        stream.call(0, 0, "Write");
+        assert_eq!(stream.message(10, cut.clone()), [Value::Null], "{cut}");
+        assert!(stream.stop(20, 0).is_empty(), "{cut}");
+    }
+}
+
+#[test]
+fn claude_code_that_ends_was_at_nothing_when_it_did() {
+    let mut stream = Streaming::new();
+    stream.think(0, 0);
+    let mut events = stream.claude.ended();
+    events.extend(stream.claude.exited());
+    assert_eq!(doings(&events), [Value::Null]);
+}
+
+#[test]
+fn a_block_that_follows_another_is_told_in_its_place() {
+    let mut stream = Streaming::new();
+    stream.think(0, 0);
+    assert_eq!(
+        stream.call(500, 1, "Bash"),
+        [json!({ "type": "tool_input", "name": "Bash", "kind": "execute", "startedAt": 500 })]
+    );
+    assert!(
+        stream.stop(510, 0).is_empty(),
+        "the one before stopped late"
+    );
+    assert_eq!(
+        stream.start(520, 2, json!({ "type": "text", "text": "" })),
+        [Value::Null]
+    );
+}
+
+#[test]
+fn what_a_subagent_thinks_or_writes_is_not_the_session_s_own() {
+    let mut stream = Streaming::new();
+    let of_subagent = |event: Value| {
+        json!({ "type": "stream_event", "api_message_id": "m9",
+        "parent_tool_use_id": "toolu_agent", "event": event })
+    };
+    let think = json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "thinking", "thinking": "" } });
+    assert!(stream.message(0, of_subagent(think)).is_empty());
+    stream.call(10, 0, "Write");
+    for event in [
+        json!({ "type": "message_start", "message": { "id": "m9" } }),
+        json!({ "type": "content_block_delta", "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": "{\"file_path\":\"/a\"" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ] {
+        assert!(
+            stream.message(5000, of_subagent(event.clone())).is_empty(),
+            "{event}"
+        );
+    }
+    assert!(
+        stream
+            .message(5000, json!({ "type": "assistant", "parent_tool_use_id": "toolu_agent",
+                "message": { "id": "m9", "content": [{ "type": "tool_use", "id": "t9", "name": "Bash", "input": {} }] } }))
+            .is_empty()
+    );
+    assert_eq!(stream.stop(5010, 0), [Value::Null]);
+}

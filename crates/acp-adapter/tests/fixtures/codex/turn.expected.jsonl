@@ -1,6 +1,8 @@
 {"taken":"p1"}
+{"doing":{"type":"thinking","startedAt":1796489629100}}
 {"session":"thr-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Looking at the test**"},"messageId":"rs-1"}}
 {"session":"thr-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\n\nIt is probably off by one."},"messageId":"rs-1"}}
+{"doing":null}
 {"session":"thr-1","update":{"sessionUpdate":"plan","entries":[{"content":"Find the failing test","priority":"medium","status":"in_progress"},{"content":"Fix the off-by-one","priority":"medium","status":"pending"}]}}
 {"session":"thr-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Search for len in src","name":"commandExecution","kind":"search","status":"in_progress","rawInput":{"command":"rg -n len src","cwd":"/work"},"_meta":{"acpAdapter":{"startedAt":1796489629500}}}}
 {"session":"thr-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","content":[{"type":"content","content":{"type":"text","text":"```\nsrc/lib.rs:3:    v.len() - 1\n```"}}]}}

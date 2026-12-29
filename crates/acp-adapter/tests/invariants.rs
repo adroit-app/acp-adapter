@@ -9,8 +9,8 @@ use acp_adapter::acp::v1::schema::{
     ToolCallUpdateFields,
 };
 use acp_adapter::adapter::{
-    Activity, AgentCommand, AgentEvent, Answer, AskId, ClientView, Delivering, Delivery, Effect,
-    PromptId, Protocol, Question, RequestId, Session, Submit,
+    Activity, AgentCommand, AgentEvent, Answer, AskId, ClientView, Delivering, Delivery, Doing,
+    Effect, PromptId, Protocol, Question, RequestId, Session, Submit,
 };
 
 /// A small deterministic generator, so the runs need no dependency and
@@ -58,6 +58,8 @@ struct Ledger {
     turns_ended: u32,
     /// v2: whether the session said its foreground work runs.
     foreground: bool,
+    /// What the client was last told the agent is at.
+    doing: Option<Doing>,
     idles: u32,
 }
 
@@ -157,7 +159,12 @@ impl Ledger {
                 | Effect::ContextRead { .. }
                 | Effect::McpAnswered { .. }
                 | Effect::Inserted { .. } => {}
+                Effect::Doing(doing) => {
+                    assert_ne!(self.doing, doing, "the same was told twice");
+                    self.doing = doing;
+                }
                 Effect::State(Activity::Idle(_)) => {
+                    assert_eq!(self.doing, None, "idle, and still at something");
                     assert!(self.foreground, "idle without running");
                     self.foreground = false;
                     self.idles += 1;
@@ -242,7 +249,7 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
     let mut asks = 0u64;
     for _ in 0..steps {
         let mut cancelled = false;
-        let effects = match rng.next(13) {
+        let effects = match rng.next(14) {
             0..=2 => {
                 let request = ledger.requests;
                 ledger.requests += 1;
@@ -343,6 +350,15 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
                 ledger.ended(true);
                 session.agent(AgentEvent::Exited)
             }
+            11 => match ledger.in_flight {
+                Some(_) => session.agent(AgentEvent::Doing((rng.next(3) > 0).then(|| {
+                    Doing::Thinking {
+                        started_at: 0,
+                        tokens: Some(rng.next(3)),
+                    }
+                }))),
+                None => Vec::new(),
+            },
             _ => match ledger.recalling.first().cloned() {
                 Some((id, delivery, given, cancelled)) => {
                     ledger.recalling.remove(0);
@@ -357,6 +373,10 @@ fn run(seed: u64, steps: usize, protocol: Protocol) {
             },
         };
         ledger.take(effects, cancelled);
+        assert!(
+            session.busy() || ledger.doing.is_none(),
+            "seed {seed}: no turn runs, and the agent is still at something"
+        );
     }
     // Drain: answer what was asked back, cancel and end whatever runs, until
     // the session is idle.

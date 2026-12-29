@@ -1,5 +1,5 @@
 use super::*;
-use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, Question};
+use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, Doing, Question};
 use agent_client_protocol::v1::schema::{
     ConfigOptionUpdate, ContentBlock, ContentChunk, PermissionOption, PermissionOptionKind,
     SessionConfigOption, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
@@ -2678,4 +2678,80 @@ fn a_prompt_after_a_cancel_between_turns_runs_and_ends_as_any_other() {
 fn named_work() -> agent_client_protocol::v2::schema::BackgroundWork {
     use agent_client_protocol::v2::schema::{BackgroundTerminal, BackgroundWork};
     BackgroundWork::Terminal(BackgroundTerminal::new("shell".to_string()))
+}
+
+fn thought_of(tokens: u64) -> Option<Doing> {
+    Some(Doing::Thinking {
+        started_at: 10,
+        tokens: Some(tokens),
+    })
+}
+
+/// What the effects tell the client the agent is at.
+fn told_doing(effects: &[Effect]) -> Vec<Option<Doing>> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Doing(doing) => Some(doing.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn what_the_agent_is_at_is_told_when_it_changes_and_its_end_once() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    for (doing, told) in [
+        (None, vec![]),
+        (thought_of(50), vec![thought_of(50)]),
+        (thought_of(50), vec![]),
+        (thought_of(200), vec![thought_of(200)]),
+        (None, vec![None]),
+        (None, vec![]),
+    ] {
+        assert_eq!(told_doing(&session.agent(AgentEvent::Doing(doing))), told);
+    }
+}
+
+#[test]
+fn a_turn_that_ends_however_it_ends_leaves_the_agent_at_nothing() {
+    for ending in [
+        AgentEvent::TurnEnded {
+            stop: StopReason::EndTurn,
+        },
+        AgentEvent::TurnFailed { error: "no".into() },
+        AgentEvent::SignInRequired { error: "no".into() },
+        AgentEvent::Exited,
+    ] {
+        let mut session = session();
+        session.prompt(RequestId(1), submit("first"));
+        session.agent(AgentEvent::Doing(thought_of(50)));
+        let effects = session.agent(ending.clone());
+        assert_eq!(told_doing(&effects), [None], "{ending:?}");
+        assert!(
+            matches!(effects[0], Effect::Doing(None)),
+            "before the turn is told ended: {ending:?}"
+        );
+        assert!(told_doing(&session.agent(AgentEvent::Doing(None))).is_empty());
+    }
+}
+
+#[test]
+fn a_cancelled_turn_is_at_nothing_at_once_whatever_the_agent_still_says() {
+    let mut session = session();
+    session.prompt(RequestId(1), submit("first"));
+    session.agent(AgentEvent::Doing(thought_of(50)));
+    assert_eq!(told_doing(&session.cancel()), [None]);
+    assert!(told_doing(&session.agent(AgentEvent::Doing(thought_of(200)))).is_empty());
+    let ended = session.agent(AgentEvent::TurnEnded {
+        stop: StopReason::EndTurn,
+    });
+    assert!(told_doing(&ended).is_empty());
+    session.prompt(RequestId(2), submit("second"));
+    assert_eq!(
+        told_doing(&session.agent(AgentEvent::Doing(thought_of(50)))),
+        [thought_of(50)],
+        "the next turn tells again"
+    );
 }

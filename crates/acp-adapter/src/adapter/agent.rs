@@ -4,9 +4,11 @@
 //! turns [`AgentCommand`]s into the agent's own messages. It never decides
 //! what the client sees beyond translating; the session does.
 
+use std::path::PathBuf;
+
 use agent_client_protocol::v1::schema::{
     ContentBlock, PermissionOption, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
-    SessionId, SessionUpdate, StopReason, ToolCallUpdate,
+    SessionId, SessionUpdate, StopReason, ToolCallUpdate, ToolKind,
 };
 
 use crate::context::ContextBreakdown;
@@ -153,6 +155,39 @@ pub enum AgentCommand {
     Mcp { read: ReadId, ask: McpAsk },
 }
 
+/// What the agent is at while nothing of it is told yet: thinking, or
+/// writing the input of a tool call that is not made yet.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Doing {
+    Thinking {
+        /// When it began, in milliseconds since the epoch.
+        started_at: u64,
+        /// The tokens it took so far, as the agent estimates them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+    },
+    ToolInput {
+        /// The tool, by the agent's name for it.
+        name: String,
+        /// The kind the call itself is told with.
+        kind: ToolKind,
+        /// The file the call touches, once the whole path is written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        /// How many lines of the content or command are written, for a tool
+        /// that takes one, from its first line on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<u64>,
+        /// When it began, in milliseconds since the epoch.
+        started_at: u64,
+    },
+}
+
 /// What the agent did, as its translation tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
@@ -194,6 +229,9 @@ pub enum AgentEvent {
     /// It replaces the one suggested before.
     #[cfg(feature = "prompt-suggestions")]
     Suggested { prompt: Vec<ContentBlock> },
+    /// What the session's agent, not a subagent of its, is at now; none once
+    /// that ended. It replaces the one told before.
+    Doing(Option<Doing>),
     /// The turn in flight ended.
     TurnEnded { stop: StopReason },
     /// The turn in flight failed.

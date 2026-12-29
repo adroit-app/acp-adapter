@@ -2023,3 +2023,73 @@ fn a_prompt_steered_into_the_turn_takes_its_context() {
         json!({ "context_p2_0000000000": { "kind": "application", "value": "Plan first." } })
     );
 }
+
+fn doings(step: &Step) -> Vec<Value> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Doing(doing) => Some(serde_json::to_value(doing).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn item(method: &str, thread: &str, item: Value) -> Value {
+    json!({ "method": method, "params": {
+        "threadId": thread, "startedAtMs": 10, "completedAtMs": 20, "item": item } })
+}
+
+#[test]
+fn a_reasoning_item_is_thinking_until_it_completes_whether_or_not_it_has_text() {
+    let (mut codex, _) = opened(start());
+    let reasoning = json!({ "type": "reasoning", "id": "rs-1", "summary": [], "content": [] });
+    let started = codex.message(&item("item/started", "thr-1", reasoning.clone()));
+    assert_eq!(
+        doings(&started),
+        [json!({ "type": "thinking", "startedAt": 10 })]
+    );
+    let completed = codex.message(&item("item/completed", "thr-1", reasoning));
+    assert_eq!(doings(&completed), [Value::Null]);
+}
+
+#[test]
+fn reasoning_codex_never_completes_ends_with_what_comes_after_it() {
+    let reasoning = json!({ "type": "reasoning", "id": "rs-1", "summary": [], "content": [] });
+    for after in [
+        item(
+            "item/started",
+            "thr-1",
+            json!({ "type": "commandExecution", "id": "c1", "command": "ls", "status": "inProgress" }),
+        ),
+        json!({ "method": "item/agentMessage/delta", "params": {
+            "threadId": "thr-1", "itemId": "m1", "delta": "Done" } }),
+        json!({ "method": "turn/completed", "params": {
+            "threadId": "thr-1", "turn": { "id": "turn-1", "status": "interrupted" } } }),
+    ] {
+        let (mut codex, _) = opened(start());
+        codex.message(&item("item/started", "thr-1", reasoning.clone()));
+        assert_eq!(doings(&codex.message(&after)), [Value::Null], "{after}");
+        let completed = codex.message(&item("item/completed", "thr-1", reasoning.clone()));
+        assert!(doings(&completed).is_empty(), "{after}");
+    }
+    let (mut codex, _) = opened(start());
+    codex.message(&item("item/started", "thr-1", reasoning));
+    assert_eq!(doings(&codex.exited()), [Value::Null]);
+}
+
+#[test]
+fn a_subagent_s_reasoning_is_not_the_session_s_own() {
+    let (mut codex, _) = opened(start());
+    let child = json!({ "type": "subAgentActivity", "id": "child-start", "kind": "started", "agentThreadId": "child", "agentPath": "/root/review" });
+    codex.message(&item("item/started", "thr-1", child));
+    let reasoning = json!({ "type": "reasoning", "id": "rs-9", "summary": [], "content": [] });
+    let started = codex.message(&item("item/started", "child", reasoning.clone()));
+    assert!(doings(&started).is_empty());
+    codex.message(&item(
+        "item/started",
+        "thr-1",
+        json!({ "type": "reasoning", "id": "rs-1", "summary": [], "content": [] }),
+    ));
+    let completed = codex.message(&item("item/completed", "child", reasoning));
+    assert!(doings(&completed).is_empty());
+}
