@@ -9,8 +9,8 @@ use std::time::Duration;
 use acp_adapter::acp::Client;
 use acp_adapter::acp::schema::ProtocolVersion;
 use acp_adapter::acp::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, ResourceLink,
-    SessionNotification, SessionUpdate, StopReason,
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+    ResourceLink, SessionNotification, SessionUpdate, StopReason,
 };
 use acp_adapter::claude::{ClaudeConfig, adapter};
 
@@ -973,4 +973,55 @@ async fn forking_a_conversation_claude_code_does_not_have_is_refused() {
         .expect("timed out")
         .expect("the connection failed");
     assert!(!log.exists(), "Claude Code was started");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_turn_ends_cancelled_and_the_same_claude_code_answers_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.log");
+    let cwd = dir.path().to_path_buf();
+    let (said, mut saying) = tokio::sync::mpsc::unbounded_channel();
+    let client = Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::AgentMessageChunk(_) = notification.update {
+                    let _ = said.send(());
+                }
+                Ok(())
+            },
+            acp_adapter::acp::on_receive_notification!(),
+        )
+        .connect_with(adapter(config(&log, false)), async move |cx| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = |text: &str| PromptRequest::new(session.clone(), vec![text.into()]);
+            let hanging = cx.send_request(prompt("hang"));
+            saying.recv().await.expect("the turn started");
+            cx.send_notification(CancelNotification::new(session.clone()))?;
+            assert_eq!(
+                hanging.block_task().await?.stop_reason,
+                StopReason::Cancelled
+            );
+            assert_eq!(
+                cx.send_request(prompt("next"))
+                    .block_task()
+                    .await?
+                    .stop_reason,
+                StopReason::EndTurn
+            );
+            Ok(())
+        });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("the connection failed");
+    let starts = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(starts.lines().count(), 1, "{starts}");
 }

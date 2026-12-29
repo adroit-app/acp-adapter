@@ -122,7 +122,8 @@ pub enum AgentCommand {
         /// As [`AgentCommand::Prompt`]'s.
         context: Vec<String>,
     },
-    /// Stop the turn in flight.
+    /// Stop the turn in flight, or else what the agent runs of its own accord
+    /// between turns. Work it can name goes on.
     Interrupt,
     /// Give back these prompts, delivered during the turn and not yet taken
     /// in: they are not to run. Each is answered with

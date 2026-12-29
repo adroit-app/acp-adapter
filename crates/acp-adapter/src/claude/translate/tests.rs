@@ -3963,3 +3963,190 @@ fn a_prompt_suggestion_without_text_suggests_nothing() {
         assert_eq!(events, [], "{suggestion:?}");
     }
 }
+
+/// The request an interrupt puts to Claude Code.
+fn interrupt(claude: &mut Claude) -> Value {
+    match &claude.command(AgentCommand::Interrupt)[..] {
+        [ToClaude::Interrupt(request)] => request["request"].clone(),
+        other => panic!("one interrupt: {other:?}"),
+    }
+}
+
+#[test]
+fn an_interrupt_takes_what_claude_code_queued_for_itself_too() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    claude.message(&json!({"type":"command_lifecycle","command_uuid":"p1","state":"started"}));
+    assert_eq!(
+        interrupt(&mut claude),
+        json!({"subtype":"interrupt","cancel_queued":true}),
+        "a finished task it was still to answer would start the next turn at once"
+    );
+}
+
+#[test]
+fn an_interrupt_leaves_a_prompt_not_taken_yet_to_end_as_a_turn() {
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    assert_eq!(
+        interrupt(&mut claude),
+        json!({"subtype":"interrupt"}),
+        "Claude Code tells no result of a prompt cancelled in its queue"
+    );
+}
+
+#[test]
+fn a_prompt_cancelled_behind_a_turn_of_claude_code_s_own_is_stopped_once_it_starts() {
+    let started =
+        |id: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":"started"});
+    let ends = |events: Vec<AgentEvent>| {
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::TurnFailed { .. }))
+            .count()
+    };
+    let mut claude = claude();
+    prompt(&mut claude, "p1", "hi");
+    interrupt(&mut claude);
+    claude.to_write();
+
+    let other = claude.message(&json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}));
+    assert_eq!(ends(other), 0, "the prompt has yet to start and stop");
+    assert_eq!(claude.to_write(), Vec::<Value>::new());
+    claude.message(&started("p1"));
+    let requests: Vec<Value> = claude
+        .to_write()
+        .into_iter()
+        .map(|message| message["request"]["subtype"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        ["interrupt"],
+        "the interrupt stopped only the turn before it"
+    );
+
+    let own = claude.message(&json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming"}));
+    assert_eq!(ends(own), 1);
+    prompt(&mut claude, "p2", "again");
+    claude.message(&started("p2"));
+    assert_eq!(
+        claude.to_write(),
+        Vec::<Value>::new(),
+        "the next prompt runs"
+    );
+}
+
+#[test]
+fn a_turn_of_claude_code_s_own_ends_no_prompt_that_waits_behind_it() {
+    let init = json!({"type":"system","subtype":"init"});
+    let success = json!({"type":"result","subtype":"success","is_error":false});
+    let aborted = json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"});
+    let ends = |events: Vec<AgentEvent>| {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::TurnEnded { .. } | AgentEvent::TurnFailed { .. }
+                )
+            })
+            .count()
+    };
+    for own in [&success, &aborted] {
+        let mut claude = claude();
+        claude.message(&init);
+        if *own == aborted {
+            interrupt(&mut claude);
+        }
+        prompt(&mut claude, "p1", "hi");
+        assert_eq!(ends(claude.message(own)), 0, "{own}");
+        claude.message(&json!({"type":"command_lifecycle","command_uuid":"p1","state":"started"}));
+        claude.message(&init);
+        assert_eq!(ends(claude.message(&success)), 1, "{own}");
+    }
+
+    let mut claude = claude();
+    claude.message(&init);
+    prompt(&mut claude, "p1", "hi");
+    claude.message(&json!({"type":"command_lifecycle","command_uuid":"p1","state":"started"}));
+    assert_eq!(
+        ends(claude.message(&success)),
+        1,
+        "a prompt taken into that turn ends with it"
+    );
+}
+
+#[test]
+fn claude_code_is_told_that_an_interrupt_spares_background_subagents() {
+    let mut claude = claude();
+    assert_eq!(
+        claude.started()[0]["request"]["perTaskStopAffordance"],
+        json!(true)
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_interrupted_turn_leaves_nothing_unaccounted_for() {
+    let mut claude = claude();
+    claude.message(&native_state("running"));
+    claude.message(&init());
+    prompt(&mut claude, "p1", "hi");
+    claude.message(&json!({"type":"command_lifecycle","command_uuid":"p1","state":"started"}));
+    let work = background_after(
+        &mut claude,
+        &[
+            json!({"type":"system","subtype":"task_started","task_id":"shell","run_id":"r1","is_backgrounded":false,"task_type":"local_bash"}),
+            json!({"type":"system","subtype":"task_notification","task_id":"shell","run_id":"r1","status":"stopped"}),
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}),
+            native_state("idle"),
+        ],
+    );
+    assert_eq!(work, Some(json!([])));
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn claude_code_kept_running_by_a_listed_subagent_alone_is_no_unreported_work() {
+    let types = |work: Option<Value>| -> Vec<String> {
+        work.unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let result = json!({"type":"result","subtype":"success","is_error":false});
+    let mut claude = claude();
+    claude.message(&native_state("running"));
+    let turn = [
+        init(),
+        json!({"type":"system","subtype":"task_started","task_id":"worker","run_id":"r1","is_backgrounded":true,"task_type":"local_agent"}),
+    ];
+    assert_eq!(
+        types(background_after(&mut claude, &turn)),
+        ["_acp-adapter/task", "_acp-adapter/unreported-work"],
+        "Claude Code's own turn runs beside the subagent"
+    );
+    assert_eq!(
+        types(background_after(&mut claude, std::slice::from_ref(&result))),
+        ["_acp-adapter/task"],
+        "it says no idle until the subagent ends"
+    );
+    assert_eq!(
+        types(background_after(&mut claude, &[init()])),
+        ["_acp-adapter/task", "_acp-adapter/unreported-work"],
+        "another turn of its own starts without a new running state"
+    );
+    claude.message(&result);
+    assert_eq!(
+        types(background_after(
+            &mut claude,
+            &[
+                json!({"type":"system","subtype":"task_notification","task_id":"worker","run_id":"r1","status":"completed"})
+            ]
+        )),
+        ["_acp-adapter/unreported-work"],
+        "running with nothing listed cannot be accounted for"
+    );
+}

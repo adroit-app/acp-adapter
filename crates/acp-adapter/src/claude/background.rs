@@ -138,6 +138,9 @@ pub(super) struct Background {
     /// something could run, or scheduled work whose lifetime is not exposed.
     lost: bool,
     native_running: bool,
+    /// Claude Code runs a turn of its main conversation, as far as it said.
+    /// It stays in the running state after one while a subagent works on.
+    in_native_turn: bool,
     reported: Option<Vec<BackgroundWork>>,
 }
 
@@ -214,6 +217,7 @@ impl Background {
         self.known = false;
         self.observed = false;
         self.native_running = false;
+        self.in_native_turn = false;
     }
 
     fn unplaced(&mut self, value: &Value, why: &'static str) {
@@ -443,9 +447,13 @@ impl Background {
             }
             self.lost = true;
         }
+        if value["type"] == "result" {
+            self.in_native_turn = false;
+        }
         if value["type"] == "system" {
             match value["subtype"].as_str() {
                 Some("init") => {
+                    self.in_native_turn = true;
                     if value["claude_code_version"].as_str().is_some_and(supported) {
                         // These CLIs emit membership changes, not an initial empty snapshot.
                         self.known = true;
@@ -525,9 +533,13 @@ impl Background {
                 Some("session_state_changed") => match value["state"].as_str() {
                     Some("idle") => {
                         self.native_running = false;
+                        self.in_native_turn = false;
                         self.settled = true;
                     }
-                    Some("running" | "requires_action") => self.native_running = true,
+                    Some("running" | "requires_action") => {
+                        self.native_running = true;
+                        self.in_native_turn = true;
+                    }
                     _ => self.unplaced(value, "an unknown session state"),
                 },
                 _ => {}
@@ -558,7 +570,7 @@ impl Background {
             .collect();
         if self.lost || self.unplaced || !self.doubted.is_empty() {
             work.push(unreported_work("uncertain"));
-        } else if self.native_running && !foreground {
+        } else if self.native_running && !foreground && (self.in_native_turn || work.is_empty()) {
             work.push(unreported_work("native_running"));
         }
         let work = (self.known || !work.is_empty()).then_some(work);

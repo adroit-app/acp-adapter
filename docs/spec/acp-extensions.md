@@ -700,3 +700,9 @@ one. `reason` says why:
   account for any, as when its process ended.
 
 A host that does not know a reason treats the item as it would without one.
+
+`session/cancel` while no turn runs stops what the agent runs that the list
+only tells as unreported work, and leaves the work the list names. The item
+leaves the list once the agent says it stopped. Where the adapter lost track
+of work, as with `uncertain` and `coverage_lost`, there may be nothing it can
+stop, and the item stays: only closing the session is sure to end that work.
