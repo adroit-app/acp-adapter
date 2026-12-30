@@ -1328,7 +1328,7 @@ fn a_steer_codex_accepts_takes_the_prompt_once() {
     let item = codex.message(&user_message("p2"));
     assert!(item.events.is_empty(), "{:?}", item.events);
     let ended = completed(&mut codex, "t1");
-    assert!(ended.send.is_empty(), "{:?}", ended.send);
+    assert!(runs_nothing(&ended), "{:?}", ended.send);
 }
 
 #[test]
@@ -1369,7 +1369,7 @@ fn a_steer_refused_once_the_turn_ended_starts_the_prompt_s_turn_at_once() {
     let mut codex = running();
     prompt(&mut codex, "p2", "also this");
     let ended = completed(&mut codex, "t1");
-    assert!(ended.send.is_empty(), "{:?}", ended.send);
+    assert!(runs_nothing(&ended), "{:?}", ended.send);
     let refused = codex
         .message(&json!({ "id": 6, "error": { "code": -32600, "message": "no active turn" } }));
     assert_eq!(refused.send[0]["method"], "turn/start");
@@ -1429,7 +1429,7 @@ fn a_withdrawn_prompt_codex_was_not_steered_with_is_given_back_and_not_run() {
         }]
     );
     let ended = completed(&mut codex, "t1");
-    assert!(ended.send.is_empty(), "{:?}", ended.send);
+    assert!(runs_nothing(&ended), "{:?}", ended.send);
 }
 
 #[test]
@@ -1488,7 +1488,7 @@ fn a_turn_that_needs_a_sign_in_starts_none_of_those_left_for_the_next() {
     codex.message(&json!({ "id": 6, "error": { "code": -32600, "message": "no" } }));
     let step = codex.message(&json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "t1", "status": "failed",
         "error": { "message": "401 Unauthorized", "codexErrorInfo": "unauthorized" } } } }));
-    assert!(step.send.is_empty(), "{:?}", step.send);
+    assert!(runs_nothing(&step), "{:?}", step.send);
 }
 
 #[test]
@@ -1915,6 +1915,13 @@ fn sent_request<'a>(step: &'a Step, method: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{method} in {:?}", step.send))
 }
 
+/// Whether `step` asks Codex for nothing but what it still runs.
+fn runs_nothing(step: &Step) -> bool {
+    step.send
+        .iter()
+        .all(|sent| sent["method"] == "thread/backgroundTerminals/list")
+}
+
 /// Runs `step`'s turn to its end.
 fn run_through(codex: &mut Codex, step: &Step, turn: &str) {
     let id = sent_request(step, "turn/start")["id"].clone();
@@ -2093,3 +2100,6 @@ fn a_subagent_s_reasoning_is_not_the_session_s_own() {
     let completed = codex.message(&item("item/completed", "child", reasoning));
     assert!(doings(&completed).is_empty());
 }
+
+#[cfg(feature = "v2")]
+mod background;

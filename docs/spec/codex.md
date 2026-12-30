@@ -176,6 +176,25 @@ account signed in with an API key has none.
   Codex says during a turn that they moved, with Codex's home as the
   account.
 
+## Background work
+
+On v2 a session tells what Codex still runs once a turn is over as its
+[background work](acp-extensions.md#background-work-v2):
+
+- A command left running, as the tool call that started it, which stays in
+  progress until the command ends. Cancelling a turn leaves its command
+  running.
+- A subagent at work, and one that finished but left a command running, as
+  its child session.
+- A turn Codex runs on its own, as unreported work, which
+  `session/cancel` interrupts.
+
+The list is told when the session opens, with the end of each turn, and
+whenever it changes after one. During a turn it keeps what earlier turns
+left, less what has ended since. A Codex that cannot list its commands leaves
+the list out, which never means that nothing runs. Work running when the app
+server ends unexpectedly can no longer be accounted for.
+
 ## Idle-session state
 
 ACP v2 hosts can retain and restore the adapter's session-local state with
@@ -192,9 +211,6 @@ new one only while it is open.
 
 - Session modes, and its approval policy and sandbox as config options.
 - Codex's terminal commands other than those listed above.
-- A command left running in the background: Codex gives no way to tell
-  whether it still runs once its turn ended, so it is not shown as
-  background work.
 - `authenticate`: no login runs inside the ACP connection.
 - Prompt suggestions: Codex gives no prediction of the next prompt, so a
   session suggests none.

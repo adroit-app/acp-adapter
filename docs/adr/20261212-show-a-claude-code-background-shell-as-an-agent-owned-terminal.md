@@ -1,6 +1,8 @@
 # Show a Claude Code background shell as an agent-owned terminal
 
-Status: Accepted
+Status: Accepted. Its statement that Codex's background commands are not
+shown is superseded by
+20261230-list-a-command-codex-left-running-as-the-tool-call-that-started-it.md
 
 ## Context
 
