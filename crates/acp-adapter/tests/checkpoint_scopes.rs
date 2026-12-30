@@ -146,3 +146,38 @@ async fn claude_checkpoints_require_a_retained_conversation_not_just_a_transcrip
     std::fs::write(&file, "{\"type\":\"user\",\"uuid\":\"p1\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n").unwrap();
     assert!(backend.checkpoint_ready(session, cwd).await.is_ok());
 }
+
+#[tokio::test]
+async fn codex_conversations_can_move_to_another_folder() {
+    assert!(
+        CodexBackend::new(CodexConfig::new())
+            .checkpoint_moves()
+            .await
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_conversations_can_move_only_with_a_release_that_resumes_them_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (prints, moves) in [
+        ("2.1.222 (Claude Code)", false),
+        ("2.1.223 (Claude Code)", true),
+        ("not a release", false),
+    ] {
+        let program = dir.path().join(prints.replace(' ', "-"));
+        std::fs::write(&program, format!("#!/bin/sh\necho '{prints}'\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = ClaudeConfig::new(Vec::new());
+        config.program = program;
+        assert_eq!(
+            ClaudeBackend::new(config).checkpoint_moves().await,
+            moves,
+            "{prints}"
+        );
+    }
+    let mut missing = ClaudeConfig::new(Vec::new());
+    missing.program = dir.path().join("missing");
+    assert!(!ClaudeBackend::new(missing).checkpoint_moves().await);
+}

@@ -320,6 +320,10 @@ pub struct CheckpointResponse {
 pub struct RestoreRequest {
     pub session_id: SessionId,
     pub checkpoint: SessionCheckpoint,
+    /// The folder the checkpoint was taken in, when the client moved the
+    /// conversation out of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 #[cfg(feature = "v2")]

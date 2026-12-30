@@ -623,7 +623,9 @@ outside the conversation log. Unsupported or oversized state is refused.
 
 After resuming that conversation, before delivering any prompt, the host
 restores the token. The agent, account directory, working directory,
-conversation and ACP version must match.
+conversation and ACP version must match; only the working directory may
+differ, when the host says that it
+[moved the conversation](#moving-a-conversation-to-another-folder).
 
 ```json
 { "method": "_acp-adapter/session/restore", "params": { "sessionId": "…", "checkpoint": "opaque token" } }
@@ -638,6 +640,31 @@ prompts and configuration or title changes are refused. Closing the session
 cancels restoration. A failure after restoration starts closes the session
 rather than letting it accept prompts with partially restored settings.
 An invalid token is refused before restoration starts.
+
+### Moving a conversation to another folder
+
+A backend whose agent resumes a conversation in another folder than the one
+it ran in advertises `_meta.acpAdapter.checkpointMove: 1` beside
+`checkpoint`. Codex and Claude Code 2.1.223 or newer do. Without it, a
+checkpoint is restored only in the folder it was taken in.
+
+To move a conversation, the host resumes it with the new folder as `cwd` and
+restores the token with the folder it was taken in, the absolute path that
+session was opened with, as `cwd`:
+
+```json
+{ "method": "_acp-adapter/session/restore", "params": { "sessionId": "…", "checkpoint": "opaque token", "cwd": "/scratch" } }
+```
+
+A `cwd` that is not the folder the checkpoint was taken in is refused, and so
+is a token from another folder without `cwd`. A checkpoint taken after the
+move belongs to the new folder.
+
+What the user allowed always is not restored in another folder: the agent
+asks again there. Everything else is, the configuration choices among them.
+An agent that offers its permission mode as one of them therefore goes on in
+the saved mode, also one that asks less. A host that does not want it in the
+new folder sets the mode after restoring, before the first prompt.
 
 ## Native terminal continuations (v2)
 

@@ -70,6 +70,13 @@ enum Inbox {
         Box<v2::InitializeRequest>,
         Responder<v2::InitializeResponse>,
     ),
+    /// Whether the agent resumes a conversation in another folder, and the
+    /// answer to `initialize` that waited for it.
+    MovesTold(
+        bool,
+        Box<(v2::InitializeResponse, v2::Meta)>,
+        Responder<v2::InitializeResponse>,
+    ),
     #[cfg(feature = "session-options")]
     Options(
         Box<v2::SessionOptionsRequest>,
@@ -380,6 +387,7 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
                     inbox,
                     elicitation: false,
                     prompt_suggestions: false,
+                    checkpoint_moves: false,
                     sessions: HashMap::new(),
                     opening: HashMap::new(),
                     generation: 0,
@@ -456,6 +464,9 @@ struct State<B> {
     elicitation: bool,
     /// The client offers the prompts the agent suggests.
     prompt_suggestions: bool,
+    /// Whether the client was told that a checkpoint can be restored in
+    /// another folder.
+    checkpoint_moves: bool,
     sessions: HashMap<v1::SessionId, Live>,
     /// Sessions the backend is still opening, by the id they were asked under.
     opening: HashMap<v1::SessionId, Opening>,
@@ -598,6 +609,10 @@ impl<B: Backend> State<B> {
     async fn handle(&mut self, message: Inbox) {
         let result = match message {
             Inbox::Initialize(request, responder) => self.initialize(*request, responder),
+            Inbox::MovesTold(moves, response, responder) => {
+                let (response, meta) = *response;
+                self.moves_told(moves, response, meta, responder)
+            }
             Inbox::New(request, responder) => self.new_session(*request, responder),
             Inbox::Resume(request, responder) => self.resume(*request, responder),
             #[cfg(feature = "session-fork")]
@@ -992,12 +1007,41 @@ impl<B: Backend> State<B> {
                 .supports_options()
                 .then(v2::SessionOptionsCapabilities::new),
         );
-        responder.respond(
-            v2::InitializeResponse::new(request.protocol_version, implementation)
-                .capabilities(v2::AgentCapabilities::new().session(session))
-                .auth_methods(auth_methods)
-                .meta(meta),
-        )
+        let response = v2::InitializeResponse::new(request.protocol_version, implementation)
+            .capabilities(v2::AgentCapabilities::new().session(session))
+            .auth_methods(auth_methods);
+        if self.backend.checkpoint_scope().is_none() {
+            return responder.respond(response.meta(meta));
+        }
+        let moves = self.backend.checkpoint_moves();
+        let inbox = self.inbox.clone();
+        // Telling may take running the agent, which must not hold up the
+        // receive loop.
+        tokio::spawn(async move {
+            let _ = inbox.send(Inbox::MovesTold(
+                moves.await,
+                Box::new((response, meta)),
+                responder,
+            ));
+        });
+        Ok(())
+    }
+
+    fn moves_told(
+        &mut self,
+        moves: bool,
+        response: v2::InitializeResponse,
+        mut meta: v2::Meta,
+        responder: Responder<v2::InitializeResponse>,
+    ) -> crate::acp::Result<()> {
+        self.checkpoint_moves = moves;
+        if moves {
+            meta["acpAdapter"]
+                .as_object_mut()
+                .expect("revision metadata")
+                .insert("checkpointMove".into(), json!(1));
+        }
+        responder.respond(response.meta(meta))
     }
 
     fn new_session(

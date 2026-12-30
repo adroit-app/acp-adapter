@@ -5,6 +5,9 @@ and restore it after the agent's conversation is resumed. A checkpoint
 retains the session's permission grants, accepted prompt keys, title and
 configuration choices. It is bound to that conversation and cannot be
 restored onto a different session, another ACP version or over work in flight.
+A restoration can leave the permission grants out
+(`Restoration::without_grants`), for a conversation that goes on in another
+folder.
 
 A checkpoint is opaque to its owner: retain it and return it unchanged.
 It contains session permission grants and must be kept private. A restoration

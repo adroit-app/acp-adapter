@@ -352,6 +352,13 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// Whether the agent resumes a conversation in another folder than the one
+    /// it ran in, so that its checkpoint can be restored there. Asked as a
+    /// client initializes, whose answer waits for it.
+    fn checkpoint_moves(&self) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+
     /// Verifies that native history can reopen this exact session after the
     /// process ends. Checkpoint-capable backends opt in explicitly. The future
     /// runs outside the receive loop and must not block the runtime.
