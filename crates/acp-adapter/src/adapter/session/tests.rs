@@ -1474,6 +1474,40 @@ fn checkpoints_refuse_background_work_and_lost_coverage_until_an_empty_snapshot(
     assert!(live.checkpoint().is_ok());
 }
 
+#[cfg(feature = "v2")]
+#[test]
+fn only_a_turn_the_agent_runs_on_its_own_keeps_background_work_from_being_idle() {
+    for (work, idle) in [
+        (vec![named_work()], true),
+        (vec![unreported_work("uncertain")], true),
+        (vec![unreported_work("coverage_lost")], true),
+        (vec![named_work(), unreported_work("uncertain")], true),
+        (vec![unreported_work("native_running")], false),
+        (vec![named_work(), unreported_work("native_running")], false),
+        (vec![unreported_work("a reason added later")], false),
+    ] {
+        let mut live = session();
+        live.agent(AgentEvent::Background {
+            work: Some(work.clone()),
+        });
+        assert_eq!(live.is_idle(), idle, "{work:?}");
+        assert!(live.checkpoint().is_err(), "{work:?}");
+    }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn an_accepted_prompt_is_waited_for_beside_named_background_work() {
+    let mut live = session();
+    live.agent(AgentEvent::Background {
+        work: Some(vec![named_work()]),
+    });
+    live.prompt(RequestId(1), submit("next"));
+    assert!(!live.is_idle());
+    live.agent(ended());
+    assert!(live.is_idle());
+}
+
 fn async_question() -> AgentEvent {
     AgentEvent::Asked {
         ask: AskId("async-1".into()),

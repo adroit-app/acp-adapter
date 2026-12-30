@@ -568,9 +568,12 @@ impl Background {
                 )
             })
             .collect();
-        if self.lost || self.unplaced || !self.doubted.is_empty() {
+        let runs = self.native_running && !foreground;
+        if runs && self.in_native_turn {
+            work.push(unreported_work("native_running"));
+        } else if self.lost || self.unplaced || !self.doubted.is_empty() {
             work.push(unreported_work("uncertain"));
-        } else if self.native_running && !foreground && (self.in_native_turn || work.is_empty()) {
+        } else if runs && work.is_empty() {
             work.push(unreported_work("native_running"));
         }
         let work = (self.known || !work.is_empty()).then_some(work);

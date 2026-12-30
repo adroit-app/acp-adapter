@@ -2537,15 +2537,20 @@ fn unreported_work_says_when_claude_code_reports_running_without_a_task() {
 
 #[cfg(feature = "v2")]
 #[test]
-fn unreported_work_says_when_the_adapter_lost_track_even_while_claude_code_reports_running() {
+fn unreported_work_says_claude_code_runs_a_turn_before_that_the_adapter_lost_track() {
     let mut claude = claude();
     claude.message(&json!({"type":"system","subtype":"init","claude_code_version":"2.1.203"}));
     claude.message(&json!({"type":"system","subtype":"session_state_changed","state":"running"}));
 
-    let work = backgrounds(&claude.message(&json!({"type":"assistant","uuid":"schedule","message":{"id":"m","content":[{"type":"tool_use","id":"cron","name":"CronCreate","input":{"cron":"0 0 * * *","prompt":"work"}}]}}))).unwrap();
+    let scheduled = claude.message(&json!({"type":"assistant","uuid":"schedule","message":{"id":"m","content":[{"type":"tool_use","id":"cron","name":"CronCreate","input":{"cron":"0 0 * * *","prompt":"work"}}]}}));
+    assert_eq!(
+        backgrounds(&scheduled),
+        None,
+        "the turn it runs is told already"
+    );
 
     assert_eq!(
-        work,
+        background_after(&mut claude, &[native_state("idle")]).unwrap(),
         json!([{"type": "_acp-adapter/unreported-work", "reason": "uncertain"}])
     );
 }
@@ -2928,16 +2933,53 @@ fn coverage_lost_to_a_frame_naming_no_task_returns_once_claude_code_is_next_idle
         let mut claude = claude();
         claude.message(&init());
         assert_eq!(
-            background_after(&mut claude, &[native_state("running"), unplaced.clone()]),
+            background_after(&mut claude, std::slice::from_ref(&unplaced)),
             Some(json!([unreported()])),
             "{unplaced}"
         );
         assert_eq!(
-            background_after(&mut claude, &[native_state("idle")]),
+            background_after(
+                &mut claude,
+                &[native_state("running"), native_state("idle")]
+            ),
             Some(json!([])),
             "{unplaced}"
         );
+        assert_eq!(
+            background_after(
+                &mut claude,
+                &[
+                    native_state("running"),
+                    unplaced.clone(),
+                    native_state("idle")
+                ]
+            ),
+            Some(json!([])),
+            "{unplaced} while Claude Code runs"
+        );
     }
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn work_lost_track_of_during_a_turn_of_claude_code_s_own_is_uncertain_once_the_turn_ends() {
+    let mut claude = claude();
+    let turn = [
+        native_state("running"),
+        init(),
+        json!({"type":"system","subtype":"task_started","is_backgrounded":true}),
+    ];
+    assert_eq!(
+        background_after(&mut claude, &turn),
+        Some(json!([{"type":"_acp-adapter/unreported-work","reason":"native_running"}]))
+    );
+    assert_eq!(
+        background_after(
+            &mut claude,
+            &[json!({"type":"result","subtype":"success","is_error":false})]
+        ),
+        Some(json!([unreported()]))
+    );
 }
 
 #[cfg(feature = "v2")]
@@ -2952,7 +2994,7 @@ fn coverage_lost_to_an_unreadable_inventory_returns_only_with_a_readable_one() {
                 &mut claude,
                 &[native_state("running"), native_state("idle")]
             ),
-            None,
+            Some(json!([unreported()])),
             "idle alone cannot vouch for an inventory it could not read"
         );
         assert_eq!(
@@ -2976,7 +3018,7 @@ fn an_idle_told_before_coverage_was_lost_does_not_bring_it_back() {
     );
     assert_eq!(
         background_after(&mut claude, &[native_state("running")]),
-        None
+        Some(json!([{"type":"_acp-adapter/unreported-work","reason":"native_running"}]))
     );
     assert_eq!(
         background_after(&mut claude, &[native_state("idle")]),
@@ -2998,7 +3040,7 @@ fn coverage_does_not_return_while_the_inventory_lists_work_the_tracker_cannot_pl
             &mut claude,
             &[native_state("running"), native_state("idle")]
         ),
-        None
+        Some(json!([unreported()]))
     );
     assert_eq!(
         background_after(&mut claude, &[inventory(json!([]))]),
@@ -3136,7 +3178,7 @@ fn scheduled_work_stays_guarded_after_claude_code_is_idle() {
                 inventory(json!([]))
             ]
         ),
-        None
+        Some(json!([unreported()]))
     );
 }
 

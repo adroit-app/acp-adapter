@@ -121,6 +121,10 @@ fn call(id: &str) -> Value {
     json!({ "type": "tool_call", "toolCallId": id })
 }
 
+fn own_turn() -> Value {
+    json!({ "type": "_acp-adapter/unreported-work", "reason": "native_running" })
+}
+
 fn child() -> Value {
     json!({ "type": "subagent", "sessionId": "child" })
 }
@@ -348,11 +352,13 @@ fn a_turn_codex_runs_on_its_own_is_unreported_work_a_cancel_interrupts() {
     let (mut codex, step) = open();
     lists(&mut codex, &step, &[]);
     let step = codex.message(&turn("turn/started", "thr-1", "own"));
-    let step = lists(&mut codex, &step, &[]);
     assert_eq!(
         told(&step),
-        [json!([{ "type": "_acp-adapter/unreported-work", "reason": "native_running" }])]
+        [json!([own_turn()])],
+        "before the list is read"
     );
+    let step = lists(&mut codex, &step, &[]);
+    assert_eq!(told(&step), Vec::<Value>::new());
     let step = codex.command(AgentCommand::Interrupt);
     assert_eq!(
         sent_request(&step, "turn/interrupt")["params"]["turnId"],
@@ -360,6 +366,33 @@ fn a_turn_codex_runs_on_its_own_is_unreported_work_a_cancel_interrupts() {
     );
     let step = end(&mut codex, "own");
     assert_eq!(told(&lists(&mut codex, &step, &[])), [json!([])]);
+}
+
+#[test]
+fn a_turn_codex_runs_on_its_own_is_told_beside_the_command_left_running() {
+    let mut codex = left_running();
+    let step = codex.message(&turn("turn/started", "thr-1", "own"));
+    assert_eq!(told(&step), [json!([call("c1"), own_turn()])]);
+}
+
+#[test]
+fn a_turn_codex_runs_on_its_own_stays_told_when_the_list_cannot_be_read() {
+    let (mut codex, step) = open();
+    lists(&mut codex, &step, &[]);
+    let step = codex.message(&turn("turn/started", "thr-1", "own"));
+    assert_eq!(told(&step), [json!([own_turn()])]);
+    assert_eq!(told(&refuses(&mut codex, &step)), Vec::<Value>::new());
+    let step = end(&mut codex, "own");
+    assert_eq!(told(&refuses(&mut codex, &step)), [Value::Null]);
+}
+
+#[test]
+fn a_codex_that_cannot_list_its_commands_tells_nothing_of_a_turn_of_its_own() {
+    let (mut codex, step) = open();
+    refuses(&mut codex, &step);
+    let step = codex.message(&turn("turn/started", "thr-1", "own"));
+    assert_eq!(told(&step), Vec::<Value>::new());
+    assert_eq!(told(&refuses(&mut codex, &step)), Vec::<Value>::new());
 }
 
 #[test]
@@ -496,6 +529,25 @@ fn prompted_during_its_own() -> (Codex, Value) {
 }
 
 #[test]
+fn a_turn_of_codex_s_own_leaves_the_list_once_it_ends_or_takes_the_prompt() {
+    let (mut codex, _) = prompted_during_its_own();
+    assert_eq!(told(&end(&mut codex, "own")), [json!([])]);
+
+    let (mut codex, id) = prompted_during_its_own();
+    let answer = json!({ "id": id, "result": { "turn": { "id": "own" } } });
+    assert_eq!(told(&codex.message(&answer)), [json!([])]);
+}
+
+#[test]
+fn a_turn_of_codex_s_own_never_leaves_an_empty_list_that_could_not_be_read() {
+    let mut codex = left_running();
+    let step = codex.message(&turn("turn/started", "thr-1", "own"));
+    assert_eq!(told(&refuses(&mut codex, &step)), [json!([own_turn()])]);
+    prompt(&mut codex, "p2", "go");
+    assert_eq!(told(&end(&mut codex, "own")), Vec::<Value>::new());
+}
+
+#[test]
 fn a_prompt_codex_took_into_its_own_turn_ends_with_that_turn() {
     let (mut codex, id) = prompted_during_its_own();
     let answer = json!({ "id": id, "result": { "turn": { "id": "own" } } });
@@ -526,10 +578,7 @@ fn a_prompt_codex_refuses_fails_only_with_what_codex_runs_told() {
     let step = codex.message(&json!({ "id": id, "error": { "message": "no" } }));
     assert_eq!(step.events, []);
     let step = lists(&mut codex, &step, &[]);
-    assert_eq!(
-        told(&step),
-        [json!([{ "type": "_acp-adapter/unreported-work", "reason": "native_running" }])]
-    );
+    assert_eq!(told(&step), Vec::<Value>::new(), "its turn was told before");
     assert_eq!(
         step.events.last(),
         Some(&AgentEvent::TurnFailed { error: "no".into() })
@@ -546,12 +595,9 @@ fn a_turn_codex_starts_while_the_last_one_s_end_waits_is_not_the_session_s() {
     let mut codex = in_turn();
     end(&mut codex, "t1");
     let step = codex.message(&turn("turn/started", "thr-1", "own"));
-    let step = lists(&mut codex, &step, &[]);
-    assert_eq!(
-        told(&step),
-        [json!([{ "type": "_acp-adapter/unreported-work", "reason": "native_running" }])]
-    );
-    assert!(ends(&step));
+    assert_eq!(told(&step), [json!([own_turn()])]);
+    assert!(!ends(&step));
+    assert!(ends(&lists(&mut codex, &step, &[])));
 }
 
 #[test]

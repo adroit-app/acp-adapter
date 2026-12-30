@@ -46,10 +46,19 @@ fn selected(option: &SessionConfigOption) -> Result<SessionConfigOptionValue, St
 }
 
 impl Session {
-    /// Whether no prompt, question or configuration change is in flight.
+    /// Whether no prompt, question or configuration change is in flight, nor
+    /// a turn the agent runs on its own. Other background work does not count:
+    /// the agent takes a prompt beside it.
     /// This does not read native history or encode private checkpoint state.
     pub fn is_idle(&self) -> bool {
-        self.checkpoint_idle().is_ok()
+        #[cfg(feature = "v2")]
+        if self
+            .background()
+            .is_some_and(|work| super::runs_unasked(&work))
+        {
+            return false;
+        }
+        !self.in_flight()
             && self
                 .keys
                 .values()
@@ -61,17 +70,20 @@ impl Session {
         if self.background().is_some_and(|work| !work.is_empty()) {
             return Err("the agent has background work or cannot account for it".into());
         }
-        if self.turn.is_some()
+        if self.in_flight() {
+            return Err("the session has work in flight".into());
+        }
+        Ok(())
+    }
+
+    fn in_flight(&self) -> bool {
+        self.turn.is_some()
             || !self.held.is_empty()
             || !self.handed.is_empty()
             || !self.recalling.is_empty()
             || !self.asks.is_empty()
             || self.cancelling
             || !self.configuring.is_empty()
-        {
-            return Err("the session has work in flight".into());
-        }
-        Ok(())
     }
 
     /// Captures adapter-owned state when no turn, held prompt or question remains.

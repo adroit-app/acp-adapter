@@ -39,6 +39,9 @@ pub(super) struct Background {
     listable: bool,
     /// The list told last; `None` while the work cannot be accounted for.
     told: Option<Vec<BackgroundWork>>,
+    /// The list told last holds only the turn Codex runs on its own, since
+    /// what else runs could not be read: without that turn it is not empty.
+    unlisted: bool,
     reading: Option<Reading>,
     /// The number of the latest read: an earlier one's answer is out of date.
     reads: u64,
@@ -222,6 +225,7 @@ impl Codex {
     /// Tells what was read, or that nothing could be, and then the end of
     /// the turn that waited on it.
     fn account(&mut self, read: Option<Reading>, step: &mut Step) {
+        self.background.unlisted = read.is_none();
         let work = read.map(|read| {
             let mut subagents = read.subagents;
             subagents.extend(self.background.subagents.iter().cloned());
@@ -231,13 +235,26 @@ impl Codex {
                     .into_iter()
                     .map(|child| BackgroundWork::Subagent(BackgroundSubagent::new(child))),
             );
-            if self.background.unasked.is_some() {
-                work.push(unreported_work("native_running"));
-            }
             work
         });
-        self.tell_background(work, step);
+        self.tell_with_unasked(work, step);
         self.release(step);
+    }
+
+    /// Tells `work` and the turn Codex runs on its own, which it says apart
+    /// from the list. A Codex that never listed its commands is told to
+    /// account for nothing, that turn included.
+    fn tell_with_unasked(&mut self, work: Option<Vec<BackgroundWork>>, step: &mut Step) {
+        let work = if self.background.unasked.is_some() && self.background.listable {
+            let own = unreported_work("native_running");
+            let mut work = work.unwrap_or_default();
+            work.retain(|item| *item != own);
+            work.push(own);
+            Some(work)
+        } else {
+            work
+        };
+        self.tell_background(work, step);
     }
 
     fn tell_background(&mut self, work: Option<Vec<BackgroundWork>>, step: &mut Step) {
@@ -255,13 +272,14 @@ impl Codex {
         let Some(mut work) = self.background.told.clone() else {
             return;
         };
+        let own = unreported_work("native_running");
         work.retain(|item| match item {
             BackgroundWork::ToolCall(call) => self.tools.contains_key(call.tool_call_id.0.as_ref()),
             BackgroundWork::Subagent(child) => {
                 let child = child.session_id.0.as_ref();
                 self.background.subagents.contains(child) || self.runs(child)
             }
-            _ => true,
+            other => self.background.unasked.is_some() || self.background.unlisted || *other != own,
         });
         self.tell_background(Some(work), step);
     }
@@ -282,6 +300,9 @@ impl Codex {
             return false;
         }
         self.background.unasked = turn.map(str::to_string);
+        self.background.unlisted |= self.background.told.is_none();
+        // The list takes round trips to read, and the turn runs meanwhile.
+        self.tell_with_unasked(self.background.told.clone(), step);
         self.read_background(step);
         true
     }
@@ -303,7 +324,7 @@ impl Codex {
         if self.busy() {
             self.background.unasked_ended = Some(turn.clone());
         }
-        self.read_background(step);
+        self.background_changed(step);
         true
     }
 
@@ -317,8 +338,10 @@ impl Codex {
     }
 
     /// Codex took a prompt, perhaps into the turn it ran on its own.
-    pub(super) fn asked(&mut self) {
-        self.background.unasked = None;
+    pub(super) fn asked(&mut self, step: &mut Step) {
+        if self.background.unasked.take().is_some() {
+            self.background_changed(step);
+        }
     }
 
     /// The app server ended. The commands it left may run on, and no other

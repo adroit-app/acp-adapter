@@ -1666,6 +1666,22 @@ fn unnamed(work: &[agent_client_protocol::v2::schema::BackgroundWork]) -> bool {
         .any(|item| matches!(item, BackgroundWork::Other(other) if other.kind == UNREPORTED_WORK))
 }
 
+/// Whether `work` says the agent runs a turn nobody prompted. Work the adapter
+/// only lost track of does not say so, and may stay listed for as long as the
+/// session lives.
+#[cfg(feature = "v2")]
+fn runs_unasked(work: &[agent_client_protocol::v2::schema::BackgroundWork]) -> bool {
+    use agent_client_protocol::v2::schema::BackgroundWork;
+    work.iter().any(|item| {
+        matches!(item, BackgroundWork::Other(other)
+        if other.kind == UNREPORTED_WORK
+            && !matches!(
+                other.fields.get("reason").and_then(|reason| reason.as_str()),
+                Some("uncertain" | "coverage_lost")
+            ))
+    })
+}
+
 #[cfg(feature = "v2")]
 const UNREPORTED_WORK: &str = "_acp-adapter/unreported-work";
 

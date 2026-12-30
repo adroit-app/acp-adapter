@@ -1266,7 +1266,7 @@ impl Codex {
         if let Some(id) = self.sending.take() {
             self.in_turn = true;
             #[cfg(feature = "v2")]
-            self.asked();
+            self.asked(step);
             self.steerable = self.sending_steerable;
             self.reasoning = 0;
             #[cfg(feature = "turn-usage")]
