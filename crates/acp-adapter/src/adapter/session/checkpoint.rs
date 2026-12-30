@@ -154,6 +154,13 @@ pub struct Restoration {
 }
 
 impl Restoration {
+    /// Leaves out what the user allowed always, for a conversation that goes on
+    /// in another folder: it was allowed for the old one.
+    pub fn without_grants(mut self) -> Self {
+        self.saved.always.clear();
+        self
+    }
+
     /// The next supported choice. Dependent choices wait until another change
     /// makes them available. An unchanged or cyclic backend is refused.
     pub fn next(

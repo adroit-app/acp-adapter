@@ -606,6 +606,30 @@ pub(super) async fn takes_snapshot(
     env: &[(OsString, OsString)],
     cwd: &Path,
 ) -> bool {
+    version(program, args, env, cwd)
+        .await
+        .is_some_and(|output| crate::claude::version::takes_snapshot(&output))
+}
+
+/// Whether `program`, run with `args` and `env`, resumes a conversation in
+/// another folder than its own, as its `--version` tells.
+pub(super) async fn resumes_elsewhere(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> bool {
+    version(program, args, env, Path::new("."))
+        .await
+        .is_some_and(|output| crate::claude::version::resumes_elsewhere(&output))
+}
+
+/// What `program --version`, run with `args` and `env` in `cwd`, prints.
+async fn version(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Option<String> {
     let mut command = Command::new(program);
     crate::command::set(&mut command, env);
     let output = command
@@ -617,10 +641,8 @@ pub(super) async fn takes_snapshot(
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(VERSION_TIMEOUT, output).await {
-        Ok(Ok(output)) => {
-            crate::claude::version::takes_snapshot(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => false,
+        Ok(Ok(output)) => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
+        _ => None,
     }
 }
 

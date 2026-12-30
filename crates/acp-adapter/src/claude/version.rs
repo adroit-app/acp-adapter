@@ -4,6 +4,10 @@
 /// that sends a resumed conversation the system prompt it recorded is newer.
 const SNAPSHOT: Release = (2, 1, 257);
 
+/// The first release whose `--resume` finds a conversation begun in another
+/// folder; older ones look only in the folder they are started in.
+const RESUMES_ELSEWHERE: Release = (2, 1, 223);
+
 type Release = (u64, u64, u64);
 
 /// Whether `version` names `release` or a newer one. A version that names no
@@ -21,10 +25,21 @@ pub(super) fn at_least(version: &str, release: Release) -> bool {
 /// Whether the Claude Code that printed `output` for `--version`, such as
 /// `2.1.358 (Claude Code)`, takes `--system-prompt-snapshot`.
 pub(super) fn takes_snapshot(output: &str) -> bool {
+    printed_by(output, SNAPSHOT)
+}
+
+/// Whether the Claude Code that printed `output` for `--version` resumes a
+/// conversation in another folder than the one it began in.
+pub(super) fn resumes_elsewhere(output: &str) -> bool {
+    printed_by(output, RESUMES_ELSEWHERE)
+}
+
+/// Whether `release` or a newer one printed `output` for `--version`.
+fn printed_by(output: &str, release: Release) -> bool {
     output
         .split_whitespace()
         .next()
-        .is_some_and(|version| at_least(version, SNAPSHOT))
+        .is_some_and(|version| at_least(version, release))
 }
 
 #[cfg(test)]

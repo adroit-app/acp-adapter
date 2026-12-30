@@ -277,7 +277,11 @@ ACP v2 hosts can retain and restore the adapter's session-local state with
 [checkpoints](acp-extensions.md#idle-session-checkpoints-v2). Restoration
 stays within the same agent and account directory, including explicit
 configuration and environment overrides. A relative account-directory
-setting disables checkpoints; it does not change how the agent runs.
+setting disables checkpoints; it does not change how the agent runs. With
+Claude Code 2.1.223 or newer a conversation can be
+[moved to another folder](acp-extensions.md#moving-a-conversation-to-another-folder);
+`session/list` goes on listing it under the folder it began in, and under the
+new one only while it is open.
 
 ## Not supported
 

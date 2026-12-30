@@ -383,6 +383,10 @@ impl Backend for CodexBackend {
         })
     }
 
+    fn checkpoint_moves(&self) -> BoxFuture<'static, bool> {
+        Box::pin(async { true })
+    }
+
     fn checkpoint_scope(&self) -> Option<String> {
         let home = self
             .config

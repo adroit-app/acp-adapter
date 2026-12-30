@@ -365,6 +365,14 @@ impl Backend for ClaudeBackend {
         })
     }
 
+    fn checkpoint_moves(&self) -> BoxFuture<'static, bool> {
+        let config = self.config.clone();
+        Box::pin(async move {
+            let env = config.process_env();
+            process::resumes_elsewhere(&config.program, &config.args, &env).await
+        })
+    }
+
     fn checkpoint_scope(&self) -> Option<String> {
         crate::command::checkpoint_scope("claude", self.config_dir()?)
     }

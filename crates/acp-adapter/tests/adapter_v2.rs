@@ -56,7 +56,8 @@ async fn unsupported_or_malformed_launch_permissions_never_allocate_or_open_a_se
 
 /// An agent that takes each prompt at once and answers with its text. A
 /// prompt saying "wait" ends its turn only when `finish` is told; one saying
-/// "ask" asks permission and ends its turn when answered.
+/// "ask" asks permission and ends its turn when answered; "ask_rule" can be
+/// allowed always.
 #[derive(Clone, Default)]
 enum ConfigBehavior {
     #[default]
@@ -88,6 +89,7 @@ struct Scripted {
     checkpoint_behavior: Arc<Mutex<CheckpointBehavior>>,
     config_behavior: Arc<Mutex<ConfigBehavior>>,
     checkpoint_scope: Arc<Mutex<Option<String>>>,
+    checkpoint_moves: bool,
     finish: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
     /// The id the agent gives every session it opens, when it names them
     /// itself.
@@ -220,6 +222,10 @@ impl Backend for Scripted {
     }
     fn checkpoint_scope(&self) -> Option<String> {
         self.checkpoint_scope.lock().unwrap().clone()
+    }
+    fn checkpoint_moves(&self) -> BoxFuture<'static, bool> {
+        let moves = self.checkpoint_moves;
+        Box::pin(async move { moves })
     }
 
     fn info(&self) -> AgentInfo {
@@ -467,7 +473,7 @@ impl Backend for Scripted {
                             .unwrap(),
                         });
                     }
-                    if text == "ask" {
+                    if matches!(text.as_str(), "ask" | "ask_rule") {
                         let _ = events.send(AgentEvent::Asked {
                             ask: AskId("a1".into()),
                             question: Question::Permission {
@@ -476,12 +482,19 @@ impl Backend for Scripted {
                                     "t1",
                                     ToolCallUpdateFields::new().title("Run ls".to_string()),
                                 ),
-                                options: vec![PermissionOption::new(
-                                    "allow",
-                                    "Allow",
-                                    PermissionOptionKind::AllowOnce,
-                                )],
-                                rule: None,
+                                options: vec![
+                                    PermissionOption::new(
+                                        "allow",
+                                        "Allow",
+                                        PermissionOptionKind::AllowOnce,
+                                    ),
+                                    PermissionOption::new(
+                                        "always",
+                                        "Always allow",
+                                        PermissionOptionKind::AllowAlways,
+                                    ),
+                                ],
+                                rule: (text == "ask_rule").then(|| "ls".to_string()),
                             },
                         });
                         continue;
@@ -565,6 +578,7 @@ fn scripted() -> (Scripted, Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>) {
             checkpoint_behavior: Arc::default(),
             config_behavior: Arc::default(),
             checkpoint_scope: Arc::new(Mutex::new(Some("scripted-account".into()))),
+            checkpoint_moves: true,
             finish: finish.clone(),
             names: None,
             stall: None,
@@ -1817,6 +1831,7 @@ async fn an_acp_host_restores_choices_and_accepted_keys_after_reopening_a_sessio
             .send_request(RestoreRequest {
                 session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
                 checkpoint,
+                cwd: None,
             })
             .block_task()
             .await?;
@@ -1875,7 +1890,200 @@ async fn checkpoints_are_refused_during_a_turn_and_cannot_restore_in_another_fol
         assert!(
             cx.send_request(RestoreRequest {
                 session_id,
-                checkpoint: saved.checkpoint
+                checkpoint: saved.checkpoint,
+                cwd: None,
+            })
+            .block_task()
+            .await
+            .is_err()
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_moved_checkpoint_keeps_the_session_but_not_what_was_allowed_always_in_its_old_folder() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    for (folder, moved_from, asked_again) in [
+        ("/another", Some("/work"), true),
+        ("/work", Some("/work"), false),
+        ("/work", None, false),
+    ] {
+        let (backend, _) = scripted();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asking = asked.clone();
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let ending = ended.clone();
+        let mut running = false;
+        let client = Client
+            .v2()
+            .on_receive_request(
+                async move |_request: v2::RequestPermissionRequest, responder, _cx| {
+                    asking.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    responder.respond(v2::RequestPermissionResponse::new(
+                        v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
+                            "always",
+                        )),
+                    ))
+                },
+                acp_adapter::acp::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: v2::UpdateSessionNotification, _cx| {
+                    let update = serde_json::to_value(&notification.update).unwrap();
+                    // An opening session tells idle too, without a turn.
+                    if update["state"] == "running" {
+                        running = true;
+                    } else if update["state"] == "idle" && std::mem::take(&mut running) {
+                        ending.notify_one();
+                    }
+                    Ok(())
+                },
+                acp_adapter::acp::on_receive_notification!(),
+            )
+            .connect_with(Adapter::new(backend), async move |cx| {
+                let initialized = cx.send_request(initialize()).block_task().await?;
+                assert_eq!(initialized.meta.unwrap()["acpAdapter"]["checkpointMove"], 1);
+                let id = cx
+                    .send_request(v2::NewSessionRequest::new("/work"))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+                cx.send_request(v2::SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "model",
+                    "large",
+                ))
+                .block_task()
+                .await?;
+                let mut first = prompt(&id, "ask_rule");
+                first.idempotency_key = Some(v2::IdempotencyKey::new("before").unwrap());
+                let accepted = cx.send_request(first.clone()).block_task().await?;
+                ended.notified().await;
+                let saved = cx
+                    .send_request(CheckpointRequest {
+                        session_id: session_id.clone(),
+                    })
+                    .block_task()
+                    .await?;
+                cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+                    .block_task()
+                    .await?;
+                cx.send_request(v2::ResumeSessionRequest::new(id.clone(), folder))
+                    .block_task()
+                    .await?;
+                let restored = cx
+                    .send_request(RestoreRequest {
+                        session_id,
+                        checkpoint: saved.checkpoint,
+                        cwd: moved_from.map(Into::into),
+                    })
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    serde_json::to_value(restored.config_options).unwrap()[0]["currentValue"],
+                    "large"
+                );
+                let repeated = cx.send_request(first).block_task().await?;
+                assert_eq!(repeated.message_id, accepted.message_id);
+                cx.send_request(prompt(&id, "ask_rule"))
+                    .block_task()
+                    .await?;
+                ended.notified().await;
+                Ok(())
+            });
+        tokio::time::timeout(TIMEOUT, client)
+            .await
+            .expect("timed out")
+            .expect("the connection failed");
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            if asked_again { 2 } else { 1 },
+            "restored in {folder}, moved from {moved_from:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_move_is_refused_from_a_folder_the_checkpoint_was_not_taken_in_or_from_another_account() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (backend, _) = scripted();
+    let scope = backend.checkpoint_scope.clone();
+    run(backend, async move |cx| {
+        cx.send_request(initialize()).block_task().await?;
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+        let checkpoint = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?
+            .checkpoint;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/another"))
+            .block_task()
+            .await?;
+        let restore = |cwd: &str| {
+            cx.send_request(RestoreRequest {
+                session_id: session_id.clone(),
+                checkpoint: checkpoint.clone(),
+                cwd: Some(cwd.into()),
+            })
+            .block_task()
+        };
+        assert!(restore("/another").await.is_err());
+        *scope.lock().unwrap() = Some("another-account".into());
+        assert!(restore("/work").await.is_err());
+        *scope.lock().unwrap() = Some("scripted-account".into());
+        restore("/work").await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backend_whose_conversations_stay_in_their_folder_neither_announces_nor_accepts_a_move() {
+    use acp_adapter::adapter::ext::{CheckpointRequest, RestoreRequest};
+    let (mut backend, _) = scripted();
+    backend.checkpoint_moves = false;
+    run(backend, async move |cx| {
+        let initialized = cx.send_request(initialize()).block_task().await?;
+        let announced = &initialized.meta.unwrap()["acpAdapter"];
+        assert_eq!(announced["checkpoint"], 1);
+        assert!(announced.get("checkpointMove").is_none());
+        let id = cx
+            .send_request(v2::NewSessionRequest::new("/work"))
+            .block_task()
+            .await?
+            .session_id;
+        let session_id = acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string());
+        let checkpoint = cx
+            .send_request(CheckpointRequest {
+                session_id: session_id.clone(),
+            })
+            .block_task()
+            .await?
+            .checkpoint;
+        cx.send_request(v2::CloseSessionRequest::new(id.clone()))
+            .block_task()
+            .await?;
+        cx.send_request(v2::ResumeSessionRequest::new(id, "/another"))
+            .block_task()
+            .await?;
+        assert!(
+            cx.send_request(RestoreRequest {
+                session_id,
+                checkpoint,
+                cwd: Some("/work".into()),
             })
             .block_task()
             .await
@@ -1924,6 +2132,7 @@ async fn a_restoring_session_refuses_new_work_and_closing_it_cancels_restoration
         let restoring = cx.send_request(RestoreRequest {
             session_id: session_id.clone(),
             checkpoint: saved.checkpoint,
+            cwd: None,
         });
         entered.notified().await;
         assert!(
@@ -1996,7 +2205,8 @@ async fn a_backend_that_exits_while_restoring_fails_the_restore_request() {
                 TIMEOUT,
                 cx.send_request(RestoreRequest {
                     session_id,
-                    checkpoint: saved.checkpoint
+                    checkpoint: saved.checkpoint,
+                    cwd: None,
                 })
                 .block_task()
             )
@@ -2038,7 +2248,8 @@ async fn checkpoints_are_optional_and_are_bound_to_the_backend_account_scope() {
         assert!(
             cx.send_request(RestoreRequest {
                 session_id: session_id.clone(),
-                checkpoint: saved.checkpoint
+                checkpoint: saved.checkpoint,
+                cwd: None,
             })
             .block_task()
             .await
@@ -2101,6 +2312,7 @@ async fn a_closed_agents_late_config_reply_cannot_change_a_reopened_session() {
         cx.send_request(RestoreRequest {
             session_id,
             checkpoint: saved.checkpoint,
+            cwd: None,
         })
         .block_task()
         .await?;
@@ -2411,6 +2623,7 @@ async fn a_reading_is_answered_when_a_failed_restoration_ends_its_session() {
         let restoring = cx.send_request(RestoreRequest {
             session_id,
             checkpoint: saved.checkpoint,
+            cwd: None,
         });
         assert!(restoring.block_task().await.is_err());
         assert!(
@@ -2691,6 +2904,7 @@ async fn restoration_waits_for_initial_configuration_before_deciding_a_saved_cho
             cx.send_request(RestoreRequest {
                 session_id: acp_adapter::acp::v1::schema::SessionId::new(id.0.to_string()),
                 checkpoint: saved,
+                cwd: None,
             })
             .block_task(),
         );

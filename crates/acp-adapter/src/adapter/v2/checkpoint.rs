@@ -189,12 +189,22 @@ impl<B: Backend> State<B> {
             }
             let saved: Saved = serde_json::from_str(&request.checkpoint.0)
                 .map_err(|_| invalid("the session checkpoint does not read"))?;
-            if saved.version != 1 || saved.scope != scope || saved.cwd != live.cwd {
+            let taken_in = request.cwd.as_ref().unwrap_or(&live.cwd);
+            if saved.version != 1 || saved.scope != scope || saved.cwd != *taken_in {
                 return Err(invalid(
                     "the checkpoint belongs to another backend, account directory or folder",
                 ));
             }
-            live.session.restoration(&saved.session).map_err(invalid)
+            let plan = live.session.restoration(&saved.session).map_err(invalid)?;
+            if saved.cwd == live.cwd {
+                return Ok(plan);
+            }
+            if !self.checkpoint_moves {
+                return Err(invalid(
+                    "the agent cannot move a conversation to another folder",
+                ));
+            }
+            Ok(plan.without_grants())
         })();
         let plan = match plan {
             Ok(plan) => plan,
