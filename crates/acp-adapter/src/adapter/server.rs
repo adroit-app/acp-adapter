@@ -29,6 +29,7 @@ use crate::adapter::agent::{
     AgentCommand, AgentEvent, Answer, AskId, ChoiceQuestion, Delivering, PromptId, Question,
 };
 use crate::adapter::client::{ClientCall, ClientSide};
+use crate::adapter::ending::{self, Agents, Running};
 use crate::adapter::ext::{
     ActivityNotification, CONTEXT, DELIVERY, HeldPrompt, PromptMeta, QueueChangedNotification,
     QueueDeliverRequest, QueueDeliverResponse, QueueListRequest, QueueListResponse,
@@ -464,14 +465,17 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
         self,
         client: impl ConnectTo<Agent>,
     ) -> Result<(), agent_client_protocol::Error> {
+        let agents = Agents::new();
         let v1 = V1Front {
             backend: self.backend.clone(),
+            running: agents.running(),
         };
         #[cfg(feature = "v2")]
-        {
+        let served = {
             // The client's initialize picks the version for the connection.
             let v2 = crate::adapter::v2::V2Front {
                 backend: self.backend,
+                running: agents.running(),
             };
             Agent
                 .protocol_router()
@@ -479,11 +483,13 @@ impl<B: Backend> ConnectTo<Client> for Adapter<B> {
                 .with_v2(v2)
                 .connect_to(client)
                 .await
-        }
+        };
         #[cfg(not(feature = "v2"))]
-        {
-            v1.connect_to(client).await
-        }
+        let served = v1.connect_to(client).await;
+        // Here rather than in a version's front, which the router drops as
+        // soon as the client is gone.
+        agents.ended().await;
+        served
     }
 }
 
@@ -544,6 +550,7 @@ pub(crate) fn revision_meta(backend: &impl Backend) -> serde_json::Map<String, V
 /// The v1 implementation of the adapter's ACP Agent.
 struct V1Front<B> {
     backend: Arc<B>,
+    running: Running,
 }
 
 impl<B: Backend> ConnectTo<Client> for V1Front<B> {
@@ -736,6 +743,7 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
             agent_client_protocol::on_receive_request!(),
         );
         let backend = self.backend;
+        let running = self.running;
         builder
             .connect_with(client, async move |cx| {
                 let (calls, mut called) = mpsc::unbounded_channel::<ClientCall>();
@@ -756,6 +764,7 @@ impl<B: Backend> ConnectTo<Client> for V1Front<B> {
                     backend,
                     cx: cx.clone(),
                     inbox,
+                    running,
                     view: ClientView::default(),
                     client: ClientSide::default(),
                     calls,
@@ -864,6 +873,8 @@ struct State<B> {
     backend: Arc<B>,
     cx: ConnectionTo<Client>,
     inbox: mpsc::UnboundedSender<Inbox>,
+    /// Given to each agent, so that the connection waits for its end.
+    running: Running,
     view: ClientView,
     /// What the client does for the agent, as its `initialize` said.
     client: ClientSide,
@@ -1186,21 +1197,13 @@ impl<B: Backend> State<B> {
                 }
             }
         }
-        let AgentLink {
-            commands,
-            mut events,
-        } = opened.link;
+        let AgentLink { commands, events } = opened.link;
         let inbox = self.inbox.clone();
         let id = session_id.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if inbox
-                    .send(Inbox::Agent(id.clone(), Box::new(event)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
+        ending::forward(events, self.running.clone(), move |event| {
+            inbox
+                .send(Inbox::Agent(id.clone(), Box::new(event)))
+                .is_ok()
         });
         self.sessions.insert(
             session_id.clone(),

@@ -42,8 +42,9 @@ The library states the same through `acp_adapter::acp_revision()`.
   stops the turn, which ends `idle` with `cancelled`. Between turns it stops
   [work the agent cannot name](acp-extensions.md#background-work-v2).
 - `session/close` does the same and ends the session; its turn ends at
-  once. Closing a session still opening stops it opening, and the request
-  that opened it is answered `-32800`.
+  once. It is answered once the session's agent has ended, or after a few
+  seconds when the agent does not end. Closing a session still opening stops
+  it opening, and the request that opened it is answered `-32800`.
 - `session/resume` opens a session the agent has a history of. With
   `replayFrom: start`, the history is replayed first and ends with
   `replay_complete`; a session already open on the connection replays what
@@ -54,7 +55,8 @@ The library states the same through `acp_adapter::acp_revision()`.
 - `session/list` lists the sessions open on this connection, with their
   titles, and, for an agent that keeps its own sessions, the sessions it
   has a history of after them.
-- A session still opening when the connection ends stops opening.
+- A session still opening when the connection ends stops opening. The agents
+  of the open ones end before the program does, within the same few seconds.
 - An agent that takes the client's MCP servers is advertised as running
   them over stdio (`session.mcp.stdio`), as v1 assumes of every agent;
   whether an agent takes them is in its spec. Each server a session is

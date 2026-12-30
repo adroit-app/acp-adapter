@@ -9,6 +9,7 @@ pub mod agent;
 pub mod client;
 #[cfg(feature = "v2")]
 pub mod convert;
+mod ending;
 pub mod ext;
 pub mod instructions;
 pub mod permissions;

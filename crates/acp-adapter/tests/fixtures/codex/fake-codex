@@ -16,11 +16,17 @@
 # file's JSON; a `signed-out` or `api-key` file in `$CODEX_HOME` signs it
 # out or in with an API key.
 #
+# A prompt "leave" leaves a command running in a session of its own and logs
+# `left <pid>`. Like Codex, it ends that command and logs `ended` once its
+# input closes; with `--hangs` it does nothing then, and never ends. A prompt
+# "deaf" ends its turn, after which nothing is read any more.
+#
 # With `$FAKE_ENV_LOG` set, each start appends to that file its arguments, a
 # tab, and `NAME=value` for each variable `$FAKE_ENV_NAMES` names.
 use strict;
 use warnings;
 use JSON::PP;
+use POSIX ();
 
 $| = 1;
 if (my $record = $ENV{FAKE_ENV_LOG}) {
@@ -32,11 +38,12 @@ if (my $record = $ENV{FAKE_ENV_LOG}) {
 my $json = JSON::PP->new->canonical;
 if (@ARGV && $ARGV[0] eq '--version') { print "codex-cli 0.174.0\n"; exit 0 }
 if (@ARGV && ($ARGV[0] eq 'login' || $ARGV[0] eq 'logout')) { print "@ARGV\n"; exit 0 }
-my ($log, $signed_out, $usage, $api_key);
+my ($log, $signed_out, $usage, $api_key, $hangs);
 my @args = @ARGV;
 for (my $i = 0; $i < @args; $i++) {
     if ($args[$i] eq '--log') { $log = $args[++$i] }
     elsif ($args[$i] eq '--signed-out') { $signed_out = 1 }
+    elsif ($args[$i] eq '--hangs') { $hangs = 1 }
     elsif ($args[$i] eq '--usage') { $usage = $args[++$i] }
 }
 if (my $home = $ENV{CODEX_HOME}) {
@@ -58,6 +65,18 @@ my ($threads, $turns) = (0, 0);
 my $thread = '';
 my $waiting;    # the turn that runs until interrupted
 my $asking;     # the turn whose approval is open
+my $left;       # the command left running
+sub leave_command {
+    $left = fork() // die "fork: $!";
+    if (!$left) {
+        POSIX::setsid();
+        open STDIN, '<', '/dev/null';
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', '/dev/null';
+        exec 'sleep', '300';
+    }
+    note("left $left");
+}
 sub now_ms { int(time() * 1000) }
 sub reply_turn {
     my ($turn, $text) = @_;
@@ -170,7 +189,9 @@ while (my $line = <STDIN>) {
                 params => { threadId => $thread, turnId => $turn, itemId => "cmd-$turn", startedAtMs => now_ms(),
                     command => 'ls', cwd => '/work', commandActions => [] } });
         } else {
+            leave_command() if $text eq 'leave';
             reply_turn($turn, "echo: $text");
+            sleep 1 while $text eq 'deaf';
         }
     } elsif ($method eq 'turn/steer') {
         my $text = join '', map { $_->{text} // '' } @{ $params->{input} // [] };
@@ -214,3 +235,11 @@ while (my $line = <STDIN>) {
         send_message({ id => $id, error => { code => -32601, message => "fake-codex does not know $method" } });
     }
 }
+sleep 1 while $hangs;
+if ($left) {
+    # Long enough that whoever does not wait for the end is seen not to.
+    select undef, undef, undef, 0.3;
+    kill 'KILL', $left;
+    waitpid $left, 0;
+}
+note('ended');

@@ -27,6 +27,7 @@ use tokio::task::AbortHandle;
 use crate::acp::v1::schema as v1;
 use crate::adapter::agent::{AgentCommand, AgentEvent, Answer, AskId, PromptId, Question};
 use crate::adapter::convert;
+use crate::adapter::ending::{self, AgentEnd, Running};
 use crate::adapter::ext::{
     ActivityNotification, CONTEXT_BREAKDOWN, CheckpointRequest, CheckpointResponse, ContextRequest,
     ContextResponse, HeldPrompt, IdleRequest, IdleResponse, MCP, McpChangeRequest,
@@ -48,6 +49,7 @@ use crate::mcp::{McpAnswer, McpAsk};
 /// [`crate::adapter::Adapter`] to route v2 connections to.
 pub(crate) struct V2Front<B> {
     pub(crate) backend: Arc<B>,
+    pub(crate) running: Running,
 }
 
 /// Who waits for an answer about the MCP servers.
@@ -379,12 +381,14 @@ impl<B: Backend> ConnectTo<Client> for V2Front<B> {
             )),
             agent_client_protocol::on_receive_request!(),
         );
+        let running = self.running;
         builder
             .connect_with(client, async move |cx| {
                 let mut state = State {
                     backend,
                     cx: cx.clone(),
                     inbox,
+                    running,
                     elicitation: false,
                     prompt_suggestions: false,
                     checkpoint_moves: false,
@@ -431,6 +435,7 @@ struct Live {
     ended: bool,
     session: Session,
     commands: mpsc::UnboundedSender<AgentCommand>,
+    end: AgentEnd,
     cwd: PathBuf,
     /// What the session said on this connection, replayed to a client that
     /// resumes it from the start while it is open.
@@ -461,6 +466,8 @@ struct State<B> {
     backend: Arc<B>,
     cx: ConnectionTo<Client>,
     inbox: mpsc::UnboundedSender<Inbox>,
+    /// Given to each agent, so that the connection waits for its end.
+    running: Running,
     elicitation: bool,
     /// The client offers the prompts the agent suggests.
     prompt_suggestions: bool,
@@ -654,9 +661,19 @@ impl<B: Backend> State<B> {
                             responder.respond_with_error(crate::acp::Error::request_cancelled());
                     }
                 }
-                // Dropping the link ends the agent's process.
-                self.forget(&id);
-                responder.respond(v2::CloseSessionResponse::new())
+                // Dropping the link ends the agent's process. The answer waits
+                // for that end, so that a client resuming the session next does
+                // not have two agents write its history.
+                match self.forget(&id) {
+                    Some(end) => {
+                        tokio::spawn(async move {
+                            end.ended().await;
+                            let _ = responder.respond(v2::CloseSessionResponse::new());
+                        });
+                        Ok(())
+                    }
+                    None => responder.respond(v2::CloseSessionResponse::new()),
+                }
             }
             #[cfg(feature = "session-options")]
             Inbox::Options(request, responder) => self.read_options(*request, responder),
@@ -1365,22 +1382,18 @@ impl<B: Backend> State<B> {
             Session::new(id.clone(), self.view()).with_delivering(self.backend.delivering());
         session.offer(opened.config_options);
         session.remember(opened.prompts);
-        let AgentLink {
-            commands,
-            mut events,
-        } = opened.link;
+        let AgentLink { commands, events } = opened.link;
         let inbox = self.inbox.clone();
         let forwarded = id.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if inbox
+        let end = AgentEnd(ending::forward(
+            events,
+            self.running.clone(),
+            move |event| {
+                inbox
                     .send(Inbox::Agent(forwarded.clone(), generation, Box::new(event)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+                    .is_ok()
+            },
+        ));
         let mut history = Vec::new();
         for entry in opened.history {
             match entry {
@@ -1421,6 +1434,7 @@ impl<B: Backend> State<B> {
                 ended: false,
                 session,
                 commands,
+                end,
                 cwd,
                 history,
                 activity: idle(),
@@ -1630,15 +1644,17 @@ impl<B: Backend> State<B> {
     }
 
     /// Lets a session go. A reading its agent has not answered never will be,
-    /// so it is given up here, whatever ended the session.
-    fn forget(&mut self, id: &v1::SessionId) {
-        self.sessions.remove(id);
+    /// so it is given up here, whatever ended the session. Gives the end of its
+    /// agent to wait for.
+    fn forget(&mut self, id: &v1::SessionId) -> Option<AgentEnd> {
+        let live = self.sessions.remove(id);
         for (_, (_, responder)) in self.contexts.extract_if(|_, (session, _)| session == id) {
             let _ = responder.respond_with_error(crate::acp::Error::request_cancelled());
         }
         for (_, (_, responder)) in self.mcp.extract_if(|_, (session, _)| session == id) {
             let _ = responder.refuse(crate::acp::Error::request_cancelled());
         }
+        live.map(|live| live.end)
     }
 
     fn with_session(&mut self, id: &v1::SessionId, step: impl FnOnce(&mut Session) -> Vec<Effect>) {

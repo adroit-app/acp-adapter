@@ -1,6 +1,7 @@
 //! Codex's app server for one session: started when the session opens, fed
 //! what the translation says, and ended with the session.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,6 +32,11 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long `codex --version` may take.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the app server may take to end once its input closes. It first
+/// waits for the requests it is answering, such as one for the usage limits,
+/// which it asks its service: about a second in all, and more on a slow network.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The arguments the app server is started with.
 pub fn arguments(launch: &Launch) -> Vec<OsString> {
@@ -116,9 +122,45 @@ impl Server {
         }
     }
 
-    async fn stop(mut self) {
+    /// Kills an app server that has run nothing.
+    async fn kill(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+
+    /// Closes the app server's input, on which it ends the commands it runs
+    /// and then itself, and kills it with them if it has not ended soon
+    /// after. A kill alone would leave the commands running.
+    async fn stop(self) {
+        let Self {
+            mut child,
+            stdin,
+            lines,
+        } = self;
+        drop(stdin);
+        // What it still says is read, so that a full pipe does not hold it up.
+        let mut said = lines.into_inner();
+        let mut nowhere = tokio::io::sink();
+        let ending = async {
+            tokio::select! {
+                _ = child.wait() => {}
+                () = async {
+                    let _ = tokio::io::copy(&mut said, &mut nowhere).await;
+                    std::future::pending().await
+                } => {}
+            }
+        };
+        if tokio::time::timeout(STOP_TIMEOUT, ending).await.is_ok() {
+            return;
+        }
+        tracing::warn!("Codex's app server did not end by itself");
+        // Before the app server, under which its commands are found.
+        #[cfg(unix)]
+        if let Some(id) = child.id() {
+            super::descendants::kill(id).await;
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
 }
 
@@ -181,11 +223,11 @@ pub async fn open(launch: &Launch, mut codex: Codex) -> Result<Opened, crate::ac
             events,
         }),
         Ok(Err(error)) => {
-            server.stop().await;
+            server.kill().await;
             Err(refused(error))
         }
         Err(_) => {
-            server.stop().await;
+            server.kill().await;
             Err(crate::acp::Error::internal_error()
                 .data("Codex's app server did not open the thread in time".to_string()))
         }
@@ -200,9 +242,16 @@ pub async fn drive(
     events: mpsc::UnboundedSender<AgentEvent>,
 ) {
     let mut alive = true;
+    // Taken while the app server was being written to.
+    let mut waiting = VecDeque::new();
     loop {
         let step: Step = tokio::select! {
-            command = commands.recv() => match command {
+            command = async {
+                match waiting.pop_front() {
+                    Some(command) => Some(command),
+                    None => commands.recv().await,
+                }
+            } => match command {
                 Some(command) => codex.command(command),
                 None => break,
             },
@@ -216,14 +265,39 @@ pub async fn drive(
                 }
             },
         };
-        if alive {
-            server.write(&step.send).await;
+        if alive && !write_until_closed(&mut server, &step.send, &mut commands, &mut waiting).await
+        {
+            break;
         }
         for event in step.events {
             let _ = events.send(event);
         }
     }
     server.stop().await;
+}
+
+/// Writes `messages`, and meanwhile takes `commands` into `waiting`; `false`
+/// when they closed first. An app server that stopped reading would otherwise
+/// hold up the write, and with it the end of its session, for good.
+async fn write_until_closed(
+    server: &mut Server,
+    messages: &[Value],
+    commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+    waiting: &mut VecDeque<AgentCommand>,
+) -> bool {
+    let writing = server.write(messages);
+    tokio::pin!(writing);
+    loop {
+        tokio::select! {
+            // What the app server takes at once is written even to close.
+            biased;
+            () = &mut writing => return true,
+            command = commands.recv() => match command {
+                Some(command) => waiting.push_back(command),
+                None => return false,
+            },
+        }
+    }
 }
 
 /// How long a one-off request may take, the app server's start included.
@@ -301,7 +375,7 @@ async fn call_with_stderr(
         }
     };
     let answered = tokio::time::timeout(CALL_TIMEOUT, calling).await;
-    server.stop().await;
+    server.kill().await;
     let message = match answered {
         Ok(Some(message)) => message,
         Ok(None) => {
@@ -412,7 +486,7 @@ pub async fn read_usage(
                 "Codex did not tell its usage in time".into(),
             ))
         });
-    server.stop().await;
+    server.kill().await;
     read
 }
 
@@ -519,7 +593,7 @@ pub async fn read_options(
     let result = tokio::time::timeout(Duration::from_secs(10), reading)
         .await
         .unwrap_or_else(|_| Err(failed("Codex did not report its options in time".into())));
-    server.stop().await;
+    server.kill().await;
     result
 }
 
