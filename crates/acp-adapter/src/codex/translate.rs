@@ -29,6 +29,11 @@ use crate::codex::{asks, auth, items, usage};
 use crate::links::file_path;
 use crate::usage::AccountUsage;
 
+#[cfg(feature = "v2")]
+mod background;
+#[cfg(feature = "v2")]
+use background::Ended;
+
 /// A question's id, from the JSON-RPC id of the server request it answers.
 fn ask_id(id: &Value) -> AskId {
     AskId(match id {
@@ -238,6 +243,9 @@ pub struct Codex {
     account: Option<String>,
     /// Whether the usage limits are being read.
     reading_limits: bool,
+    /// What Codex runs outside the session's turns.
+    #[cfg(feature = "v2")]
+    background: background::Background,
 }
 
 #[derive(Debug)]
@@ -355,6 +363,8 @@ impl Codex {
             chosen_effort: None,
             account: None,
             reading_limits: false,
+            #[cfg(feature = "v2")]
+            background: background::Background::default(),
         }
     }
 
@@ -434,6 +444,11 @@ impl Codex {
         step.send.push(skills);
         let models = self.models_request(None);
         step.send.push(models);
+        #[cfg(feature = "v2")]
+        {
+            self.forget_replayed();
+            self.read_background(step);
+        }
     }
 
     /// One item of the thread's history, told as it was live: started at
@@ -582,6 +597,12 @@ impl Codex {
                 }
             }
             AgentCommand::Interrupt => {
+                #[cfg(feature = "v2")]
+                if let Some(turn) = self.unasked_turn() {
+                    let params = json!({ "threadId": self.thread, "turnId": turn });
+                    let request = self.request(Call::Interrupt, "turn/interrupt", params);
+                    step.send.push(request);
+                }
                 if self.sending.is_none() && !self.in_turn {
                     // The session runs the first prompt handed to the turn
                     // that ended; still being steered, it is not started.
@@ -686,6 +707,8 @@ impl Codex {
         }
         let ended_something = self.phase == Phase::Open || self.in_turn || self.sending.is_some();
         self.phase = Phase::Gone;
+        #[cfg(feature = "v2")]
+        self.lose_background(self.in_turn || self.sending.is_some(), &mut step);
         self.stop_reasoning(&mut step);
         let now = (self.clock)();
         for (id, (session, started)) in self.compactions.drain() {
@@ -757,6 +780,8 @@ impl Codex {
             }
             Err((method, params)) => (method, params, false),
         };
+        #[cfg(feature = "v2")]
+        self.forget_reading();
         self.sending = Some(id.clone());
         self.sending_steerable = steerable;
         let request = self.request(Call::Turn(id), method, params);
@@ -937,6 +962,10 @@ impl Codex {
     }
 
     fn response(&mut self, message: &Value, step: &mut Step) {
+        #[cfg(feature = "v2")]
+        if let Some(read) = background::read_id(message) {
+            return self.listed(read, message, step);
+        }
         let Some(call) = call_id(message).and_then(|id| self.calls.remove(&id)) else {
             return;
         };
@@ -1008,13 +1037,13 @@ impl Codex {
             Call::Turn(id) => match error {
                 Some(error) => {
                     if self.sending.as_ref() == Some(&id) {
-                        self.sending = None;
-                        self.interrupting = false;
-                        self.by_itself = None;
-                        if !std::mem::take(&mut self.unreported) {
-                            step.events.push(AgentEvent::TurnFailed { error });
+                        #[cfg(feature = "v2")]
+                        if self.hold(Ended::Refused(error.clone()), step) {
+                            return;
                         }
-                        self.next_turn(step);
+                        self.turn_refused(error, step);
+                        #[cfg(feature = "v2")]
+                        self.read_background(step);
                     }
                 }
                 // A response for a prompt no longer being sent, as when its
@@ -1024,6 +1053,10 @@ impl Codex {
                         self.turn = Some(turn.to_string());
                     }
                     self.taken(step);
+                    #[cfg(feature = "v2")]
+                    if let Some(turn) = self.taken_into_ended(&result["turn"]) {
+                        return self.turn_completed(&turn, step);
+                    }
                     self.open(step);
                     self.interrupt(step);
                 }
@@ -1232,6 +1265,8 @@ impl Codex {
     fn taken(&mut self, step: &mut Step) {
         if let Some(id) = self.sending.take() {
             self.in_turn = true;
+            #[cfg(feature = "v2")]
+            self.asked();
             self.steerable = self.sending_steerable;
             self.reasoning = 0;
             #[cfg(feature = "turn-usage")]
@@ -1307,6 +1342,10 @@ impl Codex {
         }
         match method {
             "turn/started" if own => {
+                #[cfg(feature = "v2")]
+                if self.unasked_started(params["turn"]["id"].as_str(), step) {
+                    return;
+                }
                 if let Some(turn) = params["turn"]["id"].as_str() {
                     self.turn = Some(turn.to_string());
                 }
@@ -1323,6 +1362,11 @@ impl Codex {
             "turn/started" => {
                 let at = turn_time(&params["turn"]["startedAt"]).unwrap_or_else(self.clock);
                 self.subagent(session.0.as_ref(), SubagentState::Running, at, step);
+                #[cfg(feature = "v2")]
+                {
+                    self.subagent_runs(session.0.as_ref(), true);
+                    self.background_changed(step);
+                }
             }
             "turn/completed" => {
                 let state = match params["turn"]["status"].as_str() {
@@ -1331,6 +1375,11 @@ impl Codex {
                 };
                 let at = turn_time(&params["turn"]["completedAt"]).unwrap_or_else(self.clock);
                 self.subagent(session.0.as_ref(), state, at, step);
+                #[cfg(feature = "v2")]
+                {
+                    self.subagent_runs(session.0.as_ref(), false);
+                    self.background_changed(step);
+                }
             }
             "thread/name/updated" if own => {
                 if let Some(name) = params["threadName"]
@@ -1460,6 +1509,13 @@ impl Codex {
             "item/completed" => {
                 let at = params["completedAtMs"].as_u64().unwrap_or_else(self.clock);
                 self.item_completed(session, &params["item"], at, step);
+                #[cfg(feature = "v2")]
+                if matches!(
+                    params["item"]["type"].as_str(),
+                    Some("commandExecution" | "subAgentActivity" | "collabAgentToolCall")
+                ) {
+                    self.background_changed(step);
+                }
             }
             _ => {}
         }
@@ -1533,6 +1589,11 @@ impl Codex {
                     _ => SubagentState::Running,
                 };
                 self.subagent(thread, state, at, step);
+                // A message only left for a subagent starts no turn of its.
+                #[cfg(feature = "v2")]
+                if item["kind"] == "started" {
+                    self.subagent_runs(thread, true);
+                }
             }
             Some("contextCompaction") => {
                 let started = self
@@ -1664,8 +1725,13 @@ impl Codex {
                 step.events
                     .push(update(parent.clone(), SessionUpdate::SubagentUpdate(child)));
                 self.subagent(thread, SubagentState::Running, at, step);
+                #[cfg(feature = "v2")]
+                self.subagent_runs(thread, true);
             }
         }
+        // The states below may be from before the call acted, or from before a
+        // turn whose start was told first: only the subagent's own turns say
+        // whether it is at work.
         for (thread, state) in item["agentsStates"].as_object().into_iter().flatten() {
             let state = match state["status"].as_str() {
                 Some("pendingInit" | "running") => SubagentState::Running,
@@ -1746,12 +1812,38 @@ impl Codex {
     }
 
     fn turn_completed(&mut self, turn: &Value, step: &mut Step) {
+        #[cfg(feature = "v2")]
+        if self.unasked_ended(turn, step) {
+            return;
+        }
         // A turn the session did not start, such as one Codex runs on its
         // own, ends nothing the session waits on.
         if !self.in_turn && self.sending.is_none() {
             return;
         }
         self.taken(step);
+        #[cfg(feature = "v2")]
+        if self.hold(Ended::Turn(turn.clone()), step) {
+            return;
+        }
+        self.end_turn(turn, step);
+        #[cfg(feature = "v2")]
+        self.read_background(step);
+    }
+
+    /// Codex refused the turn of the prompt sent.
+    fn turn_refused(&mut self, error: String, step: &mut Step) {
+        self.sending = None;
+        self.interrupting = false;
+        self.by_itself = None;
+        if !std::mem::take(&mut self.unreported) {
+            step.events.push(AgentEvent::TurnFailed { error });
+        }
+        self.next_turn(step);
+    }
+
+    /// Ends the session's turn, which ended as `turn` says.
+    fn end_turn(&mut self, turn: &Value, step: &mut Step) {
         let status = if turn["status"] == "interrupted" {
             CompactionStatus::Cancelled
         } else {
