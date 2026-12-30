@@ -149,7 +149,8 @@ its agent's records hold, as each agent's page says.
 ## `_acp-adapter/session/idle`
 
 The ACP v2 front advertises `_meta.acpAdapter.idle: 1` in `initialize`.
-A client can query whether the adapter has no work in flight for a session:
+A client can query whether a session has no accepted prompt left to finish
+and would run a new one at once:
 
 ```json
 { "method": "_acp-adapter/session/idle", "params": { "sessionId": "…" } }
@@ -159,12 +160,18 @@ A client can query whether the adapter has no work in flight for a session:
 { "idle": true }
 ```
 
-An accepted prompt waiting to run, an open question, cancellation,
-configuration or setup makes the answer false, as does reported background
-work. A closed or unknown session is an error. The query reads adapter-owned
-state without consulting the native backend or its history, including for a
-fresh session with no conversation file and a backend without checkpoints.
-It returns no permission grant or checkpoint token.
+An accepted prompt that has not ended, an open question, cancellation,
+configuration or setup makes the answer false, as does a turn the agent runs
+on its own, which `state_update.background` tells as unreported work with the
+reason `native_running`, or with a reason this page does not list. Other
+background work, such as a command or a subagent left running, does not. While
+the list is omitted, a turn the agent runs on its own goes unseen here too. An
+idle session is thus not always safe to close, checkpoint or move: only an
+empty background list says that nothing runs behind it. A closed or unknown
+session is an error. The query reads adapter-owned state without consulting
+the native backend or its history, including for a fresh session with no
+conversation file and a backend without checkpoints. It returns no permission
+grant or checkpoint token.
 
 The answer is a snapshot, not a reservation or permission. A client that
 uses it to serialize prompts must invalidate it across newer input. A false
@@ -757,12 +764,13 @@ its lifetime. Hosts must preserve the session until the backend supplies a
 complete safe snapshot or the user explicitly ends it. A list holds at most
 one. `reason` says why:
 
-- `native_running`: the backend says it is running something outside a
-  turn, but lists no task for it.
+- `native_running`: the backend runs a turn nobody prompted, or says it is
+  running outside a turn while it lists no task.
 - `uncertain`: the adapter lost track of the backend's work, as when a frame
   could not be read, work was scheduled for later, or the backend's process
-  ended while work was known. It is told over `native_running` when both
-  hold.
+  ended while work was known. While the backend runs a turn nobody prompted,
+  `native_running` is told instead; once that turn ends, the next snapshot
+  tells `uncertain` if it still holds.
 - `coverage_lost`: the backend reported work before and can no longer
   account for any, as when its process ended.
 
