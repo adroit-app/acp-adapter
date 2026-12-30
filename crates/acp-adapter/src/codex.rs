@@ -8,6 +8,8 @@
 pub mod asks;
 pub mod auth;
 pub mod commands;
+#[cfg(unix)]
+mod descendants;
 pub mod items;
 mod launch_permissions;
 pub mod list;

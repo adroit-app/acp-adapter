@@ -195,6 +195,17 @@ left, less what has ended since. A Codex that cannot list its commands leaves
 the list out, which never means that nothing runs. Work running when the app
 server ends unexpectedly can no longer be accounted for.
 
+Closing the session or ending the connection ends the commands Codex still
+runs, in the background or in a turn. A Codex that does not end by itself
+within a few seconds is killed with the commands still under it. When
+acp-adapter itself is terminated, Codex ends its commands as it ends, which
+can take it some seconds more. These commands can outlive all this:
+
+- One that detached itself from Codex.
+- One under a Codex that does not respond when acp-adapter is terminated.
+- One under a Codex that had to be killed, on Windows or where `ps` cannot
+  list the processes.
+
 ## Idle-session state
 
 ACP v2 hosts can retain and restore the adapter's session-local state with
