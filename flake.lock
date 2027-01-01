@@ -38,11 +38,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1798133650,
-        "narHash": "sha256-ejmD5mC0S2N2E7mJDaY4AW9CZSJ1CThjysHPc/swVrg=",
-        "rev": "cdaea047fcab9e534ffff5011e32872ec500665d",
+        "lastModified": 1798271609,
+        "narHash": "sha256-ImXzMF0uU8QIoXfKlrcpfTsa22ICVBPxGHyh2TgRhAQ=",
+        "rev": "08188e72276848880a783b2a36619fe3766f3173",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1151249.cdaea047fcab/nixexprs.tar.xz"
+        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1152056.08188e722768/nixexprs.tar.xz"
       },
       "original": {
         "type": "tarball",
@@ -64,10 +64,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1798273644,
-        "narHash": "sha256-oU9IMC79Amgv5Jl6PtP6srMdS56c/ApC9rKzVBIEIxg=",
+        "lastModified": 1798450514,
+        "narHash": "sha256-ZrSXWbTothl+/j00NPIgtsMDZQpQ/SBO/QmHQ6HZhFI=",
         "ref": "refs/heads/master",
-        "rev": "88bc42d9c5909c2ef279c8231f6f128805dae3a8",
+        "rev": "59def1d7dacad833286281f8bfa4c8da6a549088",
         "shallow": true,
         "type": "git",
         "url": "https://github.com/oxalica/rust-overlay"
