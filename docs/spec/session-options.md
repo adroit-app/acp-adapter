@@ -13,5 +13,5 @@ Malformed entries, unsupported value types and repeated setting IDs refuse the
 whole request before it changes a session.
 
 The `session-options` crate feature enables this capability on ACP v2 where
-the backend can resolve the choices. It also enables the SDK's corresponding
-unstable API. The program enables the feature by default.
+the backend can resolve the choices. The program enables the feature by
+default.
